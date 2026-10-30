@@ -1,0 +1,10 @@
+[package]
+name = "sazba"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Text layout and rendering with professional typography and layered PSD export"
+repository = "https://github.com/chiqui31/sazba"
+keywords = ["typography", "text-rendering", "font", "rasterizer", "psd"]
+categories = ["rendering", "text-processing", "graphics"]
