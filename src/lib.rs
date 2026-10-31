@@ -4,7 +4,7 @@
 
 mod font;
 
-pub use font::{Axis, Font, NamedInstance, OutlineKind};
+pub use font::{Axis, Font, Instance, NamedInstance, OutlineKind};
 
 /// All possible errors.
 #[derive(Debug)]

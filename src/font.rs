@@ -12,6 +12,10 @@ use skrifa::{MetadataProvider, string::StringId};
 
 use crate::{Error, Result};
 
+mod instance;
+
+pub use instance::Instance;
+
 /// A face of a `.ttf` / `.otf` file or of a `.ttc` / `.otc` collection.
 ///
 /// Cheap to clone: clones share the file's bytes. Two fonts are equal when one is a clone of the
@@ -68,15 +72,32 @@ pub struct NamedInstance {
 /// The range of plausible units per em; the OpenType specification allows 16 to 16384.
 const UNITS_PER_EM: std::ops::RangeInclusive<u16> = 16..=16384;
 
+/// The largest font file loaded, a safety limit: the largest real fonts, CJK collections, are
+/// a few hundred megabytes at most.
+const MAX_FONT_BYTES: u64 = 512 << 20;
+
+/// The most variation axes a font may have, a safety limit: real fonts have at most about 15.
+const MAX_AXES: u16 = 20;
+
 impl Font {
     /// Loads face `index` of a font file (0 unless it is a collection).
+    ///
+    /// Fails when the file can't be read, or as [`Font::from_bytes`] does.
     pub fn from_file(path: impl AsRef<Path>, index: u32) -> Result<Font> {
         let path = path.as_ref();
+        // Checked before the file is read, so a huge file is never read into memory.
+        check_size(std::fs::metadata(path)?.len())?;
         let data = std::fs::read(path)?;
         Font::load(data, index, Some(path.to_path_buf()))
     }
 
     /// Loads face `index` of a font file's bytes (0 unless it is a collection).
+    ///
+    /// Fails with the cause when the bytes aren't an OpenType font or are a web font, when the
+    /// face doesn't exist, when the font is damaged (truncated, a required table missing or
+    /// unreadable) or implausible (over 512 MiB, units per em outside 16 to 16384, more than 20
+    /// variation axes), or when a PSD couldn't name it (see [`Font::postscript_name`] and
+    /// [`Font::family`]).
     pub fn from_bytes(data: Vec<u8>, index: u32) -> Result<Font> {
         Font::load(data, index, None)
     }
@@ -85,6 +106,7 @@ impl Font {
     /// [`Font::postscript_name`] gives them. Fails as loading would on a face whose PostScript
     /// name a PSD can't store.
     pub fn faces(data: &[u8]) -> Result<Vec<String>> {
+        check_size(data.len() as u64)?;
         check_signature(data)?;
         let count = match FileRef::new(data).map_err(|e| Error::Font(format!("not a font: {e}")))? {
             FileRef::Font(_) => 1,
@@ -96,6 +118,7 @@ impl Font {
     }
 
     fn load(data: Vec<u8>, index: u32, path: Option<PathBuf>) -> Result<Font> {
+        check_size(data.len() as u64)?;
         check_signature(&data)?;
         let font = face(&data, index)?;
         let kind = check_tables(&font, data.len())?;
@@ -266,6 +289,14 @@ impl std::fmt::Debug for Font {
     }
 }
 
+/// Refuses font data over [`MAX_FONT_BYTES`].
+fn check_size(len: u64) -> Result<()> {
+    if len > MAX_FONT_BYTES {
+        return Err(Error::Font(format!("font data too large ({len} bytes)")));
+    }
+    Ok(())
+}
+
 /// Refuses what isn't an OpenType font or collection by its first four bytes, naming web fonts.
 fn check_signature(data: &[u8]) -> Result<()> {
     match data.get(..4) {
@@ -286,8 +317,9 @@ fn face(data: &[u8], index: u32) -> Result<FontRef<'_>> {
     })
 }
 
-/// Refuses a damaged face: a table that ends past the end of the file (a truncated file), or a
-/// required table that is missing. Returns the kind of outlines it found.
+/// Refuses a damaged face: a table that ends past the end of the file (a truncated file), a
+/// required table that is missing, or a table whose header doesn't parse; and one with more than
+/// [`MAX_AXES`] variation axes. Returns the kind of outlines it found.
 ///
 /// An empty table's offset means nothing (some tools write 0), so it is never out of the file.
 fn check_tables(font: &FontRef, len: usize) -> Result<OutlineKind> {
@@ -323,10 +355,16 @@ fn check_tables(font: &FontRef, len: usize) -> Result<OutlineKind> {
         parses("name", font.name().map(drop))?;
     }
     if has(b"fvar") {
-        parses(
-            "fvar",
-            font.fvar().and_then(|t| t.axis_instance_arrays().map(drop)),
-        )?;
+        let fvar = font
+            .fvar()
+            .map_err(|e| Error::Font(format!("damaged font: table 'fvar': {e}")))?;
+        let axis_count = fvar.axis_count();
+        if axis_count > MAX_AXES {
+            return Err(Error::Font(format!(
+                "too many variation axes ({axis_count}; at most {MAX_AXES})"
+            )));
+        }
+        parses("fvar", fvar.axis_instance_arrays().map(drop))?;
     }
     if has(b"GSUB") {
         parses("GSUB", font.gsub().and_then(|t| t.feature_list().map(drop)))?;
@@ -455,5 +493,50 @@ mod tests {
             .err()
             .map(|e| e.to_string());
         assert!(e.is_some_and(|e| e.contains(&format!("\"Long-{}...\"", "X".repeat(35)))));
+    }
+
+    #[test]
+    fn font_data_is_limited_to_512_mib() {
+        assert!(check_size(MAX_FONT_BYTES).is_ok());
+        assert!(check_size(MAX_FONT_BYTES + 1).is_err_and(|e| e.to_string().contains("too large")));
+    }
+
+    #[test]
+    fn fonts_are_told_by_their_signature() {
+        for ok in [
+            &[0, 1, 0, 0][..],
+            b"OTTO",
+            b"true",
+            b"ttcf",
+            b"OTTO and more",
+        ] {
+            assert!(check_signature(ok).is_ok(), "{ok:?}");
+        }
+        for web in [&b"wOFF"[..], b"wOF2"] {
+            assert!(check_signature(web).is_err_and(|e| e.to_string().contains("web fonts")));
+        }
+        for not in [&b""[..], b"OTT", b"otto", b"%PDF", b"\0\0\0\0"] {
+            assert!(check_signature(not).is_err_and(|e| e.to_string().contains("not a font")));
+        }
+    }
+
+    #[test]
+    fn only_characters_never_drawn_are_invisible() {
+        for c in [
+            '\n',
+            '\r',
+            '\t',
+            '\u{2028}',
+            '\u{200D}',
+            '\u{FE0F}',
+            '\u{FEFF}',
+            '\u{E0001}',
+        ] {
+            assert!(invisible(c), "{:04X}", c as u32);
+        }
+        // Spaces are drawn (as an advance), and so are letters and marks.
+        for c in [' ', '\u{00A0}', '\u{3000}', 'a', '漢', '\u{0301}'] {
+            assert!(!invisible(c), "{:04X}", c as u32);
+        }
     }
 }
