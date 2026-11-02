@@ -1,5 +1,5 @@
-Test fonts for Sazba's test suites: subsets of Noto and Estedad fonts (only the characters and features
-the tests need), distributed under the SIL Open Font License, Version 1.1, below.
+Test fonts for Sazba's test suites: subsets of Noto, Estedad and Source fonts (only the characters and
+features the tests need), distributed under the SIL Open Font License, Version 1.1, below.
 
 NotoSans-Regular.ttf, NotoSans-Variable.ttf:
   Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)
@@ -9,6 +9,14 @@ NotoSansJP-Regular.ttf, NotoSansKR-Regular.ttf:
   (c) 2014-2021 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
 Estedad-Subset.ttf:
   Copyright 2026 The Estedad Project Authors (https://github.com/aminabedi68/Estedad)
+CffSans-Subset.otf (a subset of Source Sans 3, renamed CFF Sans Test):
+  Copyright 2010-2024 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  (https://github.com/adobe-fonts/source-sans)
+Cff2Serif-Variable.otf (a subset of Source Serif 4 Variable, renamed CFF2 Serif Test):
+  Copyright 2014-2023 Adobe (http://www.adobe.com/), with Reserved Font Name 'Source'.
+  (https://github.com/adobe-fonts/source-serif)
+Source is a trademark of Adobe in the United States and/or other countries. As the license requires,
+the modified Source fonts above don't use the Reserved Font Name.
 
 -----------------------------------------------------------
 SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007

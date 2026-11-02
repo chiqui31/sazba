@@ -2,9 +2,10 @@
 //!
 //! Every module is private; what a user names is re-exported at the crate root.
 
+mod curves;
 mod font;
 
-pub use font::{Axis, Font, Instance, NamedInstance, OutlineKind};
+pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 
 /// All possible errors.
 #[derive(Debug)]

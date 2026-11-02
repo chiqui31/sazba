@@ -87,6 +87,12 @@ impl Instance {
         &self.values
     }
 
+    /// The location as the readers take it, one normalized value per axis with `avar` applied;
+    /// empty for the default location.
+    pub(crate) fn coords(&self) -> &[NormalizedCoord] {
+        &self.coords
+    }
+
     /// Whether this is the font's default location.
     pub fn is_default(&self) -> bool {
         self.coords.is_empty()

@@ -13,8 +13,10 @@ use skrifa::{MetadataProvider, string::StringId};
 use crate::{Error, Result};
 
 mod instance;
+mod metrics;
 
 pub use instance::Instance;
+pub use metrics::{Metrics, MetricsSource};
 
 /// A face of a `.ttf` / `.otf` file or of a `.ttc` / `.otc` collection.
 ///
@@ -43,8 +45,10 @@ struct Inner {
 pub enum OutlineKind {
     /// Quadratic outlines in `glyf`.
     TrueType,
-    /// Cubic outlines in `CFF ` or `CFF2`.
+    /// Cubic outlines in `CFF `.
     Cff,
+    /// Cubic outlines in `CFF2`, the variable successor of `CFF `.
+    Cff2,
 }
 
 /// A variation axis of a variable font, in its user units (e.g., `wght` 100–900).
@@ -208,7 +212,7 @@ impl Font {
         self.inner.units_per_em
     }
 
-    /// Whether the outlines are TrueType or CFF.
+    /// Whether the outlines are TrueType, CFF or CFF2.
     pub fn kind(&self) -> OutlineKind {
         self.inner.kind
     }
@@ -371,11 +375,15 @@ fn check_tables(font: &FontRef, len: usize) -> Result<OutlineKind> {
     }
     if has(b"glyf") && has(b"loca") {
         Ok(OutlineKind::TrueType)
-    } else if has(b"CFF ") || has(b"CFF2") {
+    } else if has(b"CFF ") {
+        parses("CFF ", font.cff().map(drop))?;
         Ok(OutlineKind::Cff)
+    } else if has(b"CFF2") {
+        parses("CFF2", font.cff2().map(drop))?;
+        Ok(OutlineKind::Cff2)
     } else {
         Err(Error::Font(
-            "damaged font: no outlines ('glyf' and 'loca', or 'CFF ')".into(),
+            "damaged font: no outlines ('glyf' and 'loca', 'CFF ' or 'CFF2')".into(),
         ))
     }
 }
