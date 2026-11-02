@@ -16,6 +16,7 @@ mod instance;
 mod metrics;
 
 pub use instance::Instance;
+pub(crate) use instance::tag_of;
 pub use metrics::{Metrics, MetricsSource};
 
 /// A face of a `.ttf` / `.otf` file or of a `.ttc` / `.otc` collection.
@@ -28,7 +29,9 @@ pub struct Font {
 }
 
 struct Inner {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    /// The shaper's view of the face at its default location, sharing `data`.
+    shaper: harfrust::Font,
     index: u32,
     path: Option<PathBuf>,
     postscript_name: String,
@@ -163,7 +166,12 @@ impl Font {
                     .collect(),
             })
             .collect();
+        let data = Arc::new(data);
+        let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
+        let shaper = harfrust::Font::new(harfrust::font::Blob::Shared(blob), index)
+            .ok_or_else(|| Error::Font("damaged font: the shaper can't read it".into()))?;
         let inner = Inner {
+            shaper,
             index,
             path,
             postscript_name,
@@ -183,6 +191,11 @@ impl Font {
     /// The face's view of the file, for the readers. Its bytes were checked when it was loaded.
     pub(crate) fn face(&self) -> Result<FontRef<'_>> {
         face(&self.inner.data, self.inner.index)
+    }
+
+    /// The shaper's view of the face, at its default location.
+    pub(crate) fn shaper(&self) -> &harfrust::Font {
+        &self.inner.shaper
     }
 
     /// The PostScript name (name ID 6) as the font writes it, spaces as hyphens: the name a PSD

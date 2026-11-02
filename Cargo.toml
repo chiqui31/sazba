@@ -10,6 +10,7 @@ keywords = ["typography", "text-rendering", "font", "rasterizer", "psd"]
 categories = ["rendering", "text-processing", "graphics"]
 
 [dependencies]
+harfrust = "0.14"
 skrifa = "0.48"
 
 [lints.rust]

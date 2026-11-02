@@ -12,9 +12,11 @@ use super::Font;
 /// A [`Font`] at one location of its design space (see [`Font::instance`]).
 ///
 /// Two instances are equal when they are the same font at the same location.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Instance {
     font: Font,
+    /// The shaper's view of the font at this location.
+    shaper: harfrust::Font,
     /// The value of every axis, in user units and in the font's order.
     values: Vec<(String, f32)>,
     /// The location, one normalized value per axis; empty for the default location.
@@ -68,8 +70,17 @@ impl Font {
         } else {
             coords
         };
+        let shaper = if coords.is_empty() {
+            self.shaper().clone()
+        } else {
+            self.shaper()
+                .instance_builder()
+                .normalized_coords(coords.iter().copied())
+                .build()
+        };
         Instance {
             font: self.clone(),
+            shaper,
             values,
             coords,
         }
@@ -93,9 +104,23 @@ impl Instance {
         &self.coords
     }
 
+    /// The shaper's view of the font at this location.
+    pub(crate) fn shaper(&self) -> &harfrust::Font {
+        &self.shaper
+    }
+
     /// Whether this is the font's default location.
     pub fn is_default(&self) -> bool {
         self.coords.is_empty()
+    }
+}
+
+impl std::fmt::Debug for Instance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Instance")
+            .field("font", &self.font)
+            .field("values", &self.values)
+            .finish()
     }
 }
 
@@ -109,7 +134,7 @@ impl Eq for Instance {}
 
 /// `s` as an OpenType tag: one to four printable ASCII characters, padded with spaces (`"wght"`,
 /// `"ab"` is `"ab  "`); a space may only follow the others.
-fn tag_of(s: &str) -> Option<Tag> {
+pub(crate) fn tag_of(s: &str) -> Option<Tag> {
     let bytes = s.as_bytes();
     if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(|b| (0x20..=0x7E).contains(b)) {
         return None;

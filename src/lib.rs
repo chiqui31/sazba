@@ -4,8 +4,10 @@
 
 mod curves;
 mod font;
+mod shape;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
+pub use shape::{Glyph, shape};
 
 /// All possible errors.
 #[derive(Debug)]
