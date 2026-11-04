@@ -4,9 +4,12 @@
 
 mod curves;
 mod font;
+mod raster;
+mod render;
 mod shape;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
+pub use render::{Mask, render};
 pub use shape::{Glyph, shape};
 
 /// All possible errors.

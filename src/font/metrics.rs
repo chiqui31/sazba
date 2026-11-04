@@ -27,7 +27,7 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FontRef, TableProvider};
 
 use super::{Font, Instance, OutlineKind};
-use crate::curves::Bounds;
+use crate::curves::Path;
 
 /// Where a font's line metrics come from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,13 +307,12 @@ fn mvar_delta(font: &FontRef, coords: &[NormalizedCoord], tag: &[u8; 4]) -> f32 
 /// of its curves. `None` when the font doesn't map the character or its outline is empty.
 fn glyph_extent(font: &FontRef, location: LocationRef, c: char) -> Option<(f32, f32)> {
     let glyph = font.charmap().map(c).filter(|g| g.to_u32() != 0)?;
-    let mut bounds = Bounds::default();
+    let mut path = Path::default();
     let settings = DrawSettings::unhinted(Size::unscaled(), location);
     font.outline_glyphs()
         .get(glyph)?
-        .draw(settings, &mut bounds)
+        .draw(settings, &mut path)
         .ok()?;
-    bounds
-        .rect()
+    path.bounds()
         .map(|[_, bottom, _, top]| (bottom as f32, top as f32))
 }
