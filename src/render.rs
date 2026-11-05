@@ -55,6 +55,37 @@ impl Mask {
     }
 }
 
+impl Mask {
+    /// The ink in one colour: each pixel `color` (RGB), as opaque as the mask covers it.
+    pub fn filled(&self, color: [u8; 3]) -> Image {
+        let [r, g, b] = color;
+        Image {
+            left: self.left,
+            top: self.top,
+            width: self.width,
+            height: self.height,
+            pixels: self.coverage.iter().flat_map(|&a| [r, g, b, a]).collect(),
+        }
+    }
+}
+
+/// An RGBA image at a position: the box at (`left`, `top`) in pixels, x rightward and y downward,
+/// `width` × `height` pixels, and per pixel row by row from the top, red, green, blue and alpha,
+/// 0 to 255 each. The colour isn't multiplied by the alpha ("straight" alpha).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Image {
+    /// The box's left edge.
+    pub left: i32,
+    /// The box's top edge.
+    pub top: i32,
+    /// The box's width.
+    pub width: u32,
+    /// The box's height.
+    pub height: u32,
+    /// The pixels, `4 × width × height` values.
+    pub pixels: Vec<u8>,
+}
+
 /// Renders `glyphs`, shaped with `instance`, as one line of type `size` pixels high (one em):
 /// the pen starts at `origin`, on the baseline, and moves right by each glyph's advance.
 ///

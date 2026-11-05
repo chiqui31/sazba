@@ -4,12 +4,14 @@
 
 mod curves;
 mod font;
+mod psd;
 mod raster;
 mod render;
 mod shape;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
-pub use render::{Mask, render};
+pub use psd::{Document, Layer};
+pub use render::{Image, Mask, render};
 pub use shape::{Glyph, shape};
 
 /// All possible errors.
