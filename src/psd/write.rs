@@ -42,6 +42,14 @@ impl Out {
         self.bytes(&v.to_be_bytes());
     }
 
+    pub(super) fn f32(&mut self, v: f32) {
+        self.bytes(&v.to_be_bytes());
+    }
+
+    pub(super) fn f64(&mut self, v: f64) {
+        self.bytes(&v.to_be_bytes());
+    }
+
     pub(super) fn zeros(&mut self, n: usize) {
         self.0.resize(self.0.len() + n, 0);
     }

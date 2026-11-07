@@ -10,7 +10,7 @@ mod render;
 mod shape;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
-pub use psd::{Document, Layer};
+pub use psd::{Content, Document, Layer, PointType};
 pub use render::{Image, Mask, render};
 pub use shape::{Glyph, shape};
 

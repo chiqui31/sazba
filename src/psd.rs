@@ -12,9 +12,14 @@
 //!
 //! Pixels are stored in RLE (PackBits, row by row).
 
+mod descriptor;
+mod engine_data;
+mod text;
 mod write;
 
 use crate::{Error, Image, Result};
+pub use text::PointType;
+use text::{Typeset, typeset};
 use write::{Out, rle};
 
 /// The largest width or height of a canvas or a layer: PSD's limit (beyond it, Photoshop writes
@@ -33,13 +38,28 @@ const MAX_LAYERS: usize = i16::MAX as usize;
 /// The resolution written, in pixels per inch: Photoshop's default for screen documents.
 const DPI: u32 = 72;
 
-/// A raster layer: an image with a name, an opacity and a visibility.
+/// Photoshop's text gamma ("Blend Text Colors Using Gamma", 1.45): type is mixed with what is
+/// under it in linear light raised to 1 / 1.45, so its anti-aliased edges blend as Photoshop
+/// blends them (lighter over dark than a mix of the stored values).
+const TEXT_GAMMA: f32 = 1.45;
+
+/// What a layer holds.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    /// Pixels, at their position on the canvas; they may reach past it.
+    Raster(Image),
+    /// Point type: Photoshop draws it from the file's pixels, and sets it again when it is
+    /// edited.
+    PointType(PointType),
+}
+
+/// A layer: its content, a name, an opacity and a visibility.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// The name in the Layers panel.
     pub name: String,
-    /// The pixels, at their position on the canvas; they may reach past it.
-    pub image: Image,
+    /// What the layer holds.
+    pub content: Content,
     /// From 0, transparent, to 1, as opaque as the pixels are.
     pub opacity: f32,
     /// Whether the layer is shown (the eye in the Layers panel); a hidden layer is kept but not
@@ -48,24 +68,43 @@ pub struct Layer {
 }
 
 impl Layer {
-    /// A visible, fully opaque layer of `image`.
+    /// A visible, fully opaque raster layer of `image`.
     pub fn new(name: impl Into<String>, image: Image) -> Layer {
         Layer {
             name: name.into(),
-            image,
+            content: Content::Raster(image),
+            opacity: 1.0,
+            visible: true,
+        }
+    }
+
+    /// A visible, fully opaque type layer, named by its text as Photoshop names one.
+    pub fn point_type(text: PointType) -> Layer {
+        Layer {
+            name: text.text.clone(),
+            content: Content::PointType(text),
             opacity: 1.0,
             visible: true,
         }
     }
 }
 
+/// A layer as written: a type layer set and drawn.
+#[derive(Clone, Debug)]
+enum Drawn {
+    Raster,
+    Type(Typeset),
+}
+
 /// A document: a transparent canvas and layers, stacked in the order they are added, the first
 /// at the bottom.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Document {
     width: u32,
     height: u32,
     layers: Vec<Layer>,
+    /// Each layer as written, in the same order.
+    drawn: Vec<Drawn>,
 }
 
 impl Document {
@@ -88,6 +127,7 @@ impl Document {
             width,
             height,
             layers: Vec::new(),
+            drawn: Vec::new(),
         })
     }
 
@@ -106,33 +146,15 @@ impl Document {
         &self.layers
     }
 
-    /// Adds `layer` on top of the others.
+    /// Adds `layer` on top of the others. Point type is set and drawn here, so that a layer
+    /// that can't be written is refused now, not when the file is.
     ///
-    /// Fails when its image's pixels aren't `4 × width × height` values, a side of it is over
-    /// 30,000 pixels or it reaches past ±2³¹, its opacity isn't from 0 to 1, its name is over 255
-    /// characters, or the document already holds 32,767 layers.
+    /// Fails when its opacity isn't from 0 to 1, its name is over 255 characters, the document
+    /// already holds 32,767 layers, or its content can't be written: an image whose pixels aren't
+    /// `4 × width × height` values, over 30,000 pixels a side or reaching past ±2³¹, or point
+    /// type that [`PointType`] refuses.
     pub fn add(&mut self, layer: Layer) -> Result<()> {
         let name = &layer.name;
-        let image = &layer.image;
-        let (w, h) = (image.width, image.height);
-        if usize::try_from(u64::from(w) * u64::from(h) * 4).ok() != Some(image.pixels.len()) {
-            return Err(Error::Invalid(format!(
-                "layer {name:?}: {} values for a {w} × {h} image, not 4 per pixel",
-                image.pixels.len()
-            )));
-        }
-        if w > MAX_SIDE || h > MAX_SIDE {
-            return Err(Error::Invalid(format!(
-                "layer {name:?}: {w} × {h} pixels, over PSD's {MAX_SIDE} a side"
-            )));
-        }
-        if image.left.checked_add_unsigned(w).is_none()
-            || image.top.checked_add_unsigned(h).is_none()
-        {
-            return Err(Error::Invalid(format!(
-                "layer {name:?}: its image reaches too far from the canvas"
-            )));
-        }
         if !(0.0..=1.0).contains(&layer.opacity) {
             return Err(Error::Invalid(format!(
                 "layer {name:?}: the opacity must be from 0 to 1, not {}",
@@ -149,8 +171,35 @@ impl Document {
                 "a document holds at most {MAX_LAYERS} layers"
             )));
         }
+        let drawn = match &layer.content {
+            Content::Raster(image) => {
+                check_image(name, image)?;
+                Drawn::Raster
+            }
+            Content::PointType(t) => {
+                let index = self
+                    .drawn
+                    .iter()
+                    .filter(|d| matches!(d, Drawn::Type(_)))
+                    .count();
+                let set = typeset(t, index as i32)
+                    .map_err(|e| Error::Invalid(format!("layer {name:?}: {e}")))?;
+                check_image(name, &set.image)?;
+                Drawn::Type(set)
+            }
+        };
         self.layers.push(layer);
+        self.drawn.push(drawn);
         Ok(())
+    }
+
+    /// The pixels of layer `i`.
+    fn image(&self, i: usize) -> Option<&Image> {
+        match (self.layers.get(i).map(|l| &l.content), self.drawn.get(i)) {
+            (Some(Content::Raster(image)), _) => Some(image),
+            (_, Some(Drawn::Type(set))) => Some(&set.image),
+            _ => None,
+        }
     }
 
     /// The merged image: the visible layers composited bottom to top on the transparent canvas,
@@ -162,8 +211,18 @@ impl Document {
             .try_reserve_exact(len)
             .map_err(|_| Error::Invalid(format!("not enough memory for a {len}-byte image")))?;
         pixels.resize(len, 0);
-        for layer in self.layers.iter().filter(|l| l.visible && l.opacity > 0.0) {
-            self.draw(&mut pixels, &layer.image, layer.opacity);
+        for (i, layer) in self.layers.iter().enumerate() {
+            let Some(image) = self
+                .image(i)
+                .filter(|_| layer.visible && layer.opacity > 0.0)
+            else {
+                continue;
+            };
+            let gamma = match layer.content {
+                Content::PointType(_) => TEXT_GAMMA,
+                Content::Raster(_) => 1.0,
+            };
+            self.draw(&mut pixels, image, layer.opacity, gamma);
         }
         Ok(Image {
             left: 0,
@@ -174,8 +233,9 @@ impl Document {
         })
     }
 
-    /// Composites `image` over `canvas`, the part on the canvas.
-    fn draw(&self, canvas: &mut [u8], image: &Image, opacity: f32) {
+    /// Composites `image` over `canvas`, the part on the canvas, mixing colours with `gamma`
+    /// (see [`over`]).
+    fn draw(&self, canvas: &mut [u8], image: &Image, opacity: f32, gamma: f32) {
         let (cw, ch) = (i64::from(self.width), i64::from(self.height));
         let (left, top) = (i64::from(image.left), i64::from(image.top));
         let (iw, ih) = (i64::from(image.width), i64::from(image.height));
@@ -186,7 +246,7 @@ impl Document {
                 if let (Some(s), Some(d)) =
                     (image.pixels.get(from..from + 4), canvas.get_mut(to..to + 4))
                 {
-                    over(d, s, opacity);
+                    over(d, s, opacity, gamma);
                 }
             }
         }
@@ -265,8 +325,9 @@ impl Document {
         let count = self.layers.len() as i16;
         out.i16(if alpha { -count } else { count });
         let mut channels = Vec::new();
+        let empty = Image::default();
         for (i, layer) in self.layers.iter().enumerate() {
-            let image = &layer.image;
+            let image = self.image(i).unwrap_or(&empty);
             // Transparency (-1), red (0), green (1) and blue (2); an empty image has none.
             let data = if image.pixels.is_empty() {
                 vec![None; 4]
@@ -324,6 +385,9 @@ impl Document {
             out.pad_from(start, 4);
             block(out, b"luni", &unicode_name(&layer.name));
             block(out, b"lyid", &(i as u32 + 1).to_be_bytes());
+            if let Some(Drawn::Type(set)) = self.drawn.get(i) {
+                block(out, b"TySh", &set.tysh);
+            }
             out.end_len(extra)?;
             channels.push(data);
         }
@@ -342,8 +406,9 @@ impl Document {
     }
 }
 
-/// `src` over `dst`, straight RGBA, `src`'s alpha scaled by `opacity`.
-fn over(dst: &mut [u8], src: &[u8], opacity: f32) {
+/// `src` over `dst`, straight RGBA, `src`'s alpha scaled by `opacity`. With a `gamma` other than
+/// 1, the colours are mixed in linear light raised to 1 / `gamma` (see [`TEXT_GAMMA`]).
+fn over(dst: &mut [u8], src: &[u8], opacity: f32, gamma: f32) {
     let unit = |v: u8| f32::from(v) / 255.0;
     let sa = unit(src[3]) * opacity;
     if sa <= 0.0 {
@@ -351,11 +416,66 @@ fn over(dst: &mut [u8], src: &[u8], opacity: f32) {
     }
     let da = unit(dst[3]);
     let a = sa + da * (1.0 - sa);
+    let encode = |v: f32| {
+        if gamma == 1.0 {
+            v
+        } else {
+            srgb_to_linear(v).powf(1.0 / gamma)
+        }
+    };
+    let decode = |v: f32| {
+        if gamma == 1.0 {
+            v
+        } else {
+            linear_to_srgb(v.max(0.0).powf(gamma))
+        }
+    };
     for c in 0..3 {
-        let v = (unit(src[c]) * sa + unit(dst[c]) * da * (1.0 - sa)) / a;
-        dst[c] = (v * 255.0).round() as u8;
+        let mixed = (encode(unit(src[c])) * sa + encode(unit(dst[c])) * da * (1.0 - sa)) / a;
+        dst[c] = (decode(mixed).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     dst[3] = (a * 255.0).round() as u8;
+}
+
+/// An sRGB value, 0 to 1, in linear light.
+fn srgb_to_linear(v: f32) -> f32 {
+    if v <= 0.040_45 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// A linear-light value, 0 to 1, in sRGB.
+fn linear_to_srgb(v: f32) -> f32 {
+    if v <= 0.003_130_8 {
+        v * 12.92
+    } else {
+        1.055 * v.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Checks that `image` can be written as layer `name`'s pixels: `4 × width × height` values, at
+/// most 30,000 pixels a side, its box within ±2³¹.
+fn check_image(name: &str, image: &Image) -> Result<()> {
+    let (w, h) = (image.width, image.height);
+    if usize::try_from(u64::from(w) * u64::from(h) * 4).ok() != Some(image.pixels.len()) {
+        return Err(Error::Invalid(format!(
+            "layer {name:?}: {} values for a {w} × {h} image, not 4 per pixel",
+            image.pixels.len()
+        )));
+    }
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(Error::Invalid(format!(
+            "layer {name:?}: {w} × {h} pixels, over PSD's {MAX_SIDE} a side"
+        )));
+    }
+    if image.left.checked_add_unsigned(w).is_none() || image.top.checked_add_unsigned(h).is_none() {
+        return Err(Error::Invalid(format!(
+            "layer {name:?}: its image reaches too far from the canvas"
+        )));
+    }
+    Ok(())
 }
 
 /// An image resource: signature, id, an empty name, then the data's length and the data, padded
@@ -427,15 +547,27 @@ mod tests {
     fn a_layer_is_composited_over_the_layers_below() {
         // Half-opaque red over opaque blue: half and half, opaque.
         let mut d = [0, 0, 255, 255];
-        over(&mut d, &[255, 0, 0, 255], 0.5);
+        over(&mut d, &[255, 0, 0, 255], 0.5, 1.0);
         assert_eq!(d, [128, 0, 128, 255]);
         // Over nothing, the colour is kept and the alpha scaled.
         let mut d = [0, 0, 0, 0];
-        over(&mut d, &[10, 20, 30, 200], 0.5);
+        over(&mut d, &[10, 20, 30, 200], 0.5, 1.0);
         assert_eq!(d, [10, 20, 30, 100]);
         // Nothing over something leaves it.
         let mut d = [1, 2, 3, 4];
-        over(&mut d, &[255, 255, 255, 0], 1.0);
+        over(&mut d, &[255, 255, 255, 0], 1.0, 1.0);
         assert_eq!(d, [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn type_edges_blend_lighter_over_dark_with_the_text_gamma() {
+        // White at half coverage over black: lighter than the plain mix, 128.
+        let mut d = [0, 0, 0, 255];
+        over(&mut d, &[255, 255, 255, 128], 1.0, TEXT_GAMMA);
+        assert!(d[0] > 140 && d[3] == 255, "{d:?}");
+        // Opaque or absent type is the same either way.
+        let mut d = [0, 0, 0, 255];
+        over(&mut d, &[200, 100, 50, 255], 1.0, TEXT_GAMMA);
+        assert_eq!(d, [200, 100, 50, 255]);
     }
 }

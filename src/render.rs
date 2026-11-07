@@ -110,47 +110,13 @@ pub fn render(
             "the origin must be finite, not {origin:?}"
         )));
     }
-    let face = instance.font().face()?;
-    let outlines = face.outline_glyphs();
-    let settings = || DrawSettings::unhinted(Size::new(size), LocationRef::new(instance.coords()));
-    let px = f64::from(size);
-
-    // Each glyph's outline, in pixels with y up, and where its origin goes.
-    let mut placed: Vec<(Path, f64, f64)> = Vec::new();
-    let mut pen = f64::from(origin.0);
-    for glyph in glyphs {
-        let x = pen + f64::from(glyph.x_offset) * px;
-        let y = f64::from(origin.1) - f64::from(glyph.y_offset) * px;
-        pen += f64::from(glyph.advance) * px;
-        let Some(outline) = outlines.get(GlyphId::new(glyph.id)) else {
-            continue;
-        };
-        let mut path = Path::default();
-        outline.draw(settings(), &mut path).map_err(|e| {
-            Error::Font(format!(
-                "damaged font: glyph {} can't be drawn: {e}",
-                glyph.id
-            ))
-        })?;
-        placed.push((path, x, y));
-    }
-
-    // The ink's bounds, in pixels with y down.
-    let Some([x0, y0, x1, y1]) = placed
-        .iter()
-        .filter_map(|(path, x, y)| {
-            let [l, b, r, t] = path.bounds()?;
-            Some([x + l, y - t, x + r, y - b])
-        })
-        .reduce(|a, b| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
-        })
-    else {
+    let placed = place(
+        instance,
+        glyphs,
+        size,
+        (f64::from(origin.0), f64::from(origin.1)),
+    )?;
+    let Some([x0, y0, x1, y1]) = ink(&placed) else {
         return Ok(Mask {
             left: 0,
             top: 0,
@@ -193,4 +159,59 @@ pub fn render(
         height: height as u32,
         coverage: area.coverage(),
     })
+}
+
+/// A glyph's outline in pixels, y up, and where its origin goes, y down.
+pub(crate) type Placed = (Path, f64, f64);
+
+/// The outlines of `glyphs` at `size` pixels to the em, the pen starting at `origin`; glyphs
+/// without an outline (spaces) are left out. Fails when an outline is damaged.
+pub(crate) fn place(
+    instance: &Instance,
+    glyphs: &[Glyph],
+    size: f32,
+    origin: (f64, f64),
+) -> Result<Vec<Placed>> {
+    let face = instance.font().face()?;
+    let outlines = face.outline_glyphs();
+    let settings = || DrawSettings::unhinted(Size::new(size), LocationRef::new(instance.coords()));
+    let px = f64::from(size);
+    let mut placed = Vec::new();
+    let mut pen = origin.0;
+    for glyph in glyphs {
+        let x = pen + f64::from(glyph.x_offset) * px;
+        let y = origin.1 - f64::from(glyph.y_offset) * px;
+        pen += f64::from(glyph.advance) * px;
+        let Some(outline) = outlines.get(GlyphId::new(glyph.id)) else {
+            continue;
+        };
+        let mut path = Path::default();
+        outline.draw(settings(), &mut path).map_err(|e| {
+            Error::Font(format!(
+                "damaged font: glyph {} can't be drawn: {e}",
+                glyph.id
+            ))
+        })?;
+        placed.push((path, x, y));
+    }
+    Ok(placed)
+}
+
+/// The exact bounds of the ink, `[left, top, right, bottom]` in pixels with y down; `None`
+/// without ink.
+pub(crate) fn ink(placed: &[Placed]) -> Option<[f64; 4]> {
+    placed
+        .iter()
+        .filter_map(|(path, x, y)| {
+            let [l, b, r, t] = path.bounds()?;
+            Some([x + l, y - t, x + r, y - b])
+        })
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })
 }
