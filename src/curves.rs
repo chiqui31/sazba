@@ -30,6 +30,15 @@ impl Segment {
         }
     }
 
+    /// The first point, and the others in order: control points, then the last.
+    fn points(&self) -> (Point, Vec<Point>) {
+        match *self {
+            Segment::Line(a, b) => (a, vec![b]),
+            Segment::Quad(a, b, c) => (a, vec![b, c]),
+            Segment::Cubic(a, b, c, d) => (a, vec![b, c, d]),
+        }
+    }
+
     /// The point at `t` (0 at the first point, 1 at the last).
     fn at(&self, t: f64) -> Point {
         let u = 1.0 - t;
@@ -118,7 +127,7 @@ impl Segment {
     }
 }
 
-/// The real roots of `a t² + b t + c`, none when every t is (or none is) one.
+/// The real roots of `a t² + b t + c`; none when every t is a root, or none is.
 fn quadratic_roots(a: f64, b: f64, c: f64) -> Vec<f64> {
     // A near-zero `a`, relative to the others, is a linear equation: the quadratic formula would
     // lose its precision there.
@@ -133,18 +142,37 @@ fn quadratic_roots(a: f64, b: f64, c: f64) -> Vec<f64> {
     vec![(-b + sq) / (2.0 * a), (-b - sq) / (2.0 * a)]
 }
 
-/// An outline drawn into it as a pen, recorded as segments; each contour closed by a line back
-/// to its start when it doesn't end there.
+/// An outline recorded as segments by drawing into it as a pen; each contour is closed by a line
+/// back to its start when it doesn't end there.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Path {
     segments: Vec<Segment>,
+    /// Where each contour starts in `segments`.
+    contours: Vec<usize>,
     /// The current contour's first point, `None` when no contour is open.
     start: Option<Point>,
     /// The pen's position.
     at: Point,
 }
 
+/// The longest move of a point when an outline grows, in radii: a square corner moves √2, and
+/// sharper tips are held to this so they don't spike.
+const MITER_LIMIT: f64 = 2.0;
+
 impl Path {
+    /// A rectangle from (`x0`, `y0`) to (`x1`, `y1`).
+    pub(crate) fn rectangle(x0: f64, y0: f64, x1: f64, y1: f64) -> Path {
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        Path {
+            segments: (0..4)
+                .map(|i| Segment::Line(corners[i], corners[(i + 1) % 4]))
+                .collect(),
+            contours: vec![0],
+            start: None,
+            at: (x0, y0),
+        }
+    }
+
     /// The segments, contour after contour.
     pub(crate) fn segments(&self) -> &[Segment] {
         &self.segments
@@ -166,9 +194,103 @@ impl Path {
     pub(crate) fn map(&self, f: impl Fn(Point) -> Point) -> Path {
         Path {
             segments: self.segments.iter().map(|s| s.map(&f)).collect(),
+            contours: self.contours.clone(),
             start: self.start.map(&f),
             at: f(self.at),
         }
+    }
+
+    /// The outline grown by `radius` on every side, as FreeType's `FT_Outline_EmboldenXY` grows
+    /// one: each point, on or off the curve, moves outward along the bisector of the edges to its
+    /// neighbors, so straight edges move by the radius and curves stay curves. Outward is told
+    /// by the whole outline's direction, so holes shrink as the ink grows. A sharp tip moves at
+    /// most twice the radius.
+    pub(crate) fn embolden(&self, radius: f64) -> Path {
+        let mut out = self.clone();
+        if !(radius.is_finite() && radius > 0.0) {
+            return out;
+        }
+        // Each contour's points in order: its start, then each segment's other points. The
+        // closing point, back at the start, isn't repeated.
+        let contours: Vec<(std::ops::Range<usize>, Vec<Point>)> = self
+            .contour_ranges()
+            .map(|range| {
+                let mut points = Vec::new();
+                for segment in &self.segments[range.clone()] {
+                    let (first, rest) = segment.points();
+                    if points.is_empty() {
+                        points.push(first);
+                    }
+                    points.extend(rest);
+                }
+                if points.len() > 1 && points.first() == points.last() {
+                    points.pop();
+                }
+                (range, points)
+            })
+            .collect();
+        // Twice the outline's signed area: its sign tells which side is outside.
+        let area: f64 = contours
+            .iter()
+            .map(|(_, p)| {
+                p.iter()
+                    .zip(p.iter().cycle().skip(1))
+                    .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
+                    .sum::<f64>()
+            })
+            .sum();
+        if !(area.is_finite() && area != 0.0) {
+            return out;
+        }
+        let sign = area.signum();
+        for (range, points) in &contours {
+            let n = points.len();
+            let moved: Vec<Point> = (0..n)
+                .map(|k| {
+                    let (dx, dy) = grow(points, k, sign);
+                    (points[k].0 + dx * radius, points[k].1 + dy * radius)
+                })
+                .collect();
+            // The segments again, through the moved points.
+            let mut next = 0;
+            let mut take = || {
+                let p = moved[next % n];
+                next += 1;
+                p
+            };
+            let mut from = take();
+            for segment in &mut out.segments[range.clone()] {
+                *segment = match *segment {
+                    Segment::Line(..) => Segment::Line(from, take()),
+                    Segment::Quad(..) => {
+                        let c = take();
+                        Segment::Quad(from, c, take())
+                    }
+                    Segment::Cubic(..) => {
+                        let (c0, c1) = (take(), take());
+                        Segment::Cubic(from, c0, c1, take())
+                    }
+                };
+                from = segment.points().1.last().copied().unwrap_or(from);
+            }
+        }
+        out
+    }
+
+    /// Each contour's range in `segments`, empty ones left out.
+    fn contour_ranges(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let ends = self
+            .contours
+            .iter()
+            .skip(1)
+            .copied()
+            .chain([self.segments.len()]);
+        self.contours
+            .iter()
+            .copied()
+            .zip(ends)
+            .filter(|(a, b)| a < b)
+            .map(|(a, b)| a..b)
     }
 
     fn push(&mut self, segment: Segment, to: Point) {
@@ -182,6 +304,7 @@ impl OutlinePen for Path {
         self.close();
         self.at = (f64::from(x), f64::from(y));
         self.start = Some(self.at);
+        self.contours.push(self.segments.len());
     }
 
     fn line_to(&mut self, x: f32, y: f32) {
@@ -210,6 +333,42 @@ impl OutlinePen for Path {
                 self.push(Segment::Line(self.at, start), start);
             }
         }
+    }
+}
+
+/// How point `k` of a closed contour moves when it grows by 1: along the bisector of the edges
+/// from the previous and to the next distinct points, `1 / cos(half the turn)` long, held to
+/// [`MITER_LIMIT`]. `sign` is the sign of the outline's area: outward is right of the direction
+/// of travel when it is positive.
+fn grow(points: &[Point], k: usize, sign: f64) -> (f64, f64) {
+    let n = points.len();
+    let at = points[k];
+    let apart = |q: &Point| (q.0 - at.0).hypot(q.1 - at.1) > 1e-9;
+    let prev = (1..n).map(|i| points[(k + n - i) % n]).find(apart);
+    let next = (1..n).map(|i| points[(k + i) % n]).find(apart);
+    let (Some(a), Some(b)) = (prev, next) else {
+        return (0.0, 0.0);
+    };
+    let unit = |(x, y): (f64, f64)| {
+        let l = x.hypot(y);
+        (x / l, y / l)
+    };
+    let (e0, e1) = (
+        unit((at.0 - a.0, at.1 - a.1)),
+        unit((b.0 - at.0, b.1 - at.1)),
+    );
+    let normal = |e: (f64, f64)| (sign * e.1, -sign * e.0);
+    let (n0, n1) = (normal(e0), normal(e1));
+    let d = 1.0 + n0.0 * n1.0 + n0.1 * n1.1;
+    if d < 1e-9 {
+        return (0.0, 0.0);
+    }
+    let (x, y) = ((n0.0 + n1.0) / d, (n0.1 + n1.1) / d);
+    let len = x.hypot(y);
+    if len > MITER_LIMIT {
+        (x * MITER_LIMIT / len, y * MITER_LIMIT / len)
+    } else {
+        (x, y)
     }
 }
 
@@ -271,5 +430,57 @@ mod tests {
         let mut n = 0;
         Segment::Line((0.0, 0.0), (3.0, 4.0)).flatten(0.01, |_, _| n += 1);
         assert_eq!(n, 1);
+    }
+
+    /// A closed contour through `points`, drawn as a pen draws it.
+    fn polygon(points: &[(f32, f32)]) -> Path {
+        let mut p = Path::default();
+        p.move_to(points[0].0, points[0].1);
+        for &(x, y) in &points[1..] {
+            p.line_to(x, y);
+        }
+        p.close();
+        p
+    }
+
+    #[test]
+    fn an_outline_grows_by_the_radius_either_way_round() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let mut reversed = square;
+        reversed.reverse();
+        for points in [square, reversed] {
+            let grown = polygon(&points).embolden(0.5).bounds();
+            assert_eq!(grown, Some([-0.5, -0.5, 10.5, 10.5]), "{points:?}");
+        }
+        // A square with a square hole, drawn the other way round: the hole shrinks.
+        let mut p = polygon(&square);
+        let hole = polygon(&[(3.0, 3.0), (3.0, 7.0), (7.0, 7.0), (7.0, 3.0)]);
+        p.segments.extend(hole.segments.iter().copied());
+        p.contours.push(4);
+        let grown = p.embolden(0.5);
+        let inner = Path {
+            segments: grown.segments[4..].to_vec(),
+            contours: vec![0],
+            ..Path::default()
+        };
+        assert_eq!(inner.bounds(), Some([3.5, 3.5, 6.5, 6.5]));
+    }
+
+    #[test]
+    fn a_sharp_tip_moves_no_further_than_twice_the_radius() {
+        let grown = polygon(&[(0.0, 0.0), (10.0, 0.0), (5.0, 100.0)]).embolden(1.0);
+        let top = grown.bounds().map(|b| b[3]);
+        assert!(top.is_some_and(|t| close(t, 102.0)), "{top:?}");
+    }
+
+    #[test]
+    fn curves_stay_curves_when_an_outline_grows() {
+        let mut p = Path::default();
+        p.move_to(0.0, 0.0);
+        p.quad_to(5.0, 10.0, 10.0, 0.0);
+        p.close();
+        let grown = p.embolden(1.0);
+        assert!(matches!(grown.segments()[0], Segment::Quad(..)));
+        assert!(grown.bounds().is_some_and(|b| b[3] > 5.0 && b[1] < 0.0));
     }
 }

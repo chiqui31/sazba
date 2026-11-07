@@ -46,7 +46,7 @@ fn rendered_type_round_trips_as_a_raster_layer() {
         [-1, 0, 1, 2]
     );
 
-    // The merged image: the type's colour against white, and its transparency.
+    // The merged image: the type's color against white, and its transparency.
     let merged = doc.composite().unwrap();
     assert_eq!(psd.merged[3], plane(&merged, 3));
     let inked = merged.pixels.chunks(4).position(|p| p[3] == 255).unwrap();

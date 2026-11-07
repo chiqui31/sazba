@@ -6,18 +6,21 @@
 //! the pixels until the text is edited, then sets it again from the EngineData: the two describe
 //! the same type.
 //!
-//! The document's `Txt2` block, which modern Photoshop reads before EngineData, isn't written:
-//! Photoshop reads the EngineData instead, which holds everything point type in one style needs
-//! but a variable font's location.
+//! Photoshop reads the type from its EngineData, which holds its text, styles and frame, but not
+//! a variable font's location: type in a variable font is written at the font's default location
+//! only.
 
 use skrifa::raw::TableProvider;
 
 use super::descriptor::{Descriptor, Value as D};
 use super::engine_data::{self as ed, Value as E, dict, real, reals};
 use super::write::Out;
-use crate::layout::set_line;
+use crate::curves::Path;
+use crate::layout::{
+    FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, set_line,
+};
 use crate::render::{ink, outline, paint};
-use crate::{CharStyle, Error, Image, OutlineKind, Result, Span};
+use crate::{Caps, CharStyle, Error, Image, OutlineKind, Position, Result, Span};
 
 /// The font of EngineData's default style sheet, as Photoshop names it: the sheet is listed in
 /// every file, though no run uses it.
@@ -60,6 +63,8 @@ impl PointType {
 pub(super) struct Typeset {
     pub(super) image: Image,
     pub(super) tysh: Vec<u8>,
+    /// Whether a span has faux bold or italic in a variable font.
+    pub(super) faux_in_variable_font: bool,
 }
 
 /// Sets `t`, the document's type layer number `index`. Fails when it has no span, its text has
@@ -86,16 +91,36 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
     let line = set_line(&t.spans)?;
 
     // The outlines in text space (pixels, the origin at the baseline's start, y down), by span.
-    let mut by_span: Vec<Vec<crate::curves::Path>> = vec![Vec::new(); t.spans.len()];
+    // Faux italic slants them, faux bold grows them by half its widening on every side.
+    let mut by_span: Vec<Vec<Path>> = vec![Vec::new(); t.spans.len()];
     for g in &line.glyphs {
         let st = &t.spans[g.span].style;
         let scale = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
-        by_span[g.span].extend(outline(&st.font, g.id, st.size, (g.x, g.y), scale)?);
+        let slant = if st.faux_italic {
+            FAUX_ITALIC_DEGREES.to_radians().tan()
+        } else {
+            0.0
+        };
+        let Some(path) = outline(&st.font, g.id, g.size as f32, (g.x, g.y), scale, slant)? else {
+            continue;
+        };
+        let path = if st.faux_bold {
+            path.embolden(f64::from(FAUX_BOLD) / 2.0 * g.size)
+        } else {
+            path
+        };
+        by_span[g.span].push(path);
     }
+    // The ink is the glyphs': the box Photoshop writes leaves the lines out.
     let ink = ink(&by_span.concat());
-    // On the canvas, painted span after span in their colours.
+    for (i, span) in t.spans.iter().enumerate() {
+        if let Some((x0, x1)) = line.reach[i] {
+            by_span[i].extend(decorations(&span.style, x0, x1));
+        }
+    }
+    // On the canvas, painted span after span in their colors.
     let (ox, oy) = (f64::from(t.origin.0), f64::from(t.origin.1));
-    let groups: Vec<([u8; 3], Vec<crate::curves::Path>)> = t
+    let groups: Vec<([u8; 3], Vec<Path>)> = t
         .spans
         .iter()
         .zip(&by_span)
@@ -121,7 +146,44 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
         ];
     }
     let tysh = tysh(t, index, text_box, ink.unwrap_or(text_box))?;
-    Ok(Typeset { image, tysh })
+    Ok(Typeset {
+        image,
+        tysh,
+        faux_in_variable_font: t.spans.iter().any(|s| s.style.faux_in_variable_font()),
+    })
+}
+
+/// A span's underline and strikethrough, as rectangles in text space from `x0` to `x1` along the
+/// line, as thick as the font's underline:
+///
+/// * the underline centered halfway between the font's underline position and its bounding box's
+///   bottom (none when the position is below that bottom), at the span's size and baseline
+///   shift: a superscript or subscript keeps the line's underline, as Photoshop draws it;
+/// * the strikethrough at half the x-height, through the glyphs as drawn: a superscript's
+///   through the superscript.
+fn decorations(style: &CharStyle, x0: f64, x1: f64) -> Vec<Path> {
+    let m = style.font.metrics();
+    let mut lines = Vec::new();
+    let line = |size: f64, y: f64| {
+        let half = f64::from(m.underline_thickness) * size / 2.0;
+        Path::rectangle(x0, y - half, x1, y + half)
+    };
+    if style.underline {
+        if let Some(center) = m.underline_center() {
+            let size = f64::from(style.size);
+            lines.push(line(
+                size,
+                f64::from(center) * size - f64::from(style.baseline_shift),
+            ));
+        }
+    }
+    if style.strikethrough {
+        let (size, shift) = style.placed_size();
+        let (size, shift) = (f64::from(size), f64::from(shift));
+        let height = f64::from(m.strikethrough_center()) * size * f64::from(style.vertical_scale);
+        lines.push(line(size, -height - shift));
+    }
+    lines
 }
 
 /// Whether `c` breaks a line: line feed, carriage return, the Unicode line and paragraph
@@ -184,7 +246,7 @@ fn engine_data(t: &PointType) -> Result<E> {
     let length = E::Int(text.encode_utf16().count() as i64);
 
     // The fonts, each listed once, then the default sheet's.
-    let mut fonts: Vec<(String, i64, bool)> = Vec::new();
+    let mut fonts: Vec<(String, i64, bool, i64)> = Vec::new();
     let mut font_of = Vec::new();
     for span in &t.spans {
         let font = span.style.font.font();
@@ -192,6 +254,8 @@ fn engine_data(t: &PointType) -> Result<E> {
             font.postscript_name().to_string(),
             script(font)?,
             font.kind() == OutlineKind::TrueType,
+            // Synthesized styles: 1 italic, 2 bold, 3 both.
+            i64::from(span.style.faux_italic) + 2 * i64::from(span.style.faux_bold),
         );
         let i = match fonts.iter().position(|f| *f == entry) {
             Some(i) => i,
@@ -203,15 +267,15 @@ fn engine_data(t: &PointType) -> Result<E> {
         font_of.push(i as i64);
     }
     let default_font = fonts.len() as i64;
-    fonts.push((DEFAULT_FONT.into(), 0, false));
+    fonts.push((DEFAULT_FONT.into(), 0, false, 0));
     let font_set = fonts
         .iter()
-        .map(|(name, script, truetype)| {
+        .map(|(name, script, truetype, synthetic)| {
             dict([
                 ("Name", E::String(name.clone())),
                 ("Script", E::Int(*script)),
                 ("FontType", E::Int(i64::from(*truetype))),
-                ("Synthetic", E::Int(0)),
+                ("Synthetic", E::Int(*synthetic)),
             ])
         })
         .collect();
@@ -317,11 +381,11 @@ fn engine_data(t: &PointType) -> Result<E> {
         ("TheNormalParagraphSheet", E::Int(0)),
         // Photoshop's own values: it takes a missing one as 0, and would draw synthetic small
         // caps, superscripts and subscripts at size 0.
-        ("SuperscriptSize", real(0.583)),
-        ("SuperscriptPosition", real(0.333)),
-        ("SubscriptSize", real(0.583)),
-        ("SubscriptPosition", real(0.333)),
-        ("SmallCapSize", real(0.7)),
+        ("SuperscriptSize", real(f64::from(POSITION_SIZE))),
+        ("SuperscriptPosition", real(f64::from(POSITION_SHIFT))),
+        ("SubscriptSize", real(f64::from(POSITION_SIZE))),
+        ("SubscriptPosition", real(f64::from(POSITION_SHIFT))),
+        ("SmallCapSize", real(f64::from(SMALL_CAPS_SIZE))),
     ]);
     Ok(dict([
         (
@@ -379,8 +443,8 @@ fn character(font: i64, style: &CharStyle) -> E {
     dict([
         ("Font", E::Int(font)),
         ("FontSize", real(f64::from(style.size))),
-        ("FauxBold", E::Bool(false)),
-        ("FauxItalic", E::Bool(false)),
+        ("FauxBold", E::Bool(style.faux_bold)),
+        ("FauxItalic", E::Bool(style.faux_italic)),
         ("AutoLeading", E::Bool(true)),
         ("Leading", real(0.0)),
         ("HorizontalScale", real(f64::from(style.horizontal_scale))),
@@ -389,10 +453,24 @@ fn character(font: i64, style: &CharStyle) -> E {
         ("AutoKerning", E::Bool(true)),
         ("Kerning", E::Int(0)),
         ("BaselineShift", real(f64::from(style.baseline_shift))),
-        ("FontCaps", E::Int(0)),
-        ("FontBaseline", E::Int(0)),
-        ("Underline", E::Bool(false)),
-        ("Strikethrough", E::Bool(false)),
+        (
+            "FontCaps",
+            E::Int(match style.caps {
+                Caps::Normal => 0,
+                Caps::SmallCaps => 1,
+                Caps::AllCaps => 2,
+            }),
+        ),
+        (
+            "FontBaseline",
+            E::Int(match style.position {
+                Position::Normal => 0,
+                Position::Superscript => 1,
+                Position::Subscript => 2,
+            }),
+        ),
+        ("Underline", E::Bool(style.underline)),
+        ("Strikethrough", E::Bool(style.strikethrough)),
         ("Ligatures", E::Bool(style.ligatures)),
         ("DLigatures", E::Bool(false)),
         ("BaselineDirection", E::Int(2)),

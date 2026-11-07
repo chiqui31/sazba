@@ -61,7 +61,7 @@ impl Font {
                 let location = axes.location(settings.iter().copied());
                 (values, location.coords().to_vec())
             }
-            // A loaded font's face always reads; were it not to, the default location.
+            // A loaded font's face always reads; if it didn't, the instance would be the default.
             Err(_) => (Vec::new(), Vec::new()),
         };
         // The default location is stored empty, so that it equals the instance of no values.

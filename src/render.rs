@@ -58,7 +58,7 @@ impl Mask {
 }
 
 impl Mask {
-    /// The ink in one colour: each pixel `color` (RGB), as opaque as the mask covers it.
+    /// The ink in one color: each pixel `color` (RGB), as opaque as the mask covers it.
     pub fn filled(&self, color: [u8; 3]) -> Image {
         let [r, g, b] = color;
         Image {
@@ -73,7 +73,7 @@ impl Mask {
 
 /// An RGBA image at a position: the box at (`left`, `top`) in pixels, x rightward and y downward,
 /// `width` × `height` pixels, and per pixel row by row from the top, red, green, blue and alpha,
-/// 0 to 255 each. The colour isn't multiplied by the alpha ("straight" alpha).
+/// 0 to 255 each. The color isn't multiplied by the alpha ("straight" alpha).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Image {
     /// The box's left edge.
@@ -119,7 +119,7 @@ pub fn render(
         let x = pen + f64::from(glyph.x_offset) * px;
         let y = f64::from(origin.1) - f64::from(glyph.y_offset) * px;
         pen += f64::from(glyph.advance) * px;
-        paths.extend(outline(instance, glyph.id, size, (x, y), (1.0, 1.0))?);
+        paths.extend(outline(instance, glyph.id, size, (x, y), (1.0, 1.0), 0.0)?);
     }
     let Some(b) = pixel_box(&paths)? else {
         return Ok(Mask {
@@ -140,14 +140,16 @@ pub fn render(
 }
 
 /// Glyph `id`'s outline at `size` pixels to the em, its origin at `at` on the canvas (y down),
-/// scaled across and up from the origin by `scale`; `None` for a glyph without one (a space).
-/// Fails when the outline is damaged.
+/// scaled across and up from the origin by `scale`, and slanted: each point moved right by
+/// `slant` times its height above the baseline. `None` for a glyph without one (a space). Fails
+/// when the outline is damaged.
 pub(crate) fn outline(
     instance: &Instance,
     id: u32,
     size: f32,
     at: (f64, f64),
     scale: (f64, f64),
+    slant: f64,
 ) -> Result<Option<Path>> {
     let face = instance.font().face()?;
     let outlines = face.outline_glyphs();
@@ -160,7 +162,10 @@ pub(crate) fn outline(
         .draw(settings, &mut path)
         .map_err(|e| Error::Font(format!("damaged font: glyph {id} can't be drawn: {e}")))?;
     let ((x, y), (sx, sy)) = (at, scale);
-    Ok(Some(path.map(|(px, py)| (x + px * sx, y - py * sy))))
+    Ok(Some(path.map(|(px, py)| {
+        let up = py * sy;
+        (x + px * sx + up * slant, y - up)
+    })))
 }
 
 /// The exact bounds of the ink, `[left, top, right, bottom]` in pixels with y down; `None`
@@ -176,15 +181,15 @@ pub(crate) fn ink(paths: &[Path]) -> Option<[f64; 4]> {
     })
 }
 
-/// Paints each group of outlines in its colour, the later ones over the earlier: an image of the
-/// smallest box of whole pixels holding the ink, empty without ink. Fails as [`render`] does on
-/// a box too large.
+/// Paints each group of outlines in its color, the later ones over the earlier:
+/// an image of the smallest box of whole pixels holding the ink, empty without ink.
+/// Fails as [`render`] does on a box too large.
 pub(crate) fn paint(groups: &[([u8; 3], Vec<Path>)]) -> Result<Image> {
     let all: Vec<Path> = groups.iter().flat_map(|(_, p)| p.iter().cloned()).collect();
     let Some(b) = pixel_box(&all)? else {
         return Ok(Image::default());
     };
-    // Transparent pixels keep the first colour, as a mask filled in one colour has it.
+    // Transparent pixels keep the first color, as a mask filled in one color has it.
     let [r, g, bl] = groups.first().map_or([0; 3], |(c, _)| *c);
     let len = b.width * b.height;
     let mut pixels = Vec::new();

@@ -13,7 +13,7 @@ impl Out {
         self.0
     }
 
-    /// How many bytes are written.
+    /// The number of bytes written so far.
     pub(super) fn len(&self) -> usize {
         self.0.len()
     }

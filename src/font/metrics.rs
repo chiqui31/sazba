@@ -6,13 +6,13 @@
 //! * **Heights are measured on glyphs**, which many fonts declare wrongly or not at all: cap
 //!   height is the top of `X`, x-height the top of `x`, ascender the top of `d`; each the exact
 //!   top of the outline's curves.
-//! * **The em box** is one em tall, centred on half the cap height the font declares: the
+//! * **The em box** is one em tall, centered on half the cap height the font declares: the
 //!   reference for "the top of a character" in area type, leading and vertical type.
 //! * **The underline** comes from each outline format's own source. TrueType: `post`'s position
-//!   (the line's centre) and thickness, against `head`'s bounding box. CFF: the top DICT's
-//!   `UnderlinePosition` (the centre, 100 units down by default) and `UnderlineThickness` (50
+//!   (the line's center) and thickness, against `head`'s bounding box. CFF: the top DICT's
+//!   `UnderlinePosition` (the center, 100 units down by default) and `UnderlineThickness` (50
 //!   units), against its `FontBBox`; `post` is ignored. CFF2: `post`'s position is the line's top,
-//!   moved to its centre by half the font's own thickness. A thickness of 0 is drawn 0.05 em. The
+//!   moved to its center by half the font's own thickness. A thickness of 0 is drawn 0.05 em. The
 //!   strikethrough takes the underline's thickness.
 //!
 //! A variable font is measured at its instance's location: the glyphs are drawn there, and the
@@ -59,12 +59,12 @@ pub struct Metrics {
     pub x_height: f32,
     /// The top of `d`, the ascender; the em box top when the font has no `d`.
     pub d_height: f32,
-    /// The top of the em box: one em centred on half the cap height the font declares (OS/2's,
+    /// The top of the em box: one em centered on half the cap height the font declares (OS/2's,
     /// else the lower of the tops of `H` and `O`), not on [`Metrics::cap_height`]; 0.88 em when
     /// the font gives neither.
     pub em_box_top: f32,
-    /// The font's underline position, the line's centre, positive below the baseline; 0.1 em
-    /// when the font gives none. The line is drawn lower, at [`Metrics::underline_centre`].
+    /// The font's underline position, the line's center, positive below the baseline; 0.1 em
+    /// when the font gives none. The line is drawn lower, at [`Metrics::underline_center`].
     pub underline_position: f32,
     /// The thickness of the underline and the strikethrough; 0.05 em when the font gives none.
     pub underline_thickness: f32,
@@ -77,16 +77,16 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    /// The centre of the underline, positive below the baseline: halfway between
+    /// The center of the underline, positive below the baseline: halfway between
     /// [`Metrics::underline_position`] and [`Metrics::underline_bbox_bottom`]. `None` when the
     /// position is below that bottom: no underline is drawn.
-    pub fn underline_centre(&self) -> Option<f32> {
+    pub fn underline_center(&self) -> Option<f32> {
         let floor = self.underline_bbox_bottom;
         (self.underline_position <= floor + 1e-4).then_some((self.underline_position + floor) / 2.0)
     }
 
-    /// The centre of the strikethrough, above the baseline: half the x-height.
-    pub fn strikethrough_centre(&self) -> f32 {
+    /// The center of the strikethrough, above the baseline: half the x-height.
+    pub fn strikethrough_center(&self) -> f32 {
         self.x_height / 2.0
     }
 }
@@ -100,8 +100,8 @@ const UNDERLINE_THICKNESS: f32 = 0.05;
 /// A measurement this close to 0, in em, is taken as missing.
 const MISSING: f32 = 0.005;
 
-/// The metrics of a font whose tables can't be read; never met, as a font is checked when it is
-/// loaded.
+/// The metrics of a font whose tables can't be read; never used, since every font is checked
+/// when it is loaded.
 const FALLBACK: Metrics = Metrics {
     ascent: 0.8,
     descent: 0.2,
@@ -164,7 +164,7 @@ fn measure(font: &FontRef, coords: &[NormalizedCoord], kind: OutlineKind) -> Met
         }
     };
 
-    // The em box is centred on the declared cap height: OS/2's, else the lower of the tops of
+    // The em box is centered on the declared cap height: OS/2's, else the lower of the tops of
     // H and O (in a symbol font, of the characters it maps them to, U+F048 and U+F04F).
     let declared_cap = font
         .os2()
@@ -207,7 +207,7 @@ fn measure(font: &FontRef, coords: &[NormalizedCoord], kind: OutlineKind) -> Met
         }
         None => {
             // `post`'s, 0.1 em down without it; a CFF2 font's is the line's top, moved to its
-            // centre by half the font's own thickness (none when it gives 0).
+            // center by half the font's own thickness (none when it gives 0).
             let (position, thickness) = font.post().map_or((0.1, 0.0), |post| {
                 (
                     -em(f32::from(post.underline_position().to_i16())),
@@ -245,7 +245,7 @@ fn measure(font: &FontRef, coords: &[NormalizedCoord], kind: OutlineKind) -> Met
 }
 
 /// A CFF font's underline, from its top DICT, in font units positive below the baseline: the
-/// position (the line's centre, 100 by default), the thickness (50 by default) and the bottom of
+/// position (the line's center, 100 by default), the thickness (50 by default) and the bottom of
 /// `FontBBox` (`None` when it doesn't reach below the baseline). `None` when the table can't be
 /// read.
 fn cff_underline(font: &FontRef) -> Option<(f32, f32, Option<f32>)> {

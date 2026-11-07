@@ -1,4 +1,4 @@
-//! Shaping: the glyphs that draw a text, and where each one goes.
+//! Shaping: the glyphs that draw text, and where each one goes.
 //!
 //! The text is shaped whole, as one line, by HarfRust (the Rust port of HarfBuzz): characters
 //! become glyphs through the font's `cmap`, then its `GSUB` substitutions (ligatures, contextual
@@ -31,7 +31,7 @@ pub struct Glyph {
 /// `features` turns OpenType features on or off for the whole text: a tag and a value,
 /// 1 on and 0 off, or an alternate's number (`[("liga", 0), ("ss01", 1)]`).
 /// Those the shaper applies by default (`kern`, `liga`, the forms of the script…) stay on unless
-///  given 0. A tag that isn't one is ignored, and so is a feature the font doesn't have.
+/// given 0. A tag that isn't one is ignored, and so is a feature the font doesn't have.
 pub fn shape<S: AsRef<str>>(
     instance: &Instance,
     text: &str,

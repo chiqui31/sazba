@@ -146,7 +146,7 @@ pub fn read(data: &[u8]) -> Psd {
     let channels = r.u16();
     let (height, width) = (r.u32(), r.u32());
     assert_eq!((r.u16(), r.u16()), (8, 3), "8 bits, RGB");
-    assert_eq!(r.u32(), 0, "colour mode data");
+    assert_eq!(r.u32(), 0, "color mode data");
 
     let end = r.u32() as usize + r.at;
     let mut resources = Vec::new();

@@ -90,7 +90,7 @@ fn heights_are_measured_on_the_outlines() {
 }
 
 #[test]
-fn the_em_box_is_centred_on_the_declared_cap_height() {
+fn the_em_box_is_centered_on_the_declared_cap_height() {
     // Noto Sans: OS/2's cap height 714, so the box spans 0.857 to -0.143.
     let m = test_font("NotoSans-Regular.ttf").metrics();
     assert!(near(m.em_box_top, 0.5 + 0.714 / 2.0), "{m:?}");
@@ -119,28 +119,28 @@ fn the_underline_comes_from_each_outline_formats_own_source() {
             (m.underline_thickness * 1000.0).round(),
         )
     };
-    // TrueType: `post`'s position is the line's centre; a thickness of 0 is drawn 0.05 em and
-    // keeps the position. The line is centred against `head`'s bounding box.
+    // TrueType: `post`'s position is the line's center; a thickness of 0 is drawn 0.05 em and
+    // keeps the position. The line is centered against `head`'s bounding box.
     let m = with_post("NotoSans-Regular.ttf", -250, 120);
     assert_eq!(underline(m), (250.0, 120.0));
     assert!(
         near(m.underline_bbox_bottom, 0.6) && near(m.bbox_bottom, 0.6),
         "{m:?}"
     );
-    assert_eq!(m.underline_centre().map(|c| near(c, 0.425)), Some(true));
+    assert_eq!(m.underline_center().map(|c| near(c, 0.425)), Some(true));
     assert_eq!(
         underline(with_post("NotoSans-Regular.ttf", -250, 0)),
         (250.0, 50.0)
     );
     // CFF: the top DICT's position (75 units down) and default thickness; `post` is ignored.
-    // The line is centred against the CFF FontBBox (295 units down), not `head`'s.
+    // The line is centered against the CFF FontBBox (295 units down), not `head`'s.
     let m = with_post("CffSans-Subset.otf", -200, 120);
     assert_eq!(underline(m), (75.0, 50.0));
     assert!(
         near(m.underline_bbox_bottom, 0.295) && near(m.bbox_bottom, 0.6),
         "{m:?}"
     );
-    // CFF2: `post`'s position is the line's top, so its centre is half the thickness lower.
+    // CFF2: `post`'s position is the line's top, so its center is half the thickness lower.
     let cff2 = "Cff2Serif-Variable.otf";
     assert_eq!(underline(with_post(cff2, -50, 50)), (75.0, 50.0));
     assert_eq!(underline(with_post(cff2, -50, 120)), (110.0, 120.0));
@@ -151,16 +151,16 @@ fn the_underline_comes_from_each_outline_formats_own_source() {
 fn an_underline_below_the_bounding_box_isnt_drawn() {
     // Noto Sans JP: 125 units down; its bounding box reaches lower.
     let m = test_font("NotoSansJP-Regular.ttf").metrics();
-    assert!(m.underline_centre().is_some(), "{m:?}");
+    assert!(m.underline_center().is_some(), "{m:?}");
     // The box raised to 100 units down, above the underline.
     let m = edited("NotoSansJP-Regular.ttf", &[(b"head", 38, -100)]).metrics();
-    assert_eq!(m.underline_centre(), None, "{m:?}");
+    assert_eq!(m.underline_center(), None, "{m:?}");
 }
 
 #[test]
-fn the_strikethrough_is_centred_on_half_the_x_height() {
+fn the_strikethrough_is_centered_on_half_the_x_height() {
     let m = test_font("NotoSans-Regular.ttf").metrics();
-    assert!(near(m.strikethrough_centre(), 0.536 / 2.0), "{m:?}");
+    assert!(near(m.strikethrough_center(), 0.536 / 2.0), "{m:?}");
 }
 
 #[test]

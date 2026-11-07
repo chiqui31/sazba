@@ -9,7 +9,7 @@ mod psd;
 mod render;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
-pub use layout::{CharStyle, Glyph, Span, shape};
+pub use layout::{Caps, CharStyle, Glyph, Position, Span, shape};
 pub use psd::{Content, Document, Layer, PointType};
 pub use render::{Image, Mask, render};
 
@@ -47,6 +47,33 @@ impl std::error::Error for Error {
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
         Error::Io(e)
+    }
+}
+
+/// A setting written to a PSD that Photoshop treats differently from Sazba. The file is still
+/// written; the warning names the layer and says what Photoshop does with the setting. A
+/// document collects them as its layers are added (see [`Document::warnings`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Warning {
+    /// Faux bold or faux italic in a variable font, in type layer `layer`. Sazba draws them;
+    /// Photoshop doesn't apply them to a variable font, and draws the text without them once it
+    /// is edited.
+    FauxStyleInVariableFont {
+        /// The layer's name.
+        layer: String,
+    },
+}
+
+impl std::fmt::Display for Warning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Warning::FauxStyleInVariableFont { layer } => write!(
+                f,
+                "layer {layer:?}: faux bold or italic in a variable font, which Photoshop \
+                 doesn't apply: the text loses it when edited in Photoshop"
+            ),
+        }
     }
 }
 

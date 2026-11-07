@@ -1,104 +1,12 @@
-//! Character styles: spans, and the settings that change the layout (font, size, colour,
+//! Character styles: spans, and the settings that change the layout (font, size, color, tracking,
 //! tracking, scales, baseline shift, ligatures).
 
-use super::reader::{Engine, Value, engine_data, read, tysh};
-use sazba::{CharStyle, Document, Font, Instance, Layer, PointType, Span, shape};
-
-fn instance(name: &str) -> Instance {
-    let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
-    Font::from_file(path, 0).unwrap().default_instance()
-}
-
-fn noto() -> Instance {
-    instance("NotoSans-Regular.ttf")
-}
-
-/// What the tests check of one type layer, written and read back.
-struct Written {
-    /// The text box and the ink box, left, top, right, bottom, in text space.
-    bounds: [f64; 4],
-    ink: [f64; 4],
-    engine: Engine,
-    /// The layer's box on the canvas and its pixels (RGBA).
-    left: i32,
-    top: i32,
-    width: usize,
-    pixels: Vec<[u8; 4]>,
-}
-
-fn written(t: PointType) -> Written {
-    let mut doc = Document::new(600, 200).unwrap();
-    doc.add(Layer::point_type(t)).unwrap();
-    let psd = read(&doc.to_psd().unwrap());
-    let layer = &psd.layers[0];
-    let t = tysh(layer.block("TySh").unwrap());
-    let rect = |key: &str| {
-        let Some(Value::Descriptor(d)) = t.text.get(key) else {
-            panic!("no {key}");
-        };
-        ["Left", "Top ", "Rght", "Btom"].map(|k| match d.get(k) {
-            Some(Value::UnitFloat(_, v)) => *v,
-            v => panic!("{k}: {v:?}"),
-        })
-    };
-    let Some(Value::RawData(data)) = t.text.get("EngineData") else {
-        panic!("no EngineData");
-    };
-    let [top, left, _, right] = layer.bounds;
-    let planes: Vec<&Vec<u8>> = layer
-        .channels
-        .iter()
-        .map(|c| c.1.as_ref().unwrap())
-        .collect();
-    let pixels = (0..planes[0].len())
-        .map(|i| [planes[1][i], planes[2][i], planes[3][i], planes[0][i]])
-        .collect();
-    Written {
-        bounds: rect("bounds"),
-        ink: rect("boundingBox"),
-        engine: engine_data(data),
-        left,
-        top,
-        width: (right - left) as usize,
-        pixels,
-    }
-}
-
-/// `text` in `style`, from (20, 100).
-fn one(text: &str, style: CharStyle) -> Written {
-    written(PointType::new(text, style, (20.0, 100.0)))
-}
-
-/// The style runs: each one's length and style sheet.
-fn runs(w: &Written) -> Vec<(i64, Engine)> {
-    let Engine::Array(lengths) = w.engine.at("EngineDict/StyleRun/RunLengthArray") else {
-        panic!("no lengths");
-    };
-    let Engine::Array(runs) = w.engine.at("EngineDict/StyleRun/RunArray") else {
-        panic!("no runs");
-    };
-    lengths
-        .iter()
-        .zip(runs)
-        .map(|(n, r)| {
-            let Engine::Int(n) = n else { panic!("{n:?}") };
-            (*n, r.at("StyleSheet/StyleSheetData").clone())
-        })
-        .collect()
-}
-
-fn near(a: f64, b: f64) -> bool {
-    (a - b).abs() < 1e-3
-}
-
-/// The width of `text` at `size` in Noto Sans, in pixels, kerned.
-fn advance(text: &str, size: f64) -> f64 {
-    let glyphs = shape(&noto(), text, &[] as &[(&str, u32)]).unwrap();
-    glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>() * size
-}
+use super::reader::Engine;
+use super::{advance, instance, near, noto, one, runs, written};
+use sazba::{CharStyle, Document, Layer, PointType, Span};
 
 #[test]
-fn each_span_is_a_style_run_and_is_drawn_in_its_colour() {
+fn each_span_is_a_style_run_and_is_drawn_in_its_color() {
     let red = CharStyle {
         color: [220, 0, 0],
         ..CharStyle::new(&noto(), 48.0)
@@ -241,7 +149,7 @@ fn a_baseline_shift_moves_the_span_up() {
 }
 
 #[test]
-fn ligatures_off_draws_each_letter_and_ligatures_cross_colours() {
+fn ligatures_off_draws_each_letter_and_ligatures_cross_colors() {
     let with = one("fi", CharStyle::new(&noto(), 40.0));
     let without = one(
         "fi",
@@ -254,8 +162,8 @@ fn ligatures_off_draws_each_letter_and_ligatures_cross_colours() {
     // Noto Sans's f and i are 344 and 258 units, the ligature 602.
     assert!(near(without.bounds[2], (0.344 + 0.258) * 40.0) && with.ink != without.ink);
     assert_eq!(runs(&without)[0].1.at("Ligatures"), &Engine::Bool(false));
-    // f and i in two colours, one font and the same features: shaped together, still a
-    // ligature. (The same file loaded twice is two fonts, shaped apart.)
+    // f and i in two colors, one font and the same features: shaped together, still a ligature.
+    // (The same file loaded twice is two fonts, shaped apart.)
     let font = noto();
     let red = CharStyle {
         color: [255, 0, 0],

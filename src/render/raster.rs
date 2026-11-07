@@ -22,8 +22,8 @@ pub(crate) struct Area {
 }
 
 impl Area {
-    /// An empty box of `width` × `height` pixels; `None` when its memory can't be had (a huge
-    /// box fails instead of aborting the process).
+    /// An empty box of `width` × `height` pixels; `None` when its memory can't be allocated (a
+    /// huge box fails instead of aborting the process).
     pub(crate) fn new(width: usize, height: usize) -> Option<Area> {
         let len = width.checked_add(2)?.checked_mul(height)?;
         let mut acc = Vec::new();
@@ -184,14 +184,14 @@ mod tests {
 
     #[test]
     fn a_shape_past_the_box_keeps_its_visible_part() {
-        // A diamond centred on the box's top left corner: the quarter inside, 8 pixels' worth.
+        // A diamond centered on the box's top left corner: the quarter inside, 8 pixels' worth.
         let c = cover(6, 6, &[&[(0.0, -4.0), (4.0, 0.0), (0.0, 4.0), (-4.0, 0.0)]]);
         assert!((total(&c) - 8.0).abs() < 0.02, "{}", total(&c));
     }
 
     #[test]
     fn a_circle_covers_pi_r_squared() {
-        // Four cubics, radius 10, centred in a 24 × 24 box.
+        // Four cubics, radius 10, centered in a 24 × 24 box.
         let (r, k, o) = (10.0, 0.552_284_75 * 10.0, 12.0);
         let mut area = Area::new(24, 24).unwrap();
         let p = |x: f64, y: f64| (o + x, o + y);

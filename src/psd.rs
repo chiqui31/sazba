@@ -3,7 +3,7 @@
 //!
 //! A PSD file is, in order:
 //! * **the header**: the signature `8BPS`, version 1, channels, canvas size, 8 bits, RGB;
-//! * **colour mode data**: none for RGB;
+//! * **color mode data**: none for RGB;
 //! * **image resources**: the resolution and version info;
 //! * **layer and mask information**: a record per layer, bottom to top (its box, channels,
 //!   opacity, flags and name), then each layer's channels: transparency, red, green and blue;
@@ -17,7 +17,7 @@ mod engine_data;
 mod text;
 mod write;
 
-use crate::{Error, Image, Result};
+use crate::{Error, Image, Result, Warning};
 pub use text::PointType;
 use text::{Typeset, typeset};
 use write::{Out, rle};
@@ -105,6 +105,7 @@ pub struct Document {
     layers: Vec<Layer>,
     /// Each layer as written, in the same order.
     drawn: Vec<Drawn>,
+    warnings: Vec<Warning>,
 }
 
 impl Document {
@@ -128,6 +129,7 @@ impl Document {
             height,
             layers: Vec::new(),
             drawn: Vec::new(),
+            warnings: Vec::new(),
         })
     }
 
@@ -144,6 +146,12 @@ impl Document {
     /// The layers, bottom to top.
     pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+
+    /// The warnings raised by the layers added so far, in the order they were added: settings
+    /// that Photoshop treats differently from Sazba (see [`Warning`]).
+    pub fn warnings(&self) -> &[Warning] {
+        &self.warnings
     }
 
     /// Adds `layer` on top of the others. Point type is set and drawn here, so that a layer
@@ -188,6 +196,11 @@ impl Document {
                     e => e,
                 })?;
                 check_image(name, &set.image)?;
+                if set.faux_in_variable_font {
+                    self.warnings.push(Warning::FauxStyleInVariableFont {
+                        layer: name.clone(),
+                    });
+                }
                 Drawn::Type(set)
             }
         };
@@ -236,7 +249,7 @@ impl Document {
         })
     }
 
-    /// Composites `image` over `canvas`, the part on the canvas, mixing colours with `gamma`
+    /// Composites `image` over `canvas`, the part on the canvas, mixing colors with `gamma`
     /// (see [`over`]).
     fn draw(&self, canvas: &mut [u8], image: &Image, opacity: f32, gamma: f32) {
         let (cw, ch) = (i64::from(self.width), i64::from(self.height));
@@ -271,7 +284,7 @@ impl Document {
         out.u32(self.width);
         out.u16(8);
         out.u16(3); // RGB
-        out.u32(0); // no colour mode data
+        out.u32(0); // no color mode data
 
         let resources = out.begin_len();
         resource(&mut out, 1005, &resolution_info());
@@ -287,7 +300,7 @@ impl Document {
         out.u32(0); // no global layer mask
         out.end_len(section)?;
 
-        // The merged image's channels, its colour against white where it isn't opaque (an empty
+        // The merged image's channels, its color against white where it isn't opaque (an empty
         // document is white); RLE, every row count first, then every row.
         out.u16(1);
         let width = self.width as usize;
@@ -364,7 +377,7 @@ impl Document {
             out.u8(0);
             let extra = out.begin_len();
             out.u32(0); // no layer mask
-            // Blending ranges, grey then red, green and blue: blending throughout.
+            // Blending ranges, gray then red, green and blue: blending throughout.
             out.u32(32);
             for _ in 0..4 {
                 out.bytes(&[0, 0, 255, 255, 0, 0, 255, 255]);
@@ -410,7 +423,7 @@ impl Document {
 }
 
 /// `src` over `dst`, straight RGBA, `src`'s alpha scaled by `opacity`. With a `gamma` other than
-/// 1, the colours are mixed in linear light raised to 1 / `gamma` (see [`TEXT_GAMMA`]).
+/// 1, the colors are mixed in linear light raised to 1 / `gamma` (see [`TEXT_GAMMA`]).
 fn over(dst: &mut [u8], src: &[u8], opacity: f32, gamma: f32) {
     let unit = |v: u8| f32::from(v) / 255.0;
     let sa = unit(src[3]) * opacity;
@@ -552,7 +565,7 @@ mod tests {
         let mut d = [0, 0, 255, 255];
         over(&mut d, &[255, 0, 0, 255], 0.5, 1.0);
         assert_eq!(d, [128, 0, 128, 255]);
-        // Over nothing, the colour is kept and the alpha scaled.
+        // Over nothing, the color is kept and the alpha scaled.
         let mut d = [0, 0, 0, 0];
         over(&mut d, &[10, 20, 30, 200], 0.5, 1.0);
         assert_eq!(d, [10, 20, 30, 100]);

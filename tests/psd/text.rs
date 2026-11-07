@@ -64,7 +64,7 @@ fn point_type_is_its_rendered_pixels_and_a_tysh_block() {
     assert_eq!(layer.name, "Hamburg");
     let keys: Vec<&str> = layer.blocks.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, ["luni", "lyid", "TySh"]);
-    // The pixels are the type rendered at its origin, in its colour.
+    // The pixels are the type rendered at its origin, in its color.
     let glyphs = shape(&noto(), "Hamburg", &[] as &[(&str, u32)]).unwrap();
     let image = render(&noto(), &glyphs, 48.0, (20.5, 70.0))
         .unwrap()
@@ -135,7 +135,7 @@ fn the_text_box_runs_from_the_em_box_top_to_the_bounding_box_bottom() {
 }
 
 #[test]
-fn engine_data_holds_the_text_font_size_and_colour() {
+fn engine_data_holds_the_text_font_size_and_color() {
     let (_, e) = type_of(&written(vec![Layer::point_type(red_hamburg())]), 0);
     assert_eq!(
         e.at("EngineDict/Editor/Text"),
@@ -150,7 +150,7 @@ fn engine_data_holds_the_text_font_size_and_colour() {
     assert_eq!(style.at("FontSize"), &Engine::Real(48.0));
     let argb = [1.0, 200.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0];
     let Engine::Array(values) = style.at("FillColor/Values") else {
-        panic!("no colour");
+        panic!("no color");
     };
     for (v, expected) in values.iter().zip(argb) {
         assert!(
