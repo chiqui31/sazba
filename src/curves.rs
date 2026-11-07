@@ -162,6 +162,15 @@ impl Path {
         })
     }
 
+    /// The path with every point moved by `f` (see [`Segment::map`]).
+    pub(crate) fn map(&self, f: impl Fn(Point) -> Point) -> Path {
+        Path {
+            segments: self.segments.iter().map(|s| s.map(&f)).collect(),
+            start: self.start.map(&f),
+            at: f(self.at),
+        }
+    }
+
     fn push(&mut self, segment: Segment, to: Point) {
         self.segments.push(segment);
         self.at = to;

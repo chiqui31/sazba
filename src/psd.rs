@@ -81,7 +81,7 @@ impl Layer {
     /// A visible, fully opaque type layer, named by its text as Photoshop names one.
     pub fn point_type(text: PointType) -> Layer {
         Layer {
-            name: text.text.clone(),
+            name: text.text(),
             content: Content::PointType(text),
             opacity: 1.0,
             visible: true,
@@ -182,8 +182,11 @@ impl Document {
                     .iter()
                     .filter(|d| matches!(d, Drawn::Type(_)))
                     .count();
-                let set = typeset(t, index as i32)
-                    .map_err(|e| Error::Invalid(format!("layer {name:?}: {e}")))?;
+                let set = typeset(t, index as i32).map_err(|e| match e {
+                    Error::Font(m) => Error::Font(format!("layer {name:?}: {m}")),
+                    Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
+                    e => e,
+                })?;
                 check_image(name, &set.image)?;
                 Drawn::Type(set)
             }

@@ -6,6 +6,7 @@
 
 mod raster;
 mod reader;
+mod styles;
 mod text;
 
 use sazba::Image;
