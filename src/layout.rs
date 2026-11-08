@@ -1,5 +1,5 @@
-//! Setting a line of spans: each glyph's place and size in text space (pixels, the origin at the
-//! start of the baseline, y down), each span's reach along the line, and the line's box.
+//! Setting spans on lines: each glyph's place and size in text space (pixels, the origin at the
+//! start of the first baseline, y down), each span's reach along its line, and each line's box.
 //!
 //! * **Runs.** Consecutive spans in the same font with the same shaping features are shaped
 //!   together, so kerning, ligatures and joining carry across a change of color, size or
@@ -14,15 +14,21 @@
 //!   character (cluster), unscaled; the line's last one doesn't count in its width.
 //! * **Scales and shift.** The horizontal scale widens glyphs and advances, the vertical scale
 //!   heightens glyphs from the baseline, and the baseline shift moves a span up.
+//! * **Lines.** Text is cut into lines at every return (`breaks.rs`). The first baseline is the
+//!   origin's; each next one is lower by its line's leading, 120 % of the largest type size on
+//!   it. An empty line takes the size of the return that ends it.
 
+mod breaks;
 mod shape;
 mod style;
 
+pub(crate) use breaks::written;
+pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub use shape::{Glyph, shape};
-pub use style::{Caps, CharStyle, Position, Span};
 pub(crate) use style::{
-    FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE,
+    AUTO_LEADING, FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE,
 };
+pub use style::{Caps, CharStyle, Position, Span};
 
 use crate::Result;
 
@@ -40,9 +46,11 @@ pub(crate) struct Placed {
     pub(crate) size: f64,
 }
 
-/// A line of spans, set.
+/// A line of spans, set. Its glyphs and reaches are measured from the start of its own baseline.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Line {
+    /// Where its baseline is, below the first line's.
+    pub(crate) baseline: f64,
     /// The glyphs, in drawing order.
     pub(crate) glyphs: Vec<Placed>,
     /// For each span, where it starts and ends along the line, with its tracking; `None` for a
@@ -56,8 +64,30 @@ pub(crate) struct Line {
     pub(crate) bottom: f64,
 }
 
-/// Sets `spans` on one line. Fails when a run can't be shaped.
-pub(crate) fn set_line(spans: &[Span]) -> Result<Line> {
+/// Sets `spans` on as many lines as their returns make. Fails when a run can't be shaped.
+pub(crate) fn set_lines(spans: &[Span]) -> Result<Vec<Line>> {
+    let mut lines: Vec<Line> = Vec::new();
+    for l in breaks::lines(spans) {
+        let mut line = set_line(&l.spans, l.end)?;
+        // The line's leading: the largest of its spans', else its return's.
+        let sizes = l.spans.iter().filter(|s| !s.text.is_empty());
+        let size = sizes
+            .map(|s| s.style.size)
+            .reduce(f32::max)
+            .or(l.spans.get(l.end).map(|s| s.style.size))
+            .unwrap_or(0.0);
+        line.baseline = match lines.last() {
+            Some(previous) => previous.baseline + f64::from(AUTO_LEADING * size),
+            None => 0.0,
+        };
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+/// Sets `spans`, which hold no return, on one line; an empty line takes the size of span `end`.
+/// Fails when a run can't be shaped.
+fn set_line(spans: &[Span], end: usize) -> Result<Line> {
     let mut glyphs = Vec::new();
     let mut reach: Vec<Option<(f64, f64)>> = vec![None; spans.len()];
     let mut pen = 0.0;
@@ -130,7 +160,7 @@ pub(crate) fn set_line(spans: &[Span]) -> Result<Line> {
     // each at its size, scale and shift.
     let mut sized: Vec<&Span> = spans.iter().filter(|s| !s.text.is_empty()).collect();
     if sized.is_empty() {
-        sized.extend(spans.first());
+        sized.extend(spans.get(end));
     }
     let (mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY);
     for span in sized {
@@ -142,6 +172,7 @@ pub(crate) fn set_line(spans: &[Span]) -> Result<Line> {
         bottom = bottom.max(f64::from(m.bbox_bottom) * height - f64::from(shift));
     }
     Ok(Line {
+        baseline: 0.0,
         glyphs,
         reach,
         width,

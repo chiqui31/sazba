@@ -22,6 +22,8 @@ pub(super) enum Value {
     Real(f64),
     /// `true` or `false`.
     Bool(bool),
+    /// A name, `/CoolTypeFont`: in `Txt2`, the class of the dictionary it opens.
+    Name(&'static str),
 }
 
 /// A dictionary of `items`.
@@ -45,6 +47,46 @@ pub(super) fn write(root: &Value) -> Vec<u8> {
     write_value(root, 0, &mut out);
     out.push(b'\n');
     out
+}
+
+/// The `Txt2` text of `root`, the top dictionary, compact as Photoshop writes it: on one line,
+/// its keys at the top level without the enclosing `<< >>`, single spaces between tokens.
+pub(super) fn write_compact(root: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Value::Dict(items) = root {
+        compact_items(items, &mut out);
+    }
+    out
+}
+
+/// Writes ` /key value` for each item.
+fn compact_items(items: &[(&'static str, Value)], out: &mut Vec<u8>) {
+    for (key, value) in items {
+        out.extend_from_slice(b" /");
+        out.extend_from_slice(key.as_bytes());
+        out.push(b' ');
+        compact(value, out);
+    }
+}
+
+/// Writes `v` on one line.
+fn compact(v: &Value, out: &mut Vec<u8>) {
+    match v {
+        Value::Dict(items) => {
+            out.extend_from_slice(b"<<");
+            compact_items(items, out);
+            out.extend_from_slice(b" >>");
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for item in items {
+                out.push(b' ');
+                compact(item, out);
+            }
+            out.extend_from_slice(b" ]");
+        }
+        scalar => write_value(scalar, 0, out),
+    }
 }
 
 /// Whether `v` is written over several lines: a dictionary, or an array holding one.
@@ -115,6 +157,10 @@ fn write_value(v: &Value, depth: usize, out: &mut Vec<u8>) {
         Value::Int(i) => out.extend_from_slice(i.to_string().as_bytes()),
         Value::Real(r) => out.extend_from_slice(format_real(*r).as_bytes()),
         Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Name(n) => {
+            out.push(b'/');
+            out.extend_from_slice(n.as_bytes());
+        }
     }
 }
 
@@ -170,6 +216,19 @@ mod tests {
         // ( is 00 28 in UTF-16BE, and U+5C00 is 5C 00: both escaped where they are bytes.
         write_value(&Value::String("a(\u{5C00}".into()), 0, &mut out);
         assert_eq!(out, b"(\xFE\xFF\0a\0\\(\\\\\0)");
+    }
+
+    #[test]
+    fn txt2_is_written_on_one_line() {
+        let v = dict([
+            ("98", dict([("0", Value::Int(14))])),
+            (
+                "0",
+                Value::Array(vec![Value::Name("CoolTypeFont"), real(0.5)]),
+            ),
+        ]);
+        let text = String::from_utf8(write_compact(&v)).unwrap_or_default();
+        assert_eq!(text, " /98 << /0 14 >> /0 [ /CoolTypeFont .5 ]");
     }
 
     #[test]

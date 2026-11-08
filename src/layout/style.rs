@@ -33,6 +33,10 @@ pub(crate) const FAUX_BOLD: f32 = 0.027;
 /// Faux italic slants glyphs by this angle, in degrees.
 pub(crate) const FAUX_ITALIC_DEGREES: f64 = 10.0;
 
+/// Automatic leading, a fraction of the type size: Photoshop's default (paragraph
+/// `AutoLeading`).
+pub(crate) const AUTO_LEADING: f32 = 1.2;
+
 /// Superscript and subscript (the Character panel's buttons).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Position {

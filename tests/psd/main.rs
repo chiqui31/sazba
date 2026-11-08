@@ -6,9 +6,11 @@
 
 mod raster;
 mod reader;
+mod returns;
 mod styles;
 mod synthetic;
 mod text;
+mod txt2;
 
 use reader::{Engine, Value, engine_data, read, tysh};
 use sazba::{CharStyle, Document, Font, Image, Instance, Layer, PointType, shape};

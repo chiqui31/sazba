@@ -1,0 +1,235 @@
+//! The document's `Txt2` block: Photoshop's text engine document, every type layer's text,
+//! styles and frame in one block at the end of the layer and mask information.
+//!
+//! Its keys are numbers. It holds:
+//!
+//! * `/98`, the version;
+//! * `/0`, the document resources: the font list (`/1`), the composite fonts (`/2`),
+//!   the mojikumi and kinsoku sets (`/3`, `/4`), the character and paragraph style sheets (`/5`,
+//!   `/6`) that runs inherit from, a frame per type layer (`/8`) and the list styles (`/9`);
+//! * `/1`, the document objects: the version of the text engine (`/4`), the settings (`/0`),
+//!   a text object per type layer (`/1`), in the order of their layers' `TextIndex`, and the
+//!   default character and paragraph styles (`/2`, `/3`).
+//!
+//! The fonts and runs are the document's, from the same tables as EngineData (`props.rs`);
+//! the rest is Photoshop's defaults (`txt2/defaults.rs`).
+
+mod defaults;
+
+use super::engine_data::{Value as E, dict, real, reals, write_compact};
+use super::props::{character, paragraph, txt2_dict};
+use super::text::{FontList, PointType, paragraph_runs, style_runs, written_text};
+use crate::Result;
+
+/// The `Txt2` version written: Photoshop 2026's.
+const VERSION: i64 = 14;
+
+/// The name of the default style sheets.
+const NORMAL: &str = "Normal RGB";
+
+/// The `Txt2` block of a document's type layers, in the order of their `TextIndex`, padded with
+/// spaces to a multiple of 4 bytes. `None` without type layers.
+pub(super) fn txt2(texts: &[&PointType]) -> Result<Option<Vec<u8>>> {
+    if texts.is_empty() {
+        return Ok(None);
+    }
+    // The fonts of every type layer, each once, then the hidden characters' and the default
+    // styles'.
+    let mut fonts = FontList::default();
+    let mut objects = Vec::with_capacity(texts.len());
+    for (i, t) in texts.iter().enumerate() {
+        objects.push(text_object(t, i, &mut fonts)?);
+    }
+    let hidden_font = fonts.hidden_font();
+    let default_font = fonts.default_font();
+    let font_list = fonts
+        .entries
+        .iter()
+        .map(|f| {
+            let mut entry = vec![("0", E::String(f.name.clone()))];
+            if f.script != 0 {
+                entry.push(("1", E::Int(f.script)));
+            }
+            entry.push(("2", E::Int(i64::from(f.truetype))));
+            if f.synthetic != 0 {
+                entry.push(("3", E::Int(f.synthetic)));
+            }
+            if let Some(version) = &f.version {
+                entry.push(("5", E::String(version.clone())));
+            }
+            dict([(
+                "0",
+                dict([("99", E::Name("CoolTypeFont")), ("0", E::Dict(entry))]),
+            )])
+        })
+        .collect();
+    // A point frame: no path, the point type's path range and path data.
+    let frame = || {
+        dict([(
+            "0",
+            dict([(
+                "2",
+                dict([
+                    ("6", reals(&[-1.0, -1.0])),
+                    (
+                        "11",
+                        dict([("4", E::Int(-1)), ("18", real(-1.0)), ("22", real(0.025))]),
+                    ),
+                ]),
+            )]),
+        )])
+    };
+    // One style sheet, the normal one.
+    let sheets = |key: &'static str, properties: E| {
+        dict([
+            (
+                "0",
+                E::Array(vec![dict([(
+                    "0",
+                    dict([("0", E::String(NORMAL.into())), (key, properties)]),
+                )])]),
+            ),
+            ("1", E::Array(vec![dict([("0", E::Int(0))])])),
+        ])
+    };
+    let root = dict([
+        ("98", dict([("0", E::Int(VERSION))])),
+        (
+            "0",
+            dict([
+                ("1", dict([("0", E::Array(font_list))])),
+                ("2", defaults::composite_fonts()),
+                ("3", defaults::mojikumi_sets()),
+                ("4", defaults::kinsoku_sets()),
+                ("5", sheets("6", defaults::character(default_font))),
+                ("9", defaults::list_styles()),
+                ("6", sheets("5", defaults::paragraph())),
+                (
+                    "8",
+                    dict([("0", E::Array((0..texts.len()).map(|_| frame()).collect()))]),
+                ),
+            ]),
+        ),
+        (
+            "1",
+            dict([
+                ("4", defaults::version()),
+                ("0", defaults::settings(hidden_font)),
+                ("1", E::Array(objects)),
+                ("2", defaults::character(default_font)),
+                ("3", defaults::paragraph()),
+            ]),
+        ),
+    ]);
+    let mut block = write_compact(&root);
+    while block.len() % 4 != 0 {
+        block.push(b' ');
+    }
+    Ok(Some(block))
+}
+
+/// The text object of `t`, whose frame is number `frame`: the model (the text, the paragraph
+/// runs and the style runs over it) and the view (the engine's version and the frame). Its fonts
+/// are added to `fonts`.
+fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
+    // Runs count UTF-16 units; a paragraph run per line, as Photoshop writes them.
+    let text = written_text(t);
+    let run = |properties: E, length: usize| {
+        dict([
+            ("0", dict([("0", properties)])),
+            ("1", E::Int(length as i64)),
+        ])
+    };
+    let paragraph_runs: Vec<E> = paragraph_runs(&text)
+        .into_iter()
+        .map(|n| {
+            run(
+                dict([
+                    ("0", E::String(String::new())),
+                    ("5", txt2_dict(paragraph())),
+                    ("6", E::Int(0)),
+                ]),
+                n,
+            )
+        })
+        .collect();
+    let style_runs = style_runs(t)
+        .into_iter()
+        .map(|(span, n)| {
+            let style = &t.spans[span].style;
+            let font = fonts.index(style)?;
+            Ok(run(
+                dict([
+                    ("0", E::String(String::new())),
+                    ("5", E::Int(0)),
+                    ("6", txt2_dict(character(font, style))),
+                ]),
+                n,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(dict([
+        (
+            "0",
+            dict([
+                ("0", E::String(text)),
+                ("5", dict([("0", E::Array(paragraph_runs))])),
+                ("6", dict([("0", E::Array(style_runs))])),
+            ]),
+        ),
+        (
+            "1",
+            dict([
+                ("4", defaults::version()),
+                ("5", E::Int(0)),
+                ("0", E::Array(vec![dict([("0", E::Int(frame as i64))])])),
+            ]),
+        ),
+    ]))
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::CharStyle;
+
+    /// The items of a dictionary.
+    fn items(v: E) -> Vec<(&'static str, E)> {
+        match v {
+            E::Dict(items) => items,
+            _ => vec![],
+        }
+    }
+
+    #[test]
+    fn sazbas_normal_style_is_photoshops_default() {
+        let font = crate::Font::from_file(
+            format!(
+                "{}/tests/fonts/NotoSans-Regular.ttf",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            0,
+        )
+        .unwrap();
+        let normal = CharStyle {
+            color: [0, 0, 0],
+            ..CharStyle::new(&font.default_instance(), 12.0)
+        };
+        let mut differ = vec![];
+        for (ours, defaults) in [
+            (txt2_dict(character(3, &normal)), defaults::character(3)),
+            (txt2_dict(paragraph()), defaults::paragraph()),
+        ] {
+            let defaults = items(defaults);
+            for (key, value) in items(ours) {
+                let default = defaults.iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+                if default != Some(&value) {
+                    differ.push(key);
+                }
+            }
+        }
+        // Photoshop's own paragraphs allow 8 consecutive hyphenated lines, its default style 0.
+        assert_eq!(differ, ["13"]);
+    }
+}

@@ -1,4 +1,4 @@
-//! Point type: a line of text set from a point, written as an editable type layer.
+//! Point type: text set from a point, a line per return, written as an editable type layer.
 //!
 //! A type layer is a raster layer of the rendered type plus a `TySh` block: the transform from
 //! text space (pixels, the origin on the first baseline) to the canvas, a descriptor with the
@@ -6,34 +6,43 @@
 //! the pixels until the text is edited, then sets it again from the EngineData: the two describe
 //! the same type.
 //!
-//! Photoshop reads the type from its EngineData, which holds its text, styles and frame, but not
-//! a variable font's location: type in a variable font is written at the font's default location
-//! only.
+//! The document's `Txt2` block holds every type layer's text, styles and frame again, in the text
+//! engine's own form (`txt2.rs`). Type in a variable font is written at the font's default
+//! location only.
 
 use skrifa::raw::TableProvider;
 
 use super::descriptor::{Descriptor, Value as D};
 use super::engine_data::{self as ed, Value as E, dict, real, reals};
+use super::props::{character, engine_dict, paragraph};
 use super::write::Out;
 use crate::curves::Path;
 use crate::layout::{
-    FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, set_line,
+    FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, set_lines,
 };
+use crate::layout::{ambiguous_return, written};
 use crate::render::{ink, outline, paint};
-use crate::{Caps, CharStyle, Error, Image, OutlineKind, Position, Result, Span};
+use crate::{CharStyle, Error, Image, OutlineKind, Result, Span};
 
-/// The font of EngineData's default style sheet, as Photoshop names it: the sheet is listed in
-/// every file, though no run uses it.
+/// The font of the default style sheets, as Photoshop names it: they are listed in every file,
+/// though no run uses them.
 const DEFAULT_FONT: &str = "MyriadPro-Regular";
 
-/// A line of type set from a point (Photoshop's Point Type): spans of text, each in its own
-/// style, one after the other on one baseline.
+/// The font Photoshop draws hidden characters in (spaces, tabs, paragraph ends) when it shows
+/// them.
+const HIDDEN_FONT: &str = "AdobeInvisFont";
+
+/// Type set from a point (Photoshop's Point Type): spans of text, each in its own style, one
+/// after the other on a baseline, starting a new line at every return (see [`hard_return`] and
+/// [`soft_return`]).
+///
+/// [`hard_return`]: crate::hard_return
+/// [`soft_return`]: crate::soft_return
 #[derive(Clone, Debug, PartialEq)]
 pub struct PointType {
-    /// The spans, in the order of the text: at least one. Their text is one line, without line
-    /// breaks.
+    /// The spans, in the order of the text: at least one.
     pub spans: Vec<Span>,
-    /// Where the line starts on the canvas: the origin of its baseline, in pixels.
+    /// Where the first line starts on the canvas: the origin of its baseline, in pixels.
     pub origin: (f32, f32),
 }
 
@@ -46,7 +55,7 @@ impl PointType {
         }
     }
 
-    /// The type with `text` in `style` added at the end of the line.
+    /// The type with `text` in `style` added at the end.
     pub fn then(mut self, text: impl Into<String>, style: CharStyle) -> PointType {
         self.spans.push(Span::new(text, style));
         self
@@ -55,6 +64,18 @@ impl PointType {
     /// The whole text: the spans' text, one after the other.
     pub fn text(&self) -> String {
         self.spans.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// The characters of the text that break it without saying whether as a hard or a soft
+    /// return ([`ambiguous_return`]), each taken as a hard return: `(byte offset in the text,
+    /// character)`.
+    ///
+    /// [`ambiguous_return`]: crate::ambiguous_return
+    pub fn ambiguous_returns(&self) -> Vec<(usize, char)> {
+        self.text()
+            .char_indices()
+            .filter(|&(_, c)| ambiguous_return(c))
+            .collect()
     }
 }
 
@@ -67,19 +88,14 @@ pub(super) struct Typeset {
     pub(super) faux_in_variable_font: bool,
 }
 
-/// Sets `t`, the document's type layer number `index`. Fails when it has no span, its text has
-/// a line break, a style is out of Photoshop's ranges (see [`CharStyle`]), the origin isn't
-/// finite, or the text can't be shaped or drawn.
+/// Sets `t`, the document's type layer number `index`. Fails when it has no span, a style is out
+/// of Photoshop's ranges (see [`CharStyle`]), the origin isn't finite, or the text can't be shaped
+/// or drawn.
 pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
     if t.spans.is_empty() {
         return Err(Error::Invalid("point type needs at least one span".into()));
     }
     for span in &t.spans {
-        if let Some(c) = span.text.chars().find(|c| is_line_break(*c)) {
-            return Err(Error::Invalid(format!(
-                "point type is one line: the text has a line break ({c:?})"
-            )));
-        }
         span.style.check()?;
     }
     if !(t.origin.0.is_finite() && t.origin.1.is_finite()) {
@@ -88,34 +104,40 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
             t.origin
         )));
     }
-    let line = set_line(&t.spans)?;
+    let lines = set_lines(&t.spans)?;
 
-    // The outlines in text space (pixels, the origin at the baseline's start, y down), by span.
-    // Faux italic slants them, faux bold grows them by half its widening on every side.
+    // The outlines in text space (pixels, the origin at the first baseline's start, y down), by
+    // span. Faux italic slants them, faux bold grows them by half its widening on every side.
     let mut by_span: Vec<Vec<Path>> = vec![Vec::new(); t.spans.len()];
-    for g in &line.glyphs {
-        let st = &t.spans[g.span].style;
-        let scale = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
-        let slant = if st.faux_italic {
-            FAUX_ITALIC_DEGREES.to_radians().tan()
-        } else {
-            0.0
-        };
-        let Some(path) = outline(&st.font, g.id, g.size as f32, (g.x, g.y), scale, slant)? else {
-            continue;
-        };
-        let path = if st.faux_bold {
-            path.embolden(f64::from(FAUX_BOLD) / 2.0 * g.size)
-        } else {
-            path
-        };
-        by_span[g.span].push(path);
+    for line in &lines {
+        for g in &line.glyphs {
+            let st = &t.spans[g.span].style;
+            let scale = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
+            let slant = if st.faux_italic {
+                FAUX_ITALIC_DEGREES.to_radians().tan()
+            } else {
+                0.0
+            };
+            let at = (g.x, line.baseline + g.y);
+            let Some(path) = outline(&st.font, g.id, g.size as f32, at, scale, slant)? else {
+                continue;
+            };
+            let path = if st.faux_bold {
+                path.embolden(f64::from(FAUX_BOLD) / 2.0 * g.size)
+            } else {
+                path
+            };
+            by_span[g.span].push(path);
+        }
     }
     // The ink is the glyphs': the box Photoshop writes leaves the lines out.
     let ink = ink(&by_span.concat());
-    for (i, span) in t.spans.iter().enumerate() {
-        if let Some((x0, x1)) = line.reach[i] {
-            by_span[i].extend(decorations(&span.style, x0, x1));
+    for line in &lines {
+        for (i, span) in t.spans.iter().enumerate() {
+            if let Some((x0, x1)) = line.reach[i] {
+                let drawn = decorations(&span.style, x0, x1);
+                by_span[i].extend(drawn.iter().map(|p| p.map(|(x, y)| (x, y + line.baseline))));
+            }
         }
     }
     // On the canvas, painted span after span in their colors.
@@ -134,9 +156,14 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
         .collect();
     let image = paint(&groups)?;
 
-    // The text box: the line with its spaces, from the highest em box top to the lowest
-    // bounding box bottom, grown to hold the ink.
-    let mut text_box = [0.0, line.top, line.width, line.bottom];
+    // The text box: the widest line with its spaces, from the first line's highest em box top to
+    // the last line's lowest bounding box bottom, grown to hold the ink.
+    let width = lines.iter().map(|l| l.width).fold(0.0, f64::max);
+    let (top, bottom) = match (lines.first(), lines.last()) {
+        (Some(first), Some(last)) => (first.top, last.baseline + last.bottom),
+        _ => (0.0, 0.0),
+    };
+    let mut text_box = [0.0, top, width, bottom];
     if let Some(i) = ink {
         text_box = [
             text_box[0].min(i[0]),
@@ -186,15 +213,6 @@ fn decorations(style: &CharStyle, x0: f64, x1: f64) -> Vec<Path> {
     lines
 }
 
-/// Whether `c` breaks a line: line feed, carriage return, the Unicode line and paragraph
-/// separators, and the other breaks Unicode lists (vertical tab, form feed, next line).
-fn is_line_break(c: char) -> bool {
-    matches!(
-        c,
-        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    )
-}
-
 /// The `TySh` block: version 1, the transform (a move to the origin), the text descriptor, the
 /// warp descriptor (none), and the warped box (zeros: no warp).
 fn tysh(t: &PointType, index: i32, text_box: [f64; 4], ink: [f64; 4]) -> Result<Vec<u8>> {
@@ -208,7 +226,10 @@ fn tysh(t: &PointType, index: i32, text_box: [f64; 4], ink: [f64; 4]) -> Result<
         )
     };
     let text = Descriptor::new("TxLr")
-        .with("Txt ", D::Text(t.text()))
+        .with(
+            "Txt ",
+            D::Text(written(&t.spans).iter().map(|w| w.c).collect()),
+        )
         .with("textGridding", D::Enumerated("textGridding", "None"))
         .with("Ornt", D::Enumerated("Ornt", "Hrzn"))
         .with("AntA", D::Enumerated("Annt", "AnSm"))
@@ -238,44 +259,29 @@ fn tysh(t: &PointType, index: i32, text_box: [f64; 4], ink: [f64; 4]) -> Result<
     Ok(out.into_inner())
 }
 
-/// The layer's EngineData: its text, a paragraph run and style runs over it, Smooth
+/// The layer's EngineData: its text, the paragraph and style runs over it, Smooth
 /// anti-aliasing, the point frame, and the resources (fonts and default sheets).
 fn engine_data(t: &PointType) -> Result<E> {
-    // The text ends with a paragraph's `\r`, as Photoshop's always does; runs count UTF-16 units.
-    let text = format!("{}\r", t.text());
-    let length = E::Int(text.encode_utf16().count() as i64);
+    // Runs count UTF-16 units.
+    let text = written_text(t);
 
     // The fonts, each listed once, then the default sheet's.
-    let mut fonts: Vec<(String, i64, bool, i64)> = Vec::new();
-    let mut font_of = Vec::new();
-    for span in &t.spans {
-        let font = span.style.font.font();
-        let entry = (
-            font.postscript_name().to_string(),
-            script(font)?,
-            font.kind() == OutlineKind::TrueType,
-            // Synthesized styles: 1 italic, 2 bold, 3 both.
-            i64::from(span.style.faux_italic) + 2 * i64::from(span.style.faux_bold),
-        );
-        let i = match fonts.iter().position(|f| *f == entry) {
-            Some(i) => i,
-            None => {
-                fonts.push(entry);
-                fonts.len() - 1
-            }
-        };
-        font_of.push(i as i64);
-    }
-    let default_font = fonts.len() as i64;
-    fonts.push((DEFAULT_FONT.into(), 0, false, 0));
-    let font_set = fonts
+    let mut fonts = FontList::default();
+    let font_of = t
+        .spans
         .iter()
-        .map(|(name, script, truetype, synthetic)| {
+        .map(|span| fonts.index(&span.style))
+        .collect::<Result<Vec<_>>>()?;
+    let default_font = fonts.default_font();
+    let font_set = fonts
+        .entries
+        .iter()
+        .map(|f| {
             dict([
-                ("Name", E::String(name.clone())),
-                ("Script", E::Int(*script)),
-                ("FontType", E::Int(i64::from(*truetype))),
-                ("Synthetic", E::Int(*synthetic)),
+                ("Name", E::String(f.name.clone())),
+                ("Script", E::Int(f.script)),
+                ("FontType", E::Int(i64::from(f.truetype))),
+                ("Synthetic", E::Int(f.synthetic)),
             ])
         })
         .collect();
@@ -283,7 +289,7 @@ fn engine_data(t: &PointType) -> Result<E> {
     let (runs, lengths): (Vec<E>, Vec<E>) = style_runs(t)
         .into_iter()
         .map(|(span, n)| {
-            let style = character(font_of[span], &t.spans[span].style);
+            let style = engine_dict(character(font_of[span], &t.spans[span].style));
             let sheet = dict([("StyleSheet", dict([("StyleSheetData", style)]))]);
             (sheet, E::Int(n as i64))
         })
@@ -299,6 +305,8 @@ fn engine_data(t: &PointType) -> Result<E> {
             ("XY", reals(&[0.0, 0.0])),
         ])
     };
+    // A paragraph run per line, as Photoshop writes them.
+    let paragraphs = paragraph_runs(&text);
     let paragraph_run = dict([
         (
             "DefaultRunData",
@@ -312,18 +320,28 @@ fn engine_data(t: &PointType) -> Result<E> {
         ),
         (
             "RunArray",
-            E::Array(vec![dict([
-                (
-                    "ParagraphSheet",
-                    dict([
-                        ("DefaultStyleSheet", E::Int(0)),
-                        ("Properties", paragraph()),
-                    ]),
-                ),
-                ("Adjustments", adjustments()),
-            ])]),
+            E::Array(
+                paragraphs
+                    .iter()
+                    .map(|_| {
+                        dict([
+                            (
+                                "ParagraphSheet",
+                                dict([
+                                    ("DefaultStyleSheet", E::Int(0)),
+                                    ("Properties", engine_dict(paragraph())),
+                                ]),
+                            ),
+                            ("Adjustments", adjustments()),
+                        ])
+                    })
+                    .collect(),
+            ),
         ),
-        ("RunLengthArray", E::Array(vec![length])),
+        (
+            "RunLengthArray",
+            E::Array(paragraphs.iter().map(|&n| E::Int(n as i64)).collect()),
+        ),
         ("IsJoinable", E::Int(1)),
     ]);
     let frame = dict([
@@ -366,7 +384,10 @@ fn engine_data(t: &PointType) -> Result<E> {
             "StyleSheetSet",
             E::Array(vec![dict([
                 ("Name", E::String("Normal RGB".into())),
-                ("StyleSheetData", character(default_font, &normal)),
+                (
+                    "StyleSheetData",
+                    engine_dict(character(default_font, &normal)),
+                ),
             ])]),
         ),
         (
@@ -374,7 +395,7 @@ fn engine_data(t: &PointType) -> Result<E> {
             E::Array(vec![dict([
                 ("Name", E::String("Normal RGB".into())),
                 ("DefaultStyleSheet", E::Int(0)),
-                ("Properties", paragraph()),
+                ("Properties", engine_dict(paragraph())),
             ])]),
         ),
         ("TheNormalStyleSheet", E::Int(0)),
@@ -417,16 +438,24 @@ fn engine_data(t: &PointType) -> Result<E> {
     ]))
 }
 
-/// EngineData's style runs, one per span with text: its span and its length in UTF-16 units. The
-/// final `\r` belongs to the last span with text.
-fn style_runs(t: &PointType) -> Vec<(usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = t
-        .spans
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| !s.text.is_empty())
-        .map(|(i, s)| (i, s.text.encode_utf16().count()))
-        .collect();
+/// The text as a PSD writes it: returns as Photoshop's two (`\r` and U+0003), ended by the `\r`
+/// Photoshop always ends with.
+pub(super) fn written_text(t: &PointType) -> String {
+    let mut text: String = written(&t.spans).iter().map(|w| w.c).collect();
+    text.push('\r');
+    text
+}
+
+/// The style runs of the written text, one per span with text: its span and its length in UTF-16
+/// units. The final `\r` belongs to the last span with text.
+pub(super) fn style_runs(t: &PointType) -> Vec<(usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    for w in written(&t.spans) {
+        match runs.last_mut() {
+            Some(last) if last.0 == w.span => last.1 += w.c.len_utf16(),
+            _ => runs.push((w.span, w.c.len_utf16())),
+        }
+    }
     match runs.last_mut() {
         Some(last) => last.1 += 1,
         None => runs.push((0, 1)),
@@ -434,91 +463,85 @@ fn style_runs(t: &PointType) -> Vec<(usize, usize)> {
     runs
 }
 
-/// A style sheet's character properties, every one written so that no reader depends on its
-/// own defaults: `style`'s, with its font `font` (an index into `FontSet`). Kerning is the
-/// font's (automatic).
-fn character(font: i64, style: &CharStyle) -> E {
-    let [r, g, b] = style.color.map(|c| f64::from(c) / 255.0);
-    let paint = |values: [f64; 4]| dict([("Type", E::Int(1)), ("Values", reals(&values))]);
-    dict([
-        ("Font", E::Int(font)),
-        ("FontSize", real(f64::from(style.size))),
-        ("FauxBold", E::Bool(style.faux_bold)),
-        ("FauxItalic", E::Bool(style.faux_italic)),
-        ("AutoLeading", E::Bool(true)),
-        ("Leading", real(0.0)),
-        ("HorizontalScale", real(f64::from(style.horizontal_scale))),
-        ("VerticalScale", real(f64::from(style.vertical_scale))),
-        ("Tracking", E::Int(i64::from(style.tracking))),
-        ("AutoKerning", E::Bool(true)),
-        ("Kerning", E::Int(0)),
-        ("BaselineShift", real(f64::from(style.baseline_shift))),
-        (
-            "FontCaps",
-            E::Int(match style.caps {
-                Caps::Normal => 0,
-                Caps::SmallCaps => 1,
-                Caps::AllCaps => 2,
-            }),
-        ),
-        (
-            "FontBaseline",
-            E::Int(match style.position {
-                Position::Normal => 0,
-                Position::Superscript => 1,
-                Position::Subscript => 2,
-            }),
-        ),
-        ("Underline", E::Bool(style.underline)),
-        ("Strikethrough", E::Bool(style.strikethrough)),
-        ("Ligatures", E::Bool(style.ligatures)),
-        ("DLigatures", E::Bool(false)),
-        ("BaselineDirection", E::Int(2)),
-        ("Tsume", real(0.0)),
-        ("StyleRunAlignment", E::Int(2)),
-        ("Language", E::Int(0)),
-        ("NoBreak", E::Bool(false)),
-        ("FillColor", paint([1.0, r, g, b])),
-        ("StrokeColor", paint([1.0, 0.0, 0.0, 0.0])),
-        // Photopea draws a run's text only when its fill is on.
-        ("FillFlag", E::Bool(true)),
-        ("StrokeFlag", E::Bool(false)),
-        ("FillFirst", E::Bool(true)),
-        ("YUnderline", E::Int(1)),
-        ("OutlineWidth", real(1.0)),
-        ("CharacterDirection", E::Int(0)),
-        ("HindiNumbers", E::Bool(false)),
-        ("Kashida", E::Int(1)),
-        ("DiacriticPos", E::Int(2)),
-    ])
+/// The lengths of the paragraph runs of `text`, the written text, in UTF-16 units: a run ends
+/// after each return, hard or soft, as Photoshop writes them.
+pub(super) fn paragraph_runs(text: &str) -> Vec<usize> {
+    let mut runs = vec![0];
+    for c in text.chars() {
+        if let Some(last) = runs.last_mut() {
+            *last += c.len_utf16();
+        }
+        if matches!(c, '\r' | '\u{3}') {
+            runs.push(0);
+        }
+    }
+    runs.retain(|&n| n > 0);
+    runs
 }
 
-/// A paragraph's properties: Photoshop's defaults, left-aligned. Every hyphenation and spacing
-/// value is written: a reader takes a missing one as 0 (no word spacing to justify with).
-fn paragraph() -> E {
-    dict([
-        ("Justification", E::Int(0)),
-        ("FirstLineIndent", real(0.0)),
-        ("StartIndent", real(0.0)),
-        ("EndIndent", real(0.0)),
-        ("SpaceBefore", real(0.0)),
-        ("SpaceAfter", real(0.0)),
-        ("AutoHyphenate", E::Bool(true)),
-        ("HyphenatedWordSize", E::Int(6)),
-        ("PreHyphen", E::Int(2)),
-        ("PostHyphen", E::Int(2)),
-        ("ConsecutiveHyphens", E::Int(8)),
-        ("Zone", real(36.0)),
-        ("WordSpacing", reals(&[0.8, 1.0, 1.33])),
-        ("LetterSpacing", reals(&[0.0, 0.0, 0.0])),
-        ("GlyphSpacing", reals(&[1.0, 1.0, 1.0])),
-        ("AutoLeading", real(1.2)),
-        ("LeadingType", E::Int(0)),
-        ("Hanging", E::Bool(false)),
-        ("Burasagari", E::Bool(false)),
-        ("KinsokuOrder", E::Int(0)),
-        ("EveryLineComposer", E::Bool(false)),
-    ])
+/// A font as the font lists of a PSD name it: the PostScript name, the script (1 Japanese, 4
+/// Korean, 0 otherwise), TrueType outlines or not, the synthesized styles (1 italic, 2 bold, 3
+/// both) and the version string (`Txt2` only). A font in two synthesized styles is listed twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FontEntry {
+    pub(super) name: String,
+    pub(super) script: i64,
+    pub(super) truetype: bool,
+    pub(super) synthetic: i64,
+    pub(super) version: Option<String>,
+}
+
+/// A font list: each font once, in the order first met.
+#[derive(Clone, Debug, Default)]
+pub(super) struct FontList {
+    pub(super) entries: Vec<FontEntry>,
+}
+
+impl FontList {
+    /// The index of `style`'s font in the list, added when it isn't there.
+    pub(super) fn index(&mut self, style: &CharStyle) -> Result<i64> {
+        let font = style.font.font();
+        let entry = FontEntry {
+            name: font.postscript_name().to_string(),
+            script: script(font)?,
+            truetype: font.kind() == OutlineKind::TrueType,
+            synthetic: i64::from(style.faux_italic) + 2 * i64::from(style.faux_bold),
+            version: font.version(),
+        };
+        Ok(self.add(entry))
+    }
+
+    /// The index of the default style sheet's font, added when it isn't there.
+    pub(super) fn default_font(&mut self) -> i64 {
+        self.named(DEFAULT_FONT)
+    }
+
+    /// The index of the font hidden characters are drawn in, added when it isn't there.
+    pub(super) fn hidden_font(&mut self) -> i64 {
+        self.named(HIDDEN_FONT)
+    }
+
+    /// The index of a font Photoshop has, by name, added when it isn't there.
+    fn named(&mut self, name: &str) -> i64 {
+        self.add(FontEntry {
+            name: name.into(),
+            script: 0,
+            truetype: false,
+            synthetic: 0,
+            version: None,
+        })
+    }
+
+    fn add(&mut self, entry: FontEntry) -> i64 {
+        let i = match self.entries.iter().position(|f| *f == entry) {
+            Some(i) => i,
+            None => {
+                self.entries.push(entry);
+                self.entries.len() - 1
+            }
+        };
+        i as i64
+    }
 }
 
 /// The font's script as Photoshop records it in `FontSet`: 1 Japanese, 4 Korean, 0 otherwise

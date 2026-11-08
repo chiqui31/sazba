@@ -136,6 +136,8 @@ pub struct Psd {
     pub layers: Vec<Record>,
     /// The merged image's channels.
     pub merged: Vec<Vec<u8>>,
+    /// The `Txt2` block, after the global layer mask.
+    pub txt2: Option<Vec<u8>>,
 }
 
 pub fn read(data: &[u8]) -> Psd {
@@ -233,6 +235,13 @@ pub fn read(data: &[u8]) -> Psd {
         r.at = info_end;
     }
     assert_eq!(r.u32(), 0, "no global layer mask");
+    let mut txt2 = None;
+    if r.at < section_end {
+        assert_eq!(r.bytes(8), b"8BIMTxt2");
+        let len = r.u32() as usize;
+        assert_eq!(len % 4, 0, "Txt2 padded to 4 bytes");
+        txt2 = Some(r.bytes(len).to_vec());
+    }
     assert_eq!(r.at, section_end);
 
     assert_eq!(r.u16(), 1, "the merged image in RLE");
@@ -249,6 +258,7 @@ pub fn read(data: &[u8]) -> Psd {
         layer_count,
         layers,
         merged,
+        txt2,
     }
 }
 
@@ -322,6 +332,7 @@ pub enum Engine {
     Int(i64),
     Real(f64),
     Bool(bool),
+    Name(String),
 }
 
 impl Engine {
@@ -340,6 +351,21 @@ impl Engine {
                 Engine::Array(items) => &items[key.parse::<usize>().unwrap()],
                 _ => panic!("{key} in {v:?}"),
             })
+    }
+}
+
+/// Parses a `Txt2` block: `/key value` pairs at the top level, as one dictionary.
+pub fn txt2(data: &[u8]) -> Engine {
+    let mut p = Parser { data, at: 0 };
+    let mut items = Vec::new();
+    loop {
+        p.space();
+        if p.at >= data.len() {
+            return Engine::Dict(items);
+        }
+        assert!(p.eat(b"/"), "a key at byte {}", p.at);
+        let key = p.word();
+        items.push((key, p.value()));
     }
 }
 
@@ -397,6 +423,8 @@ impl Parser<'_> {
                 items.push(self.value());
             }
             Engine::Array(items)
+        } else if self.eat(b"/") {
+            Engine::Name(self.word())
         } else if self.eat(b"(") {
             let mut bytes = Vec::new();
             loop {

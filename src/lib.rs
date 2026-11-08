@@ -9,7 +9,9 @@ mod psd;
 mod render;
 
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
-pub use layout::{Caps, CharStyle, Glyph, Position, Span, shape};
+pub use layout::{
+    Caps, CharStyle, Glyph, Position, Span, ambiguous_return, hard_return, shape, soft_return,
+};
 pub use psd::{Content, Document, Layer, PointType};
 pub use render::{Image, Mask, render};
 
@@ -50,9 +52,10 @@ impl From<std::io::Error> for Error {
     }
 }
 
-/// A setting written to a PSD that Photoshop treats differently from Sazba. The file is still
-/// written; the warning names the layer and says what Photoshop does with the setting. A
-/// document collects them as its layers are added (see [`Document::warnings`]).
+/// Something in a layer that the PSD doesn't keep as given: a setting Photoshop treats
+/// differently from Sazba, or text Sazba had to interpret. The file is still written; the warning
+/// names the layer and says what happens. A document collects them as its layers are added (see
+/// [`Document::warnings`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Warning {
@@ -62,6 +65,15 @@ pub enum Warning {
     FauxStyleInVariableFont {
         /// The layer's name.
         layer: String,
+    },
+    /// Characters in type layer `layer` that break text without saying whether as a hard or a
+    /// soft return ([`ambiguous_return`]). Sazba takes each as a hard return, and writes it as
+    /// one.
+    AmbiguousReturns {
+        /// The layer's name.
+        layer: String,
+        /// Each character with its byte offset in the layer's text.
+        returns: Vec<(usize, char)>,
     },
 }
 
@@ -73,6 +85,18 @@ impl std::fmt::Display for Warning {
                 "layer {layer:?}: faux bold or italic in a variable font, which Photoshop \
                  doesn't apply: the text loses it when edited in Photoshop"
             ),
+            Warning::AmbiguousReturns { layer, returns } => {
+                write!(
+                    f,
+                    "layer {layer:?}: characters that don't say whether they end a paragraph or \
+                     only a line, written as paragraph ends:"
+                )?;
+                for (i, (at, c)) in returns.iter().enumerate() {
+                    let separator = if i == 0 { " " } else { ", " };
+                    write!(f, "{separator}U+{:04X} at byte {at}", u32::from(*c))?;
+                }
+                Ok(())
+            }
         }
     }
 }

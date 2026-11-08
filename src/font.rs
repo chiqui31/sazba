@@ -208,6 +208,11 @@ impl Font {
         &self.inner.postscript_name
     }
 
+    /// The version string (name ID 5), when the font has one.
+    pub(crate) fn version(&self) -> Option<String> {
+        string(&self.face().ok()?, StringId::VERSION_STRING)
+    }
+
     /// The family name: the typographic family (name ID 16), else the legacy one (ID 1). A font
     /// without either is refused when it is loaded.
     pub fn family(&self) -> &str {

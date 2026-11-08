@@ -14,12 +14,16 @@
 
 mod descriptor;
 mod engine_data;
+mod props;
 mod text;
+mod txt2;
 mod write;
 
+use crate::layout::written;
 use crate::{Error, Image, Result, Warning};
 pub use text::PointType;
 use text::{Typeset, typeset};
+use txt2::txt2;
 use write::{Out, rle};
 
 /// The largest width or height of a canvas or a layer: PSD's limit (beyond it, Photoshop writes
@@ -78,10 +82,21 @@ impl Layer {
         }
     }
 
-    /// A visible, fully opaque type layer, named by its text as Photoshop names one.
+    /// A visible, fully opaque type layer, named by its text as Photoshop names one, with a
+    /// space for each return.
     pub fn point_type(text: PointType) -> Layer {
+        let name = written(&text.spans)
+            .iter()
+            .map(|w| {
+                if matches!(w.c, '\r' | '\u{3}') {
+                    ' '
+                } else {
+                    w.c
+                }
+            })
+            .collect();
         Layer {
-            name: text.text(),
+            name,
             content: Content::PointType(text),
             opacity: 1.0,
             visible: true,
@@ -148,8 +163,8 @@ impl Document {
         &self.layers
     }
 
-    /// The warnings raised by the layers added so far, in the order they were added: settings
-    /// that Photoshop treats differently from Sazba (see [`Warning`]).
+    /// The warnings raised by the layers added so far, in the order they were added (see
+    /// [`Warning`]).
     pub fn warnings(&self) -> &[Warning] {
         &self.warnings
     }
@@ -199,6 +214,13 @@ impl Document {
                 if set.faux_in_variable_font {
                     self.warnings.push(Warning::FauxStyleInVariableFont {
                         layer: name.clone(),
+                    });
+                }
+                let returns = t.ambiguous_returns();
+                if !returns.is_empty() {
+                    self.warnings.push(Warning::AmbiguousReturns {
+                        layer: name.clone(),
+                        returns,
                     });
                 }
                 Drawn::Type(set)
@@ -298,6 +320,22 @@ impl Document {
             self.layer_info(&mut out, alpha)?;
         }
         out.u32(0); // no global layer mask
+        // The text engine document of every type layer, in the order of their `TextIndex`.
+        let texts: Vec<&PointType> = self
+            .layers
+            .iter()
+            .filter_map(|l| match &l.content {
+                Content::PointType(t) => Some(t),
+                Content::Raster(_) => None,
+            })
+            .collect();
+        if let Some(block) = txt2(&texts)? {
+            out.bytes(b"8BIMTxt2");
+            out.u32(u32::try_from(block.len()).map_err(|_| {
+                Error::Invalid("the type layers' text is too long for a PSD".into())
+            })?);
+            out.bytes(&block);
+        }
         out.end_len(section)?;
 
         // The merged image's channels, its color against white where it isn't opaque (an empty

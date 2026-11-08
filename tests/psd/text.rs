@@ -236,8 +236,6 @@ fn point_type_outside_photoshops_ranges_is_refused() {
     .unwrap();
     let bold = variable.instance(&[("wght", 700.0)]);
     let bad = [
-        point("two\nlines", &font, 20.0, (0.0, 0.0)),
-        point("two\u{2029}paragraphs", &font, 20.0, (0.0, 0.0)),
         point("tiny", &font, 0.0, (0.0, 0.0)),
         point("huge", &font, 1296.5, (0.0, 0.0)),
         point("nan", &font, f32::NAN, (0.0, 0.0)),
