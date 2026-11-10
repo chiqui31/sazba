@@ -14,10 +14,12 @@ use crate::{Error, Result};
 
 mod instance;
 mod metrics;
+mod optical;
 
 pub use instance::Instance;
 pub(crate) use instance::tag_of;
 pub use metrics::{Metrics, MetricsSource};
+pub(crate) use optical::Optical;
 
 /// A face of a `.ttf` / `.otf` file or of a `.ttc` / `.otc` collection.
 ///

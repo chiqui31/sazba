@@ -5,8 +5,17 @@ use crate::{Error, Instance, Result};
 /// Photoshop's range of type sizes, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 0.01..=1296.0;
 
-/// Photoshop's range of tracking, in 1/1000 em.
+/// Photoshop's range of tracking and of manual kerning, in 1/1000 em.
 const TRACKING: std::ops::RangeInclusive<i32> = -1000..=10_000;
+
+/// Photoshop's range of leading, in points.
+const LEADINGS: std::ops::RangeInclusive<f32> = 0.01..=5000.0;
+
+/// The stylistic sets, `ss01` to `ss20`, in the order of [`CharStyle::stylistic_sets`]' bits.
+const STYLISTIC_SETS: [&str; 20] = [
+    "ss01", "ss02", "ss03", "ss04", "ss05", "ss06", "ss07", "ss08", "ss09", "ss10", "ss11", "ss12",
+    "ss13", "ss14", "ss15", "ss16", "ss17", "ss18", "ss19", "ss20",
+];
 
 /// Photoshop's range of baseline shifts, in points.
 const BASELINE_SHIFTS: std::ops::RangeInclusive<f32> = -1296.0..=1296.0;
@@ -36,6 +45,24 @@ pub(crate) const FAUX_ITALIC_DEGREES: f64 = 10.0;
 /// Automatic leading, a fraction of the type size: Photoshop's default (paragraph
 /// `AutoLeading`).
 pub(crate) const AUTO_LEADING: f32 = 1.2;
+
+/// Kerning: the space between two characters, adjusted for their shapes (the Character panel's
+/// Kerning menu). A pair is kerned as its first character says.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kerning {
+    /// The font's own pairs (`kern`), and its proportional widths for Chinese, Japanese and
+    /// Korean (`palt`). The font's pairs apply between characters shaped together: in the same
+    /// font, with the same features.
+    #[default]
+    Metrics,
+    /// Spacing measured from the outlines of the pair's glyphs, in place of the font's pairs. A
+    /// pair is measured only when both glyphs have ink, are in the same font at the same size, and
+    /// are set left to right; any other pair is set as its glyphs' advances do.
+    Optical,
+    /// A fixed amount, in 1/1000 em of the first character's size, in place of the font's pairs:
+    /// -1000 to 10,000. 0 sets each pair as its glyphs' advances do.
+    Manual(i32),
+}
 
 /// Superscript and subscript (the Character panel's buttons).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,8 +98,16 @@ pub struct CharStyle {
     pub size: f32,
     /// The color, RGB.
     pub color: [u8; 3],
+    /// The distance from the line before, baseline to baseline, in points: 0.01 to 5000. `None`
+    /// for automatic leading, the paragraph's [`auto_leading`] times the size. A line is as far
+    /// below the one before as the largest leading of its characters.
+    ///
+    /// [`auto_leading`]: crate::ParagraphStyle::auto_leading
+    pub leading: Option<f32>,
     /// Space added after each character, in 1/1000 em: -1000 to 10,000.
     pub tracking: i32,
+    /// How each pair this span's characters start is kerned.
+    pub kerning: Kerning,
     /// How far the text is moved up from the baseline, in points (down when negative):
     /// -1296 to 1296.
     pub baseline_shift: f32,
@@ -80,8 +115,21 @@ pub struct CharStyle {
     pub horizontal_scale: f32,
     /// The height of the glyphs, from the baseline: 1 as designed, 0 to 10.
     pub vertical_scale: f32,
-    /// Whether the font's standard ligatures (`liga`, `clig`) are used.
+    /// Standard ligatures (`liga`); with contextual alternates, contextual ligatures too
+    /// (`clig`).
     pub ligatures: bool,
+    /// Contextual alternates (`calt`): forms chosen by the characters around them.
+    pub contextual_alternates: bool,
+    /// Discretionary and historical ligatures (`dlig`, `hlig`).
+    pub discretionary_ligatures: bool,
+    /// Swashes (`swsh`, `cswh`).
+    pub swash: bool,
+    /// Stylistic alternates (`salt`).
+    pub stylistic_alternates: bool,
+    /// Titling alternates (`titl`), for capitals set large.
+    pub titling_alternates: bool,
+    /// The stylistic sets used, one bit each: bit 0 for `ss01` to bit 19 for `ss20`.
+    pub stylistic_sets: u32,
     /// Faux bold: the outlines grown and the advances widened.
     /// Raise a warning when true for a variable font since Photoshop doesn't apply it.
     pub faux_bold: bool,
@@ -99,18 +147,27 @@ pub struct CharStyle {
 }
 
 impl CharStyle {
-    /// Black type in `font` at `size` points, set as the font is designed: no tracking, shift or
-    /// scale, the font's ligatures, no synthesized style.
+    /// Black type in `font` at `size` points, set as the font is designed: automatic leading, the
+    /// font's kerning, no tracking, shift or scale, the font's standard ligatures and contextual
+    /// alternates, no synthesized style.
     pub fn new(font: &Instance, size: f32) -> CharStyle {
         CharStyle {
             font: font.clone(),
             size,
             color: [0, 0, 0],
+            leading: None,
             tracking: 0,
+            kerning: Kerning::Metrics,
             baseline_shift: 0.0,
             horizontal_scale: 1.0,
             vertical_scale: 1.0,
             ligatures: true,
+            contextual_alternates: true,
+            discretionary_ligatures: false,
+            swash: false,
+            stylistic_alternates: false,
+            titling_alternates: false,
+            stylistic_sets: 0,
             faux_bold: false,
             faux_italic: false,
             position: Position::Normal,
@@ -130,8 +187,24 @@ impl CharStyle {
         if !SIZES.contains(&self.size) {
             return bad("type size", &self.size, "0.01 to 1296 points");
         }
+        if let Some(leading) = self.leading {
+            if !LEADINGS.contains(&leading) {
+                return bad("leading", &leading, "0.01 to 5000 points");
+            }
+        }
         if !TRACKING.contains(&self.tracking) {
             return bad("tracking", &self.tracking, "-1000 to 10000");
+        }
+        if let Kerning::Manual(k) = self.kerning {
+            if !TRACKING.contains(&k) {
+                return bad("kerning", &k, "-1000 to 10000");
+            }
+        }
+        if self.stylistic_sets >> STYLISTIC_SETS.len() != 0 {
+            return Err(Error::Invalid(format!(
+                "the stylistic sets are bits 0 to 19 (ss01 to ss20), not {:#x}",
+                self.stylistic_sets
+            )));
         }
         if !BASELINE_SHIFTS.contains(&self.baseline_shift) {
             return bad(
@@ -161,13 +234,45 @@ impl CharStyle {
     }
 
     /// The OpenType features the shaper is given for this style, as Photoshop turns its settings
-    /// into features: `liga` and `clig` off with ligatures off; the font's small capitals
-    /// (`smcp`) for small caps; case-sensitive forms and capital spacing (`case`, `cpsp`) for all
-    /// caps. The font's kerning (`kern`) is always on.
+    /// into features:
+    ///
+    /// * the font's kerning (`kern`) and proportional widths (`palt`) with metrics kerning only;
+    /// * `liga` off without ligatures, `calt` off without contextual alternates, and `clig` off
+    ///   without either;
+    /// * `dlig` and `hlig`, `swsh` and `cswh`, `salt`, `titl` and `ss01` to `ss20` as asked;
+    /// * the font's small capitals (`smcp`) for small caps, and case-sensitive forms and capital
+    ///   spacing (`case`, `cpsp`) for all caps.
     pub(crate) fn features(&self) -> Vec<(&'static str, u32)> {
         let mut features = Vec::new();
+        match self.kerning {
+            Kerning::Metrics => features.push(("palt", 1)),
+            Kerning::Optical | Kerning::Manual(_) => features.push(("kern", 0)),
+        }
         if !self.ligatures {
-            features.extend([("liga", 0), ("clig", 0)]);
+            features.push(("liga", 0));
+        }
+        if !(self.ligatures && self.contextual_alternates) {
+            features.push(("clig", 0));
+        }
+        if !self.contextual_alternates {
+            features.push(("calt", 0));
+        }
+        if self.discretionary_ligatures {
+            features.extend([("dlig", 1), ("hlig", 1)]);
+        }
+        if self.swash {
+            features.extend([("swsh", 1), ("cswh", 1)]);
+        }
+        if self.stylistic_alternates {
+            features.push(("salt", 1));
+        }
+        if self.titling_alternates {
+            features.push(("titl", 1));
+        }
+        for (bit, tag) in STYLISTIC_SETS.iter().enumerate() {
+            if self.stylistic_sets >> bit & 1 == 1 {
+                features.push((tag, 1));
+            }
         }
         match self.caps {
             Caps::SmallCaps if self.own_small_caps() => features.push(("smcp", 1)),

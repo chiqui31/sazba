@@ -64,12 +64,15 @@ pub(crate) fn written(spans: &[Span]) -> Vec<Written> {
 }
 
 /// A line of spans: the spans cut to the line's text, returns left out, so that each keeps its
-/// index; and the span of the return that ends the line (the last span for the last line), whose
-/// style an empty line takes.
+/// index; the span of the return that ends the line (the last span for the last line), whose
+/// style an empty line takes; and the paragraph the line is in, counted from 0, and whether it is
+/// that paragraph's first line.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LineSpans {
     pub(crate) spans: Vec<Span>,
     pub(crate) end: usize,
+    pub(crate) paragraph: usize,
+    pub(crate) first: bool,
 }
 
 /// The lines of `spans`, cut at every return. Text ending with a return ends with an empty line.
@@ -82,12 +85,17 @@ pub(crate) fn lines(spans: &[Span]) -> Vec<LineSpans> {
     };
     let mut lines = Vec::new();
     let mut current = empty();
+    let (mut paragraph, mut first) = (0, true);
     for w in written(spans) {
         if matches!(w.c, '\r' | '\u{3}') {
             lines.push(LineSpans {
                 spans: std::mem::replace(&mut current, empty()),
                 end: w.span,
+                paragraph,
+                first,
             });
+            first = w.c == '\r';
+            paragraph += usize::from(first);
         } else if let Some(s) = current.get_mut(w.span) {
             s.text.push(w.c);
         }
@@ -95,8 +103,15 @@ pub(crate) fn lines(spans: &[Span]) -> Vec<LineSpans> {
     lines.push(LineSpans {
         spans: current,
         end: spans.len().saturating_sub(1),
+        paragraph,
+        first,
     });
     lines
+}
+
+/// The number of paragraphs in `spans`: one more than their hard returns.
+pub(crate) fn paragraphs(spans: &[Span]) -> usize {
+    1 + written(spans).iter().filter(|w| w.c == '\r').count()
 }
 
 #[cfg(test)]
@@ -158,6 +173,9 @@ mod tests {
         );
         let ends: Vec<usize> = lines.iter().map(|l| l.end).collect();
         assert_eq!(ends, [0, 1, 2, 2]);
+        let paragraphs: Vec<(usize, bool)> = lines.iter().map(|l| (l.paragraph, l.first)).collect();
+        assert_eq!(paragraphs, [(0, true), (1, true), (1, false), (2, true)]);
+        assert_eq!(super::paragraphs(&s), 3);
     }
 
     #[test]

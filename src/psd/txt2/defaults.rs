@@ -6,7 +6,7 @@
 //! The values are Photoshop's defaults: a run's properties that Sazba doesn't set keep them.
 
 use super::super::engine_data::{Value as E, dict, real, reals};
-use crate::layout::{AUTO_LEADING, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE};
+use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE};
 
 /// A string.
 fn s(v: &str) -> E {
@@ -151,7 +151,7 @@ pub(super) fn paragraph() -> E {
         ("4", real(0.0)),
         ("5", real(0.0)),
         ("6", int(1)),
-        ("7", real(f64::from(AUTO_LEADING))),
+        ("7", real(1.2)),
         ("8", int(0)),
         ("9", E::Bool(true)),
         ("10", int(6)),

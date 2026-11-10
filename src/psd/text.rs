@@ -20,9 +20,9 @@ use crate::curves::Path;
 use crate::layout::{
     FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, set_lines,
 };
-use crate::layout::{ambiguous_return, written};
+use crate::layout::{ambiguous_return, paragraph_style, paragraphs, written};
 use crate::render::{ink, outline, paint};
-use crate::{CharStyle, Error, Image, OutlineKind, Result, Span};
+use crate::{CharStyle, Error, Image, Kerning, OutlineKind, ParagraphStyle, Result, Span};
 
 /// The font of the default style sheets, as Photoshop names it: they are listed in every file,
 /// though no run uses them.
@@ -42,6 +42,10 @@ const HIDDEN_FONT: &str = "AdobeInvisFont";
 pub struct PointType {
     /// The spans, in the order of the text: at least one.
     pub spans: Vec<Span>,
+    /// The paragraphs' styles, in the order of the text: paragraph `i` takes style `i`, and the
+    /// paragraphs past the last style take it. Empty, every paragraph takes the default style.
+    /// There can't be more styles than paragraphs.
+    pub paragraphs: Vec<ParagraphStyle>,
     /// Where the first line starts on the canvas: the origin of its baseline, in pixels.
     pub origin: (f32, f32),
 }
@@ -51,6 +55,7 @@ impl PointType {
     pub fn new(text: impl Into<String>, style: CharStyle, origin: (f32, f32)) -> PointType {
         PointType {
             spans: vec![Span::new(text, style)],
+            paragraphs: Vec::new(),
             origin,
         }
     }
@@ -58,6 +63,12 @@ impl PointType {
     /// The type with `text` in `style` added at the end.
     pub fn then(mut self, text: impl Into<String>, style: CharStyle) -> PointType {
         self.spans.push(Span::new(text, style));
+        self
+    }
+
+    /// The type with its paragraphs in `styles` (see [`PointType::paragraphs`]).
+    pub fn with_paragraphs(mut self, styles: Vec<ParagraphStyle>) -> PointType {
+        self.paragraphs = styles;
         self
     }
 
@@ -88,9 +99,9 @@ pub(super) struct Typeset {
     pub(super) faux_in_variable_font: bool,
 }
 
-/// Sets `t`, the document's type layer number `index`. Fails when it has no span, a style is out
-/// of Photoshop's ranges (see [`CharStyle`]), the origin isn't finite, or the text can't be shaped
-/// or drawn.
+/// Sets `t`, the document's type layer number `index`. Fails when it has no span or more
+/// paragraph styles than paragraphs, a style is out of Photoshop's ranges (see [`CharStyle`] and
+/// [`ParagraphStyle`]), the origin isn't finite, or the text can't be shaped or drawn.
 pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
     if t.spans.is_empty() {
         return Err(Error::Invalid("point type needs at least one span".into()));
@@ -98,13 +109,23 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
     for span in &t.spans {
         span.style.check()?;
     }
+    let count = paragraphs(&t.spans);
+    if t.paragraphs.len() > count {
+        return Err(Error::Invalid(format!(
+            "{} paragraph styles for {count} paragraphs",
+            t.paragraphs.len()
+        )));
+    }
+    for style in &t.paragraphs {
+        style.check()?;
+    }
     if !(t.origin.0.is_finite() && t.origin.1.is_finite()) {
         return Err(Error::Invalid(format!(
             "the origin must be finite, not {:?}",
             t.origin
         )));
     }
-    let lines = set_lines(&t.spans)?;
+    let lines = set_lines(&t.spans, &t.paragraphs)?;
 
     // The outlines in text space (pixels, the origin at the first baseline's start, y down), by
     // span. Faux italic slants them, faux bold grows them by half its widening on every side.
@@ -112,7 +133,7 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
     for line in &lines {
         for g in &line.glyphs {
             let st = &t.spans[g.span].style;
-            let scale = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
+            let scale = (g.x_scale, f64::from(st.vertical_scale));
             let slant = if st.faux_italic {
                 FAUX_ITALIC_DEGREES.to_radians().tan()
             } else {
@@ -156,14 +177,18 @@ pub(super) fn typeset(t: &PointType, index: i32) -> Result<Typeset> {
         .collect();
     let image = paint(&groups)?;
 
-    // The text box: the widest line with its spaces, from the first line's highest em box top to
-    // the last line's lowest bounding box bottom, grown to hold the ink.
-    let width = lines.iter().map(|l| l.width).fold(0.0, f64::max);
+    // The text box: across every line with its spaces, from the first line's highest em box top
+    // to the last line's lowest bounding box bottom, grown to hold the ink.
+    let left = lines.iter().map(|l| l.left).fold(f64::INFINITY, f64::min);
+    let right = lines
+        .iter()
+        .map(|l| l.left + l.width)
+        .fold(f64::NEG_INFINITY, f64::max);
     let (top, bottom) = match (lines.first(), lines.last()) {
         (Some(first), Some(last)) => (first.top, last.baseline + last.bottom),
         _ => (0.0, 0.0),
     };
-    let mut text_box = [0.0, top, width, bottom];
+    let mut text_box = [left, top, right, bottom];
     if let Some(i) = ink {
         text_box = [
             text_box[0].min(i[0]),
@@ -286,10 +311,10 @@ fn engine_data(t: &PointType) -> Result<E> {
         })
         .collect();
 
-    let (runs, lengths): (Vec<E>, Vec<E>) = style_runs(t)
+    let (runs, lengths): (Vec<E>, Vec<E>) = engine_style_runs(t)
         .into_iter()
-        .map(|(span, n)| {
-            let style = engine_dict(character(font_of[span], &t.spans[span].style));
+        .map(|(span, kerned, n)| {
+            let style = engine_dict(character(font_of[span], &t.spans[span].style, kerned));
             let sheet = dict([("StyleSheet", dict([("StyleSheetData", style)]))]);
             (sheet, E::Int(n as i64))
         })
@@ -307,6 +332,7 @@ fn engine_data(t: &PointType) -> Result<E> {
     };
     // A paragraph run per line, as Photoshop writes them.
     let paragraphs = paragraph_runs(&text);
+    let properties = |p: usize| engine_dict(paragraph(&paragraph_style(&t.paragraphs, p)));
     let paragraph_run = dict([
         (
             "DefaultRunData",
@@ -323,13 +349,13 @@ fn engine_data(t: &PointType) -> Result<E> {
             E::Array(
                 paragraphs
                     .iter()
-                    .map(|_| {
+                    .map(|&(p, _)| {
                         dict([
                             (
                                 "ParagraphSheet",
                                 dict([
                                     ("DefaultStyleSheet", E::Int(0)),
-                                    ("Properties", engine_dict(paragraph())),
+                                    ("Properties", properties(p)),
                                 ]),
                             ),
                             ("Adjustments", adjustments()),
@@ -340,7 +366,7 @@ fn engine_data(t: &PointType) -> Result<E> {
         ),
         (
             "RunLengthArray",
-            E::Array(paragraphs.iter().map(|&n| E::Int(n as i64)).collect()),
+            E::Array(paragraphs.iter().map(|&(_, n)| E::Int(n as i64)).collect()),
         ),
         ("IsJoinable", E::Int(1)),
     ]);
@@ -386,7 +412,7 @@ fn engine_data(t: &PointType) -> Result<E> {
                 ("Name", E::String("Normal RGB".into())),
                 (
                     "StyleSheetData",
-                    engine_dict(character(default_font, &normal)),
+                    engine_dict(character(default_font, &normal, None)),
                 ),
             ])]),
         ),
@@ -395,7 +421,10 @@ fn engine_data(t: &PointType) -> Result<E> {
             E::Array(vec![dict([
                 ("Name", E::String("Normal RGB".into())),
                 ("DefaultStyleSheet", E::Int(0)),
-                ("Properties", engine_dict(paragraph())),
+                (
+                    "Properties",
+                    engine_dict(paragraph(&ParagraphStyle::default())),
+                ),
             ])]),
         ),
         ("TheNormalStyleSheet", E::Int(0)),
@@ -463,19 +492,68 @@ pub(super) fn style_runs(t: &PointType) -> Vec<(usize, usize)> {
     runs
 }
 
-/// The lengths of the paragraph runs of `text`, the written text, in UTF-16 units: a run ends
-/// after each return, hard or soft, as Photoshop writes them.
-pub(super) fn paragraph_runs(text: &str) -> Vec<usize> {
-    let mut runs = vec![0];
+/// The paragraph runs of `text`, the written text: each one's paragraph, counted from 0, and its
+/// length in UTF-16 units. A run ends after each return, hard or soft, as Photoshop writes them.
+pub(super) fn paragraph_runs(text: &str) -> Vec<(usize, usize)> {
+    let mut runs = vec![(0, 0)];
     for c in text.chars() {
-        if let Some(last) = runs.last_mut() {
-            *last += c.len_utf16();
-        }
+        let Some(last) = runs.last_mut() else {
+            continue;
+        };
+        last.1 += c.len_utf16();
+        let paragraph = last.0 + usize::from(c == '\r');
         if matches!(c, '\r' | '\u{3}') {
-            runs.push(0);
+            runs.push((paragraph, 0));
         }
     }
-    runs.retain(|&n| n > 0);
+    runs.retain(|&(_, n)| n > 0);
+    runs
+}
+
+/// For each character of the written text but the final `\r`, the manual kerning of the pair it
+/// starts, in 1/1000 em: `None` when the pair is kerned automatically, or when there is no pair
+/// (the character is a return, or the last before one).
+pub(super) fn manual_kerns(t: &PointType) -> Vec<Option<i64>> {
+    let w = written(&t.spans);
+    let breaks = |c: char| matches!(c, '\r' | '\u{3}');
+    w.iter()
+        .enumerate()
+        .map(|(j, c)| {
+            let next = w.get(j + 1)?;
+            if breaks(c.c) || breaks(next.c) {
+                return None;
+            }
+            match t.spans.get(c.span)?.style.kerning {
+                Kerning::Manual(k) => Some(i64::from(k)),
+                Kerning::Metrics | Kerning::Optical => None,
+            }
+        })
+        .collect()
+}
+
+/// The EngineData style runs of the written text: each one's span, the manual kerning of the pair
+/// its first character ends (see [`manual_kerns`]), and its length in UTF-16 units.
+///
+/// EngineData keeps a manual kern on the pair's second character, and a run's kern applies to
+/// its first character only. So a character ending a pair with a kern other than 0 starts a run,
+/// as does a character whose pair is kerned differently from the previous character's.
+fn engine_style_runs(t: &PointType) -> Vec<(usize, Option<i64>, usize)> {
+    let kerns = manual_kerns(t);
+    let mut chars: Vec<(usize, char)> = written(&t.spans).iter().map(|w| (w.span, w.c)).collect();
+    // The final `\r` belongs to the last span with text.
+    chars.push((chars.last().map_or(0, |&(span, _)| span), '\r'));
+    let mut runs: Vec<(usize, Option<i64>, usize)> = Vec::new();
+    for (j, (span, c)) in chars.into_iter().enumerate() {
+        let kerned = j
+            .checked_sub(1)
+            .and_then(|i| kerns.get(i).copied().flatten());
+        match runs.last_mut() {
+            Some(run) if run.0 == span && run.1 == kerned && kerned.is_none_or(|k| k == 0) => {
+                run.2 += c.len_utf16();
+            }
+            _ => runs.push((span, kerned, c.len_utf16())),
+        }
+    }
     runs
 }
 

@@ -4,6 +4,9 @@
 // A failing test panics, as tests should.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod features;
+mod kerning;
+mod paragraphs;
 mod raster;
 mod reader;
 mod returns;
@@ -12,7 +15,7 @@ mod synthetic;
 mod text;
 mod txt2;
 
-use reader::{Engine, Value, engine_data, read, tysh};
+use reader::{Engine, Value, engine_data, read, txt2, tysh};
 use sazba::{CharStyle, Document, Font, Image, Instance, Layer, PointType, shape};
 
 /// An image filled with one RGBA color.
@@ -46,6 +49,8 @@ pub(crate) struct Written {
     pub(crate) bounds: [f64; 4],
     pub(crate) ink: [f64; 4],
     pub(crate) engine: Engine,
+    /// The layer's text object in `Txt2`: its text and runs.
+    pub(crate) model: Engine,
     /// The layer's box on the canvas and its pixels (RGBA).
     pub(crate) left: i32,
     pub(crate) top: i32,
@@ -84,6 +89,7 @@ pub(crate) fn written(t: PointType) -> Written {
         bounds: rect("bounds"),
         ink: rect("boundingBox"),
         engine: engine_data(data),
+        model: txt2(psd.txt2.as_deref().unwrap()).at("1/1/0/0").clone(),
         left,
         top,
         width: (right - left) as usize,
@@ -110,6 +116,34 @@ pub(crate) fn runs(w: &Written) -> Vec<(i64, Engine)> {
         .map(|(n, r)| {
             let Engine::Int(n) = n else { panic!("{n:?}") };
             (*n, r.at("StyleSheet/StyleSheetData").clone())
+        })
+        .collect()
+}
+
+/// The values of `key` in each run of a run array: EngineData's (`RunArray` of `ParagraphRun` or
+/// `StyleRun`, `key` under the run) or `Txt2`'s (`/0` of a run list, `key` under each run's
+/// properties).
+pub(crate) fn each<'a>(runs: &'a Engine, key: &str) -> Vec<&'a Engine> {
+    let Engine::Array(items) = runs else {
+        panic!("not an array: {runs:?}");
+    };
+    items.iter().map(|r| r.at(key)).collect()
+}
+
+/// The lengths of a run array: EngineData's `RunLengthArray`, or a `Txt2` run list's `/0`.
+pub(crate) fn lengths(v: &Engine) -> Vec<i64> {
+    let Engine::Array(items) = v else {
+        panic!("not an array: {v:?}");
+    };
+    items
+        .iter()
+        .map(|i| match i {
+            Engine::Int(n) => *n,
+            Engine::Dict(_) => match i.at("1") {
+                Engine::Int(n) => *n,
+                v => panic!("{v:?}"),
+            },
+            v => panic!("{v:?}"),
         })
         .collect()
 }

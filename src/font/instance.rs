@@ -4,7 +4,7 @@
 //! the font with its axes set there. A static font has a single instance, its default.
 
 use skrifa::MetadataProvider;
-use skrifa::instance::NormalizedCoord;
+use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::raw::types::Tag;
 
 use super::Font;
@@ -112,6 +112,21 @@ impl Instance {
     /// Whether this is the font's default location.
     pub fn is_default(&self) -> bool {
         self.coords.is_empty()
+    }
+
+    /// The advance of the font's space (U+0020), in em; 0 when it has none.
+    pub(crate) fn space_advance(&self) -> f32 {
+        let Ok(face) = self.font.face() else {
+            return 0.0;
+        };
+        let Some(id) = face.charmap().map(' ') else {
+            return 0.0;
+        };
+        let advance = face
+            .glyph_metrics(Size::unscaled(), LocationRef::new(&self.coords))
+            .advance_width(id)
+            .unwrap_or(0.0);
+        advance / f32::from(self.font.units_per_em())
     }
 }
 

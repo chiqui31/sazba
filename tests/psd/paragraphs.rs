@@ -1,0 +1,272 @@
+//! Leading and paragraph styles: the distance between lines, the space between paragraphs, each
+//! line's alignment on the origin, and the Justification dialog's desired spacing.
+
+use super::reader::Engine;
+use super::{advance, each, lengths, near, noto, one, runs, written};
+use sazba::{Alignment, CharStyle, Document, Layer, ParagraphStyle, PointType};
+
+/// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
+fn set(text: &str, styles: Vec<ParagraphStyle>) -> super::Written {
+    let t = PointType::new(text, CharStyle::new(&noto(), 20.0), (20.0, 100.0));
+    written(t.with_paragraphs(styles))
+}
+
+fn aligned(alignment: Alignment, start_indent: f32, first_line_indent: f32) -> ParagraphStyle {
+    ParagraphStyle {
+        alignment,
+        start_indent,
+        first_line_indent,
+        ..ParagraphStyle::default()
+    }
+}
+
+/// The value of paragraph property `name` (EngineData) and `key` (`Txt2`) in each paragraph run,
+/// checked to be the same in both.
+fn paragraph_property(w: &super::Written, name: &str, key: &str) -> Vec<Engine> {
+    let engine = each(
+        w.engine.at("EngineDict/ParagraphRun/RunArray"),
+        &format!("ParagraphSheet/Properties/{name}"),
+    );
+    let txt2 = each(w.model.at("5/0"), &format!("0/0/5/{key}"));
+    assert_eq!(engine, txt2, "{name}");
+    engine.into_iter().cloned().collect()
+}
+
+#[test]
+fn a_line_is_as_far_below_the_one_before_as_its_largest_leading() {
+    let at = |leading: Option<f32>| CharStyle {
+        leading,
+        ..CharStyle::new(&noto(), 20.0)
+    };
+    let x = one("x", at(None)).bounds;
+    let two = one("x\rx", at(Some(50.0))).bounds;
+    assert!(near(two[1], x[1]) && near(two[3], x[3] + 50.0), "{two:?}");
+    // 30 px against the automatic 24 px of the other span on the line.
+    let mixed = written(PointType::new("x\rx", at(None), (20.0, 100.0)).then("x", at(Some(30.0))));
+    assert!(near(mixed.bounds[3], x[3] + 30.0), "{:?}", mixed.bounds);
+    // Written as a leading, not automatic, in both places.
+    let w = one("x", at(Some(50.0)));
+    let style = &runs(&w)[0].1;
+    assert_eq!(style.at("AutoLeading"), &Engine::Bool(false));
+    assert_eq!(style.at("Leading"), &Engine::Real(50.0));
+    assert_eq!(w.model.at("6/0/0/0/0/6/4"), &Engine::Bool(false));
+    assert_eq!(w.model.at("6/0/0/0/0/6/5"), &Engine::Real(50.0));
+}
+
+#[test]
+fn automatic_leading_is_the_paragraphs() {
+    let x = one("x", CharStyle::new(&noto(), 20.0)).bounds;
+    let style = ParagraphStyle {
+        auto_leading: 2.0,
+        ..ParagraphStyle::default()
+    };
+    let w = set("x\rx", vec![style]);
+    assert!(near(w.bounds[3], x[3] + 40.0), "{:?}", w.bounds);
+    assert_eq!(
+        paragraph_property(&w, "AutoLeading", "7"),
+        [Engine::Real(2.0), Engine::Real(2.0)]
+    );
+}
+
+#[test]
+fn space_before_and_after_separate_paragraphs_only() {
+    let x = one("x", CharStyle::new(&noto(), 20.0)).bounds;
+    // The first paragraph's space before isn't added: it has no paragraph above it. The soft
+    // return's line is in the same paragraph: no space.
+    let first = ParagraphStyle {
+        space_before: 100.0,
+        space_after: 10.0,
+        ..ParagraphStyle::default()
+    };
+    let second = ParagraphStyle {
+        space_before: 5.0,
+        ..ParagraphStyle::default()
+    };
+    let w = set("x\rx\u{2028}x", vec![first, second]);
+    assert!(near(w.bounds[1], x[1]), "{:?}", w.bounds);
+    assert!(
+        near(w.bounds[3], x[3] + 24.0 + 15.0 + 24.0),
+        "{:?}",
+        w.bounds
+    );
+    assert_eq!(
+        paragraph_property(&w, "SpaceBefore", "4"),
+        [100.0, 5.0, 5.0].map(Engine::Real)
+    );
+    assert_eq!(
+        paragraph_property(&w, "SpaceAfter", "5"),
+        [10.0, 0.0, 0.0].map(Engine::Real)
+    );
+}
+
+#[test]
+fn lines_are_aligned_on_the_origin() {
+    let plain = set("Ham", vec![]);
+    let (plain, plain_ink) = (plain.bounds, plain.ink);
+    assert_eq!(plain[0], 0.0);
+    let width = plain[2];
+    // The first-line indent moves a paragraph's first line whatever the alignment; the start
+    // indent doesn't move centered lines, and a line after a soft return isn't a first line.
+    let center = set("Ham", vec![aligned(Alignment::Center, 30.0, 5.0)]);
+    assert!(near(center.bounds[0], 5.0 - width / 2.0) && near(center.bounds[2], 5.0 + width / 2.0));
+    let two = set(
+        "Ham\u{2028}Ham",
+        vec![aligned(Alignment::Center, 30.0, 5.0)],
+    )
+    .bounds;
+    assert!(
+        near(two[0], -width / 2.0) && near(two[2], 5.0 + width / 2.0),
+        "{two:?}"
+    );
+    // The end indent moves right-aligned lines left; the start indent doesn't move them.
+    let right = set(
+        "Ham",
+        vec![ParagraphStyle {
+            end_indent: 20.0,
+            ..aligned(Alignment::Right, 30.0, 5.0)
+        }],
+    );
+    assert!(near(right.bounds[0], -width - 15.0) && near(right.bounds[2], -15.0));
+    // The start indent moves left-aligned lines, and the first-line indent a paragraph's first
+    // line.
+    let indented = set("Ham\u{2028}Ham", vec![aligned(Alignment::Left, 30.0, 5.0)]).bounds;
+    assert!(
+        near(indented[0], 30.0) && near(indented[2], 35.0 + width),
+        "{indented:?}"
+    );
+    // The ink moves with the lines.
+    assert!(near(center.ink[0], plain_ink[0] + 5.0 - width / 2.0));
+    assert_eq!(
+        paragraph_property(&center, "Justification", "0"),
+        [Engine::Int(2)]
+    );
+    assert_eq!(
+        paragraph_property(&right, "Justification", "0"),
+        [Engine::Int(1)]
+    );
+    assert_eq!(
+        paragraph_property(&center, "StartIndent", "2"),
+        [Engine::Real(30.0)]
+    );
+    assert_eq!(
+        paragraph_property(&center, "FirstLineIndent", "1"),
+        [Engine::Real(5.0)]
+    );
+}
+
+#[test]
+fn each_paragraph_takes_its_style_and_the_last_style_the_rest() {
+    let styles = vec![
+        aligned(Alignment::Center, 0.0, 0.0),
+        aligned(Alignment::Right, 0.0, 0.0),
+    ];
+    let w = set("a\rb\u{2028}c\rd", styles);
+    assert_eq!(
+        lengths(w.engine.at("EngineDict/ParagraphRun/RunLengthArray")),
+        [2, 2, 2, 2]
+    );
+    assert_eq!(
+        paragraph_property(&w, "Justification", "0"),
+        [2, 1, 1, 1].map(Engine::Int)
+    );
+}
+
+#[test]
+fn desired_spacing_widens_spaces_letters_and_glyphs() {
+    let space = advance(" ", 20.0);
+    let width = |w: &super::Written| w.bounds[2] - w.bounds[0];
+    let spacing = |words: f32, letters: f32, glyphs: f32| ParagraphStyle {
+        word_spacing: [0.0, words, 10.0],
+        letter_spacing: [-1.0, letters, 5.0],
+        glyph_scaling: [0.5, glyphs, 2.0],
+        ..ParagraphStyle::default()
+    };
+    // Twice the space.
+    let base = width(&set("a b", vec![]));
+    let words = width(&set("a b", vec![spacing(2.0, 0.0, 1.0)]));
+    assert!(near(words, base + space), "{words} {base}");
+    // Half a space after each character, the last one included.
+    let base = width(&set("ab", vec![]));
+    let letters = width(&set("ab", vec![spacing(1.0, 0.5, 1.0)]));
+    assert!(near(letters, base + space), "{letters} {base}");
+    // Glyphs one and a half times as wide, ink and advance, spaces included.
+    let base = width(&set("a b", vec![]));
+    let scaled = width(&set("a b", vec![spacing(1.0, 0.0, 1.5)]));
+    assert!(near(scaled, base * 1.5), "{scaled} {base}");
+    let base = set("H", vec![]);
+    let wide = set("H", vec![spacing(1.0, 0.0, 1.5)]);
+    assert!(near(width(&wide), width(&base) * 1.5));
+    assert!(near(
+        wide.ink[2] - wide.ink[0],
+        (base.ink[2] - base.ink[0]) * 1.5
+    ));
+    assert_eq!(
+        paragraph_property(&wide, "GlyphSpacing", "19"),
+        [Engine::Array([0.5, 1.5, 2.0].map(Engine::Real).into())]
+    );
+}
+
+#[test]
+fn paragraph_styles_outside_photoshops_ranges_are_refused() {
+    let base = ParagraphStyle::default();
+    let bad = [
+        ParagraphStyle {
+            start_indent: 1300.0,
+            ..base.clone()
+        },
+        ParagraphStyle {
+            space_after: f32::NAN,
+            ..base.clone()
+        },
+        ParagraphStyle {
+            auto_leading: 5.5,
+            ..base.clone()
+        },
+        // Out of order.
+        ParagraphStyle {
+            word_spacing: [1.0, 0.9, 1.2],
+            ..base.clone()
+        },
+        ParagraphStyle {
+            letter_spacing: [-1.5, 0.0, 0.0],
+            ..base.clone()
+        },
+        ParagraphStyle {
+            glyph_scaling: [0.4, 1.0, 1.0],
+            ..base.clone()
+        },
+    ];
+    let mut doc = Document::new(100, 100).unwrap();
+    let t = || PointType::new("a\rb", CharStyle::new(&noto(), 20.0), (0.0, 50.0));
+    for style in bad {
+        let e = doc.add(Layer::point_type(t().with_paragraphs(vec![style])));
+        assert!(e.is_err());
+    }
+    // More styles than paragraphs.
+    let three = vec![base.clone(), base.clone(), base.clone()];
+    assert!(
+        doc.add(Layer::point_type(t().with_paragraphs(three)))
+            .is_err()
+    );
+    let leading = CharStyle {
+        leading: Some(0.0),
+        ..CharStyle::new(&noto(), 20.0)
+    };
+    assert!(
+        doc.add(Layer::point_type(PointType::new("a", leading, (0.0, 50.0))))
+            .is_err()
+    );
+    assert!(doc.layers().is_empty());
+    // Photoshop's limits themselves are fine.
+    let edge = ParagraphStyle {
+        start_indent: -1296.0,
+        space_before: 1296.0,
+        auto_leading: 0.0,
+        word_spacing: [0.0, 0.0, 10.0],
+        letter_spacing: [-1.0, 5.0, 5.0],
+        glyph_scaling: [0.5, 2.0, 2.0],
+        ..base.clone()
+    };
+    doc.add(Layer::point_type(t().with_paragraphs(vec![base, edge])))
+        .unwrap();
+}

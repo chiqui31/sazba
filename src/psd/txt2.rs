@@ -18,8 +18,9 @@ mod defaults;
 
 use super::engine_data::{Value as E, dict, real, reals, write_compact};
 use super::props::{character, paragraph, txt2_dict};
-use super::text::{FontList, PointType, paragraph_runs, style_runs, written_text};
+use super::text::{FontList, PointType, manual_kerns, paragraph_runs, style_runs, written_text};
 use crate::Result;
+use crate::layout::paragraph_style;
 
 /// The `Txt2` version written: Photoshop 2026's.
 const VERSION: i64 = 14;
@@ -128,8 +129,8 @@ pub(super) fn txt2(texts: &[&PointType]) -> Result<Option<Vec<u8>>> {
     Ok(Some(block))
 }
 
-/// The text object of `t`, whose frame is number `frame`: the model (the text, the paragraph
-/// runs and the style runs over it) and the view (the engine's version and the frame). Its fonts
+/// The text object of `t`, whose frame is number `frame`: the model (the text, and the paragraph,
+/// style and kerning runs over it) and the view (the engine's version and the frame). Its fonts
 /// are added to `fonts`.
 fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
     // Runs count UTF-16 units; a paragraph run per line, as Photoshop writes them.
@@ -142,17 +143,38 @@ fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
     };
     let paragraph_runs: Vec<E> = paragraph_runs(&text)
         .into_iter()
-        .map(|n| {
+        .map(|(p, n)| {
+            let style = paragraph_style(&t.paragraphs, p);
             run(
                 dict([
                     ("0", E::String(String::new())),
-                    ("5", txt2_dict(paragraph())),
+                    ("5", txt2_dict(paragraph(&style))),
                     ("6", E::Int(0)),
                 ]),
                 n,
             )
         })
         .collect();
+    // The manual kerns, each on the first character of its pair, in a run of its own.
+    let mut kerning_runs: Vec<(Option<i64>, usize)> = Vec::new();
+    let kerns = manual_kerns(t).into_iter().chain([None]);
+    for (c, kern) in text.chars().zip(kerns) {
+        let kern = kern.filter(|&k| k != 0);
+        match kerning_runs.last_mut() {
+            Some(last) if kern.is_none() && last.0.is_none() => last.1 += c.len_utf16(),
+            _ => kerning_runs.push((kern, c.len_utf16())),
+        }
+    }
+    let kerning_runs = kerning_runs.iter().any(|(k, _)| k.is_some()).then(|| {
+        let runs = kerning_runs
+            .iter()
+            .map(|&(kern, n)| {
+                let kern = kern.map_or(dict([]), |k| dict([("0", E::Int(k))]));
+                dict([("0", kern), ("1", E::Int(n as i64))])
+            })
+            .collect();
+        dict([("0", E::Array(runs))])
+    });
     let style_runs = style_runs(t)
         .into_iter()
         .map(|(span, n)| {
@@ -162,21 +184,20 @@ fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
                 dict([
                     ("0", E::String(String::new())),
                     ("5", E::Int(0)),
-                    ("6", txt2_dict(character(font, style))),
+                    ("6", txt2_dict(character(font, style, None))),
                 ]),
                 n,
             ))
         })
         .collect::<Result<Vec<_>>>()?;
+    let mut model = vec![
+        ("0", E::String(text)),
+        ("5", dict([("0", E::Array(paragraph_runs))])),
+        ("6", dict([("0", E::Array(style_runs))])),
+    ];
+    model.extend(kerning_runs.map(|runs| ("8", runs)));
     Ok(dict([
-        (
-            "0",
-            dict([
-                ("0", E::String(text)),
-                ("5", dict([("0", E::Array(paragraph_runs))])),
-                ("6", dict([("0", E::Array(style_runs))])),
-            ]),
-        ),
+        ("0", E::Dict(model)),
         (
             "1",
             dict([
@@ -218,8 +239,14 @@ mod tests {
         };
         let mut differ = vec![];
         for (ours, defaults) in [
-            (txt2_dict(character(3, &normal)), defaults::character(3)),
-            (txt2_dict(paragraph()), defaults::paragraph()),
+            (
+                txt2_dict(character(3, &normal, None)),
+                defaults::character(3),
+            ),
+            (
+                txt2_dict(paragraph(&crate::ParagraphStyle::default())),
+                defaults::paragraph(),
+            ),
         ] {
             let defaults = items(defaults);
             for (key, value) in items(ours) {
@@ -229,7 +256,9 @@ mod tests {
                 }
             }
         }
-        // Photoshop's own paragraphs allow 8 consecutive hyphenated lines, its default style 0.
-        assert_eq!(differ, ["13"]);
+        // Photoshop's own type turns contextual alternates on (keys 20 and 27), and its default
+        // style turns them off. Its own paragraphs allow 8 consecutive hyphenated lines, and its
+        // default style allows none.
+        assert_eq!(differ, ["20", "27", "13"]);
     }
 }

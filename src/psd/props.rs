@@ -6,8 +6,7 @@
 //! wrapper), it has a row for each.
 
 use super::engine_data::{Value as E, dict, real, reals};
-use crate::layout::AUTO_LEADING;
-use crate::{Caps, CharStyle, Position};
+use crate::{Alignment, Caps, CharStyle, Kerning, ParagraphStyle, Position};
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
 pub(super) struct Prop {
@@ -63,10 +62,25 @@ pub(super) fn txt2_dict(props: Vec<Prop>) -> E {
     )
 }
 
+/// `v` as a real, at the shortest decimal that reads back as `v` (0.8, not 0.800000011920929).
+fn real32(v: f32) -> E {
+    real(v.to_string().parse().unwrap_or(0.0))
+}
+
+/// Reals, each at its shortest decimal (see [`real32`]).
+fn reals32(vs: &[f32]) -> E {
+    E::Array(vs.iter().map(|&v| real32(v)).collect())
+}
+
 /// A run's character properties: `style`'s, with its font `font` (an index into the font list).
-/// Every property is written, so that no reader depends on its own defaults. Kerning is the
-/// font's (automatic, `Txt2` mode 1).
-pub(super) fn character(font: i64, style: &CharStyle) -> Vec<Prop> {
+/// Every property is written, so that no reader depends on its own defaults.
+///
+/// Kerning is written twice. `Txt2` keeps the kerning of each character's pair with the next
+/// one, by mode (0 manual, 1 metrics, 2 optical), and the manual amounts in runs of their own.
+/// EngineData keeps a manual kern on the pair's second character: `kerned` is the manual kerning
+/// of the pair the run's first character ends, `None` when that pair is kerned automatically.
+/// EngineData has no optical kerning: it reads as automatic.
+pub(super) fn character(font: i64, style: &CharStyle, kerned: Option<i64>) -> Vec<Prop> {
     let [r, g, b] = style.color.map(|c| f64::from(c) / 255.0);
     let argb = |values: [f64; 4]| reals(&values);
     let paint = |values: [f64; 4]| dict([("Type", E::Int(1)), ("Values", argb(values))]);
@@ -86,24 +100,26 @@ pub(super) fn character(font: i64, style: &CharStyle) -> Vec<Prop> {
         Position::Superscript => 1,
         Position::Subscript => 2,
     };
+    let kerning = match style.kerning {
+        Kerning::Manual(_) => 0,
+        Kerning::Metrics => 1,
+        Kerning::Optical => 2,
+    };
+    let stylistic_sets = i64::from(style.stylistic_sets);
     vec![
         both("Font", "0", E::Int(font)),
-        both("FontSize", "1", real(f64::from(style.size))),
+        both("FontSize", "1", real32(style.size)),
         both("FauxBold", "2", E::Bool(style.faux_bold)),
         both("FauxItalic", "3", E::Bool(style.faux_italic)),
-        both("AutoLeading", "4", E::Bool(true)),
-        both("Leading", "5", real(0.0)),
-        both(
-            "HorizontalScale",
-            "6",
-            real(f64::from(style.horizontal_scale)),
-        ),
-        both("VerticalScale", "7", real(f64::from(style.vertical_scale))),
+        both("AutoLeading", "4", E::Bool(style.leading.is_none())),
+        both("Leading", "5", real32(style.leading.unwrap_or(0.0))),
+        both("HorizontalScale", "6", real32(style.horizontal_scale)),
+        both("VerticalScale", "7", real32(style.vertical_scale)),
         both("Tracking", "8", E::Int(i64::from(style.tracking))),
-        both("BaselineShift", "9", real(f64::from(style.baseline_shift))),
-        engine("AutoKerning", E::Bool(true)),
-        engine("Kerning", E::Int(0)),
-        txt2("11", E::Int(1)),
+        both("BaselineShift", "9", real32(style.baseline_shift)),
+        engine("AutoKerning", E::Bool(kerned.is_none())),
+        engine("Kerning", E::Int(kerned.unwrap_or(0))),
+        txt2("11", E::Int(kerning)),
         both("FontCaps", "12", E::Int(caps)),
         both("FontBaseline", "13", E::Int(position)),
         // A flag in EngineData, a number in `Txt2` (0 off).
@@ -112,7 +128,22 @@ pub(super) fn character(font: i64, style: &CharStyle) -> Vec<Prop> {
         engine("Underline", E::Bool(style.underline)),
         txt2("16", E::Int(i64::from(style.underline))),
         both("Ligatures", "18", E::Bool(style.ligatures)),
-        both("DLigatures", "19", E::Bool(false)),
+        both("DLigatures", "19", E::Bool(style.discretionary_ligatures)),
+        // Key 20, contextual ligatures (`clig`), is on with both ligatures and contextual
+        // alternates; key 27, contextual alternates (`calt`), with contextual alternates.
+        both(
+            "ContextualLigatures",
+            "20",
+            E::Bool(style.ligatures && style.contextual_alternates),
+        ),
+        both("Swash", "25", E::Bool(style.swash)),
+        both("Titling", "26", E::Bool(style.titling_alternates)),
+        txt2("27", E::Bool(style.contextual_alternates)),
+        both(
+            "StylisticAlternates",
+            "28",
+            E::Bool(style.stylistic_alternates),
+        ),
         both("BaselineDirection", "35", E::Int(2)),
         both("Tsume", "36", real(0.0)),
         both("StyleRunAlignment", "37", E::Int(2)),
@@ -131,20 +162,29 @@ pub(super) fn character(font: i64, style: &CharStyle) -> Vec<Prop> {
         engine("HindiNumbers", E::Bool(false)),
         engine("Kashida", E::Int(1)),
         engine("DiacriticPos", E::Int(2)),
+        // One bit per set, bit 0 for `ss01`.
+        txt2("85", E::Int(stylistic_sets)),
     ]
 }
 
-/// A paragraph's properties: Photoshop's defaults, left-aligned. Every hyphenation and spacing
-/// value is written: a reader takes a missing one as 0 (no word spacing to justify with).
-pub(super) fn paragraph() -> Vec<Prop> {
+/// A paragraph's properties: `style`'s, and Photoshop's defaults for the rest. Every hyphenation
+/// and spacing value is written: a reader takes a missing one as 0 (no word spacing to justify
+/// with).
+pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
+    // 0 left, 1 right, 2 center.
+    let justification = match style.alignment {
+        Alignment::Left => 0,
+        Alignment::Right => 1,
+        Alignment::Center => 2,
+    };
     vec![
-        both("Justification", "0", E::Int(0)),
-        both("FirstLineIndent", "1", real(0.0)),
-        both("StartIndent", "2", real(0.0)),
-        both("EndIndent", "3", real(0.0)),
-        both("SpaceBefore", "4", real(0.0)),
-        both("SpaceAfter", "5", real(0.0)),
-        both("AutoLeading", "7", real(f64::from(AUTO_LEADING))),
+        both("Justification", "0", E::Int(justification)),
+        both("FirstLineIndent", "1", real32(style.first_line_indent)),
+        both("StartIndent", "2", real32(style.start_indent)),
+        both("EndIndent", "3", real32(style.end_indent)),
+        both("SpaceBefore", "4", real32(style.space_before)),
+        both("SpaceAfter", "5", real32(style.space_after)),
+        both("AutoLeading", "7", real32(style.auto_leading)),
         both("LeadingType", "8", E::Int(0)),
         both("AutoHyphenate", "9", E::Bool(true)),
         both("HyphenatedWordSize", "10", E::Int(6)),
@@ -152,9 +192,9 @@ pub(super) fn paragraph() -> Vec<Prop> {
         both("PostHyphen", "12", E::Int(2)),
         both("ConsecutiveHyphens", "13", E::Int(8)),
         both("Zone", "14", real(36.0)),
-        both("WordSpacing", "17", reals(&[0.8, 1.0, 1.33])),
-        both("LetterSpacing", "18", reals(&[0.0, 0.0, 0.0])),
-        both("GlyphSpacing", "19", reals(&[1.0, 1.0, 1.0])),
+        both("WordSpacing", "17", reals32(&style.word_spacing)),
+        both("LetterSpacing", "18", reals32(&style.letter_spacing)),
+        both("GlyphSpacing", "19", reals32(&style.glyph_scaling)),
         both("Hanging", "21", E::Bool(false)),
         // A flag in EngineData, a number in `Txt2` (0 none).
         engine("Burasagari", E::Bool(false)),
@@ -182,8 +222,8 @@ mod tests {
         )
         .unwrap();
         for props in [
-            character(0, &CharStyle::new(&font.default_instance(), 12.0)),
-            paragraph(),
+            character(0, &CharStyle::new(&font.default_instance(), 12.0), None),
+            paragraph(&ParagraphStyle::default()),
         ] {
             let mut names = std::collections::HashSet::new();
             let mut keys = std::collections::HashSet::new();

@@ -225,6 +225,7 @@ fn styles_outside_photoshops_ranges_are_refused() {
     }
     let no_spans = PointType {
         spans: Vec::<Span>::new(),
+        paragraphs: Vec::new(),
         origin: (0.0, 0.0),
     };
     assert!(doc.add(Layer::point_type(no_spans)).is_err());

@@ -2,26 +2,8 @@
 //! make.
 
 use super::reader::{Engine, Value, engine_data, read, txt2, tysh};
-use super::{noto, one, written};
+use super::{lengths, noto, one, written};
 use sazba::{CharStyle, Document, Layer, PointType, Warning};
-
-/// A run array's lengths.
-fn lengths(v: &Engine) -> Vec<i64> {
-    let Engine::Array(items) = v else {
-        panic!("not an array: {v:?}");
-    };
-    items
-        .iter()
-        .map(|i| match i {
-            Engine::Int(n) => *n,
-            Engine::Dict(_) => match i.at("1") {
-                Engine::Int(n) => *n,
-                v => panic!("{v:?}"),
-            },
-            v => panic!("{v:?}"),
-        })
-        .collect()
-}
 
 #[test]
 fn every_return_is_written_as_photoshops_two_with_a_paragraph_run_per_line() {
