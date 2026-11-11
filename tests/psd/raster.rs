@@ -25,9 +25,12 @@ fn rendered_type_round_trips_as_a_raster_layer() {
         (300, 100, 4, -1)
     );
     let ids: Vec<u16> = psd.resources.iter().map(|r| r.0).collect();
-    assert_eq!(ids, [1005, 1057]);
+    assert_eq!(ids, [1005, 1037, 1049, 1057]);
     // 72 pixels per inch, in 16.16 fixed point.
     assert_eq!(psd.resources[0].1[..4], (72u32 << 16).to_be_bytes());
+    // The global light: 120° and 30° by default.
+    assert_eq!(psd.resources[1].1, 120i32.to_be_bytes());
+    assert_eq!(psd.resources[2].1, 30i32.to_be_bytes());
 
     let layer = &psd.layers[0];
     let (l, t) = (image.left, image.top);

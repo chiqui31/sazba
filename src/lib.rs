@@ -3,11 +3,16 @@
 //! Every module is private; what a user names is re-exported at the crate root.
 
 mod curves;
+mod effects;
 mod font;
 mod layout;
 mod psd;
 mod render;
 
+pub use effects::{
+    BlendMode, Contour, ContourPoint, DropShadow, Effect, GlobalLight, GlowTechnique, OuterGlow,
+    Stroke, StrokePosition,
+};
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
     Alignment, Caps, CharStyle, Glyph, Kerning, ParagraphStyle, Position, Span, ambiguous_return,

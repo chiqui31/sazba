@@ -74,6 +74,8 @@ impl Reader<'_> {
                 let n = self.u32() as usize;
                 Value::RawData(self.bytes(n).to_vec())
             }
+            b"bool" => Value::Boolean(self.u8() != 0),
+            b"VlLs" => Value::List((0..self.u32()).map(|_| self.value()).collect()),
             t => panic!("descriptor type {:?}", String::from_utf8_lossy(t)),
         }
     }
@@ -285,6 +287,8 @@ pub enum Value {
     Integer(i32),
     Double(f64),
     RawData(Vec<u8>),
+    Boolean(bool),
+    List(Vec<Value>),
 }
 
 /// A `TySh` block.
@@ -457,4 +461,13 @@ impl Parser<'_> {
             }
         }
     }
+}
+
+/// An `lfx2` block: the effects' version, then a versioned descriptor.
+pub fn lfx2(data: &[u8]) -> Descriptor {
+    let mut r = Reader { data, at: 0 };
+    assert_eq!(r.u32(), 0);
+    assert_eq!(r.u32(), 16);
+    r.unicode();
+    r.descriptor()
 }

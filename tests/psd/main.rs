@@ -4,6 +4,7 @@
 // A failing test panics, as tests should.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod effects;
 mod features;
 mod kerning;
 mod paragraphs;

@@ -4,9 +4,10 @@
 //! A PSD file is, in order:
 //! * **the header**: the signature `8BPS`, version 1, channels, canvas size, 8 bits, RGB;
 //! * **color mode data**: none for RGB;
-//! * **image resources**: the resolution and version info;
+//! * **image resources**: the resolution, the global light and the version info;
 //! * **layer and mask information**: a record per layer, bottom to top (its box, channels,
-//!   opacity, flags and name), then each layer's channels: transparency, red, green and blue;
+//!   opacity, flags, name, and its type and effects when it has them), then each layer's
+//!   channels: transparency, red, green and blue;
 //! * **the merged image**: the layers composited on the canvas, which Photoshop shows as the file
 //!   opens and other readers (previews, file browsers) show instead of the layers.
 //!
@@ -14,11 +15,13 @@
 
 mod descriptor;
 mod engine_data;
+mod lfx2;
 mod props;
 mod text;
 mod txt2;
 mod write;
 
+use crate::effects::{self, Effect, GlobalLight, linear_to_srgb, srgb_to_linear};
 use crate::layout::written;
 use crate::{Error, Image, Result, Warning};
 pub use text::PointType;
@@ -57,7 +60,7 @@ pub enum Content {
     PointType(PointType),
 }
 
-/// A layer: its content, a name, an opacity and a visibility.
+/// A layer: its content, a name, an opacity, a visibility and effects.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// The name in the Layers panel.
@@ -69,6 +72,9 @@ pub struct Layer {
     /// Whether the layer is shown (the eye in the Layers panel); a hidden layer is kept but not
     /// in the merged image.
     pub visible: bool,
+    /// The layer's effects (its Layer Style), drawn from its alpha in the merged image and written
+    /// for Photoshop to draw (see [`Effect`]).
+    pub effects: Vec<Effect>,
 }
 
 impl Layer {
@@ -79,6 +85,7 @@ impl Layer {
             content: Content::Raster(image),
             opacity: 1.0,
             visible: true,
+            effects: Vec::new(),
         }
     }
 
@@ -100,6 +107,7 @@ impl Layer {
             content: Content::PointType(text),
             opacity: 1.0,
             visible: true,
+            effects: Vec::new(),
         }
     }
 }
@@ -121,6 +129,7 @@ pub struct Document {
     /// Each layer as written, in the same order.
     drawn: Vec<Drawn>,
     warnings: Vec<Warning>,
+    global_light: GlobalLight,
 }
 
 impl Document {
@@ -145,6 +154,7 @@ impl Document {
             layers: Vec::new(),
             drawn: Vec::new(),
             warnings: Vec::new(),
+            global_light: GlobalLight::default(),
         })
     }
 
@@ -163,6 +173,20 @@ impl Document {
         &self.layers
     }
 
+    /// The light that effects using the global light take their angle from: 120° and 30° unless
+    /// set.
+    pub fn global_light(&self) -> GlobalLight {
+        self.global_light
+    }
+
+    /// Sets the global light (see [`Document::global_light`]). Fails when its angle isn't finite
+    /// or its altitude isn't 0 to 90 degrees.
+    pub fn set_global_light(&mut self, light: GlobalLight) -> Result<()> {
+        light.check()?;
+        self.global_light = light;
+        Ok(())
+    }
+
     /// The warnings raised by the layers added so far, in the order they were added (see
     /// [`Warning`]).
     pub fn warnings(&self) -> &[Warning] {
@@ -173,9 +197,10 @@ impl Document {
     /// that can't be written is refused now, not when the file is.
     ///
     /// Fails when its opacity isn't from 0 to 1, its name is over 255 characters, the document
-    /// already holds 32,767 layers, or its content can't be written: an image whose pixels aren't
-    /// `4 × width × height` values, over 30,000 pixels a side or reaching past ±2³¹, or point
-    /// type that [`PointType`] refuses.
+    /// already holds 32,767 layers, an effect is out of Photoshop's ranges (see [`Effect`]), or
+    /// its content can't be written: an image whose pixels aren't `4 × width × height` values,
+    /// over 30,000 pixels a side or reaching past ±2³¹, or point type that [`PointType`]
+    /// refuses.
     pub fn add(&mut self, layer: Layer) -> Result<()> {
         let name = &layer.name;
         if !(0.0..=1.0).contains(&layer.opacity) {
@@ -194,6 +219,10 @@ impl Document {
                 "a document holds at most {MAX_LAYERS} layers"
             )));
         }
+        effects::check(&layer.effects).map_err(|e| match e {
+            Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
+            e => e,
+        })?;
         let drawn = match &layer.content {
             Content::Raster(image) => {
                 check_image(name, image)?;
@@ -241,7 +270,8 @@ impl Document {
     }
 
     /// The merged image: the visible layers composited bottom to top on the transparent canvas,
-    /// each over those below it as its opacity and alpha say ("normal" blending).
+    /// each over those below it as its opacity and alpha say ("normal" blending), with its
+    /// effects. Fails when a layer's effects would be computed over more than 64 megapixels.
     pub fn composite(&self) -> Result<Image> {
         let len = self.width as usize * self.height as usize * 4;
         let mut pixels = Vec::new();
@@ -249,6 +279,13 @@ impl Document {
             .try_reserve_exact(len)
             .map_err(|_| Error::Invalid(format!("not enough memory for a {len}-byte image")))?;
         pixels.resize(len, 0);
+        let mut merged = Image {
+            left: 0,
+            top: 0,
+            width: self.width,
+            height: self.height,
+            pixels,
+        };
         for (i, layer) in self.layers.iter().enumerate() {
             let Some(image) = self
                 .image(i)
@@ -260,15 +297,20 @@ impl Document {
                 Content::PointType(_) => TEXT_GAMMA,
                 Content::Raster(_) => 1.0,
             };
-            self.draw(&mut pixels, image, layer.opacity, gamma);
+            if layer.effects.iter().any(Effect::enabled) {
+                effects::render::draw(
+                    image,
+                    &layer.effects,
+                    &self.global_light,
+                    layer.opacity,
+                    gamma,
+                    &mut merged,
+                )?;
+            } else {
+                self.draw(&mut merged.pixels, image, layer.opacity, gamma);
+            }
         }
-        Ok(Image {
-            left: 0,
-            top: 0,
-            width: self.width,
-            height: self.height,
-            pixels,
-        })
+        Ok(merged)
     }
 
     /// Composites `image` over `canvas`, the part on the canvas, mixing colors with `gamma`
@@ -310,6 +352,11 @@ impl Document {
 
         let resources = out.begin_len();
         resource(&mut out, 1005, &resolution_info());
+        // The global light's angle and altitude, whole degrees.
+        let light = self.global_light;
+        let degrees = |v: f32| (v.round() as i32).to_be_bytes();
+        resource(&mut out, 1037, &degrees(effects::wrapped(light.angle)));
+        resource(&mut out, 1049, &degrees(light.altitude));
         resource(&mut out, 1057, &version_info());
         out.end_len(resources)?;
 
@@ -442,6 +489,9 @@ impl Document {
             if let Some(Drawn::Type(set)) = self.drawn.get(i) {
                 block(out, b"TySh", &set.tysh);
             }
+            if let Some(fx) = lfx2::lfx2(&layer.effects) {
+                block(out, b"lfx2", &fx);
+            }
             out.end_len(extra)?;
             channels.push(data);
         }
@@ -489,24 +539,6 @@ fn over(dst: &mut [u8], src: &[u8], opacity: f32, gamma: f32) {
         dst[c] = (decode(mixed).clamp(0.0, 1.0) * 255.0).round() as u8;
     }
     dst[3] = (a * 255.0).round() as u8;
-}
-
-/// An sRGB value, 0 to 1, in linear light.
-fn srgb_to_linear(v: f32) -> f32 {
-    if v <= 0.040_45 {
-        v / 12.92
-    } else {
-        ((v + 0.055) / 1.055).powf(2.4)
-    }
-}
-
-/// A linear-light value, 0 to 1, in sRGB.
-fn linear_to_srgb(v: f32) -> f32 {
-    if v <= 0.003_130_8 {
-        v * 12.92
-    } else {
-        1.055 * v.powf(1.0 / 2.4) - 0.055
-    }
 }
 
 /// Checks that `image` can be written as layer `name`'s pixels: `4 × width × height` values, at

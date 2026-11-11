@@ -1,5 +1,6 @@
 //! Photoshop's descriptors, write-only: trees of keys and typed values (Adobe's *Photoshop File
-//! Formats Specification*, "Descriptor structure"), the form of a type layer's `TySh` block.
+//! Formats Specification*, "Descriptor structure"), the form of a type layer's `TySh` block and of
+//! a layer's effects.
 
 use super::write::Out;
 
@@ -20,6 +21,10 @@ pub(super) enum Value {
     Double(f64),
     /// Raw bytes (`tdta`): the EngineData text.
     RawData(Vec<u8>),
+    /// True or false (`bool`).
+    Boolean(bool),
+    /// A list of values (`VlLs`).
+    List(Vec<Value>),
 }
 
 /// A descriptor: a class and its items, in writing order.
@@ -98,6 +103,15 @@ impl Value {
                 out.bytes(b"tdta");
                 out.u32(bytes.len() as u32);
                 out.bytes(bytes);
+            }
+            Value::Boolean(v) => {
+                out.bytes(b"bool");
+                out.u8(u8::from(*v));
+            }
+            Value::List(values) => {
+                out.bytes(b"VlLs");
+                out.u32(values.len() as u32);
+                values.iter().for_each(|v| v.write(out));
             }
         }
     }
