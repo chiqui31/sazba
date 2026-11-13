@@ -15,8 +15,8 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharStyle, Glyph, Kerning, ParagraphStyle, Position, Span, ambiguous_return,
-    hard_return, shape, soft_return,
+    Alignment, Caps, CharStyle, Glyph, Kerning, Language, ParagraphStyle, Position, Span,
+    ambiguous_return, hard_return, shape, soft_return,
 };
 pub use psd::{Content, Document, Layer, PointType};
 pub use render::{Image, Mask, render};

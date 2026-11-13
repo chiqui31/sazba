@@ -6,7 +6,7 @@
 //! wrapper), it has a row for each.
 
 use super::engine_data::{Value as E, dict, real, reals};
-use crate::{Alignment, Caps, CharStyle, Kerning, ParagraphStyle, Position};
+use crate::{Alignment, Caps, CharStyle, Kerning, Language, ParagraphStyle, Position};
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
 pub(super) struct Prop {
@@ -136,6 +136,9 @@ pub(super) fn character(font: i64, style: &CharStyle, kerned: Option<i64>) -> Ve
             "20",
             E::Bool(style.ligatures && style.contextual_alternates),
         ),
+        txt2("22", E::Bool(style.oldstyle_figures)),
+        txt2("23", E::Bool(style.fractions)),
+        txt2("24", E::Bool(style.ordinals)),
         both("Swash", "25", E::Bool(style.swash)),
         both("Titling", "26", E::Bool(style.titling_alternates)),
         txt2("27", E::Bool(style.contextual_alternates)),
@@ -144,10 +147,20 @@ pub(super) fn character(font: i64, style: &CharStyle, kerned: Option<i64>) -> Ve
             "28",
             E::Bool(style.stylistic_alternates),
         ),
+        // The figure style: 2 for proportional oldstyle figures, 0 for the font's own.
+        txt2("30", E::Int(if style.oldstyle_figures { 2 } else { 0 })),
         both("BaselineDirection", "35", E::Int(2)),
         both("Tsume", "36", real(0.0)),
         both("StyleRunAlignment", "37", E::Int(2)),
-        both("Language", "38", E::Int(0)),
+        // EngineData keeps 0 for Japanese and Korean, as Photoshop writes it.
+        engine(
+            "Language",
+            E::Int(match style.language {
+                Language::Japanese | Language::Korean => 0,
+                l => l.number(),
+            }),
+        ),
+        txt2("38", E::Int(style.language.number())),
         both("NoBreak", "52", E::Bool(false)),
         engine("FillColor", paint([1.0, r, g, b])),
         txt2("53", simple_paint([1.0, r, g, b])),

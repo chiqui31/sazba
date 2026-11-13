@@ -6,7 +6,7 @@
 //! direction are used for all of it: the script of its first character that has one, and that
 //! script's direction (left to right when no character has a script).
 
-use crate::{Error, Instance, Result, font::tag_of};
+use crate::{Error, Instance, Language, Result, font::tag_of};
 
 /// A glyph placed by shaping. Distances are in em (multiply by the type size in pixels), `y`
 /// upward.
@@ -25,8 +25,9 @@ pub struct Glyph {
     pub y_offset: f32,
 }
 
-/// Shapes `text` as one line with `instance`, the font at its location: its glyphs in the order
-/// they are drawn, left to right (right-to-left text's last character first).
+/// Shapes `text` as one line with `instance`, the font at its location, in `language`: its glyphs
+/// in the order they are drawn, left to right (right-to-left text's last character first). The
+/// language picks the font's forms for it (`locl`).
 ///
 /// `features` turns OpenType features on or off for the whole text: a tag and a value,
 /// 1 on and 0 off, or an alternate's number (`[("liga", 0), ("ss01", 1)]`).
@@ -36,6 +37,7 @@ pub fn shape<S: AsRef<str>>(
     instance: &Instance,
     text: &str,
     features: &[(S, u32)],
+    language: Language,
 ) -> Result<Vec<Glyph>> {
     let features: Vec<harfrust::Feature> = features
         .iter()
@@ -43,6 +45,7 @@ pub fn shape<S: AsRef<str>>(
         .collect();
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
+    buffer.set_language(language.tag().parse().ok());
     buffer.guess_segment_properties();
     let shaper = harfrust::ShaperFont::new(instance.shaper());
     harfrust::shape(

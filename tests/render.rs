@@ -3,7 +3,7 @@
 // A failing test panics, as tests should.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use sazba::{Font, Instance, Mask, render, shape};
+use sazba::{Font, Instance, Language, Mask, render, shape};
 
 fn instance(name: &str) -> Instance {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -14,7 +14,7 @@ fn instance(name: &str) -> Instance {
 
 /// `text` shaped and rendered with `instance` at `size` px from `origin`.
 fn rendered(instance: &Instance, text: &str, size: f32, origin: (f32, f32)) -> Mask {
-    let glyphs = shape(instance, text, &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(instance, text, &[] as &[(&str, u32)], Language::EnglishUsa).unwrap();
     render(instance, &glyphs, size, origin).unwrap()
 }
 
@@ -89,7 +89,8 @@ fn a_line_is_set_glyph_after_glyph() {
     let f = instance("NotoSans-Regular.ttf");
     let one = rendered(&f, "l", 100.0, (0.0, 100.0));
     let two = rendered(&f, "ll", 100.0, (0.0, 100.0));
-    let advance = shape(&f, "l", &[] as &[(&str, u32)]).unwrap()[0].advance * 100.0;
+    let advance =
+        shape(&f, "l", &[] as &[(&str, u32)], Language::EnglishUsa).unwrap()[0].advance * 100.0;
     assert!((two.width as f32 - one.width as f32 - advance).abs() <= 1.0);
     assert!((ink(&two) - 2.0 * ink(&one)).abs() < 0.5);
     // Arabic and Japanese render too.
@@ -144,7 +145,7 @@ fn text_without_ink_gives_an_empty_mask() {
 #[test]
 fn bad_sizes_and_origins_are_refused() {
     let f = instance("NotoSans-Regular.ttf");
-    let glyphs = shape(&f, "H", &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(&f, "H", &[] as &[(&str, u32)], Language::EnglishUsa).unwrap();
     for (size, origin) in [
         (0.0, (0.0, 0.0)),
         (-5.0, (0.0, 0.0)),

@@ -1,6 +1,6 @@
 //! Character styles: how a span of text is set, as Photoshop's Character panel sets it.
 
-use crate::{Error, Instance, Result};
+use crate::{Error, Instance, Language, Result};
 
 /// Photoshop's range of type sizes, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 0.01..=1296.0;
@@ -52,7 +52,7 @@ pub(crate) const AUTO_LEADING: f32 = 1.2;
 pub enum Kerning {
     /// The font's own pairs (`kern`), and its proportional widths for Chinese, Japanese and
     /// Korean (`palt`). The font's pairs apply between characters shaped together: in the same
-    /// font, with the same features.
+    /// font and language, with the same features.
     #[default]
     Metrics,
     /// Spacing measured from the outlines of the pair's glyphs, in place of the font's pairs. A
@@ -128,6 +128,15 @@ pub struct CharStyle {
     pub stylistic_alternates: bool,
     /// Titling alternates (`titl`), for capitals set large.
     pub titling_alternates: bool,
+    /// Ordinals (`ordn`): the letters after a number raised, as in 1st and 2nd.
+    pub ordinals: bool,
+    /// Fractions (`frac`): a number, a slash and a number set as one fraction.
+    pub fractions: bool,
+    /// Oldstyle figures (`onum`), proportionally spaced (`pnum`): digits of varied heights and
+    /// widths, set like lowercase.
+    pub oldstyle_figures: bool,
+    /// The language, which picks the font's forms for it.
+    pub language: Language,
     /// The stylistic sets used, one bit each: bit 0 for `ss01` to bit 19 for `ss20`.
     pub stylistic_sets: u32,
     /// Faux bold: the outlines grown and the advances widened.
@@ -167,6 +176,10 @@ impl CharStyle {
             swash: false,
             stylistic_alternates: false,
             titling_alternates: false,
+            ordinals: false,
+            fractions: false,
+            oldstyle_figures: false,
+            language: Language::EnglishUsa,
             stylistic_sets: 0,
             faux_bold: false,
             faux_italic: false,
@@ -239,7 +252,8 @@ impl CharStyle {
     /// * the font's kerning (`kern`) and proportional widths (`palt`) with metrics kerning only;
     /// * `liga` off without ligatures, `calt` off without contextual alternates, and `clig` off
     ///   without either;
-    /// * `dlig` and `hlig`, `swsh` and `cswh`, `salt`, `titl` and `ss01` to `ss20` as asked;
+    /// * `dlig` and `hlig`, `swsh` and `cswh`, `salt`, `titl`, `ordn`, `frac`, `onum` and `pnum`,
+    ///   and `ss01` to `ss20` as asked;
     /// * the font's small capitals (`smcp`) for small caps, and case-sensitive forms and capital
     ///   spacing (`case`, `cpsp`) for all caps.
     pub(crate) fn features(&self) -> Vec<(&'static str, u32)> {
@@ -268,6 +282,15 @@ impl CharStyle {
         }
         if self.titling_alternates {
             features.push(("titl", 1));
+        }
+        if self.ordinals {
+            features.push(("ordn", 1));
+        }
+        if self.fractions {
+            features.push(("frac", 1));
+        }
+        if self.oldstyle_figures {
+            features.extend([("onum", 1), ("pnum", 1)]);
         }
         for (bit, tag) in STYLISTIC_SETS.iter().enumerate() {
             if self.stylistic_sets >> bit & 1 == 1 {

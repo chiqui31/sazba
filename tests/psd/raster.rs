@@ -2,7 +2,7 @@
 
 use super::reader::read;
 use super::{plane, solid};
-use sazba::{Document, Font, Image, Layer, render, shape};
+use sazba::{Document, Font, Image, Language, Layer, render, shape};
 
 #[test]
 fn rendered_type_round_trips_as_a_raster_layer() {
@@ -11,7 +11,13 @@ fn rendered_type_round_trips_as_a_raster_layer() {
         env!("CARGO_MANIFEST_DIR")
     );
     let font = Font::from_file(path, 0).unwrap().default_instance();
-    let glyphs = shape(&font, "Hamburg", &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(
+        &font,
+        "Hamburg",
+        &[] as &[(&str, u32)],
+        Language::EnglishUsa,
+    )
+    .unwrap();
     let image = render(&font, &glyphs, 48.0, (20.0, 70.0))
         .unwrap()
         .filled([200, 30, 40]);

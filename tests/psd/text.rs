@@ -2,7 +2,7 @@
 
 use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{plane, solid};
-use sazba::{CharStyle, Document, Font, Instance, Layer, PointType, render, shape};
+use sazba::{CharStyle, Document, Font, Instance, Language, Layer, PointType, render, shape};
 
 fn instance(name: &str) -> Instance {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -65,7 +65,13 @@ fn point_type_is_its_rendered_pixels_and_a_tysh_block() {
     let keys: Vec<&str> = layer.blocks.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, ["luni", "lyid", "TySh"]);
     // The pixels are the type rendered at its origin, in its color.
-    let glyphs = shape(&noto(), "Hamburg", &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(
+        &noto(),
+        "Hamburg",
+        &[] as &[(&str, u32)],
+        Language::EnglishUsa,
+    )
+    .unwrap();
     let image = render(&noto(), &glyphs, 48.0, (20.5, 70.0))
         .unwrap()
         .filled([200, 30, 40]);
@@ -117,7 +123,13 @@ fn the_text_box_runs_from_the_em_box_top_to_the_bounding_box_bottom() {
     let t = red_hamburg();
     let (tysh, _) = type_of(&written(vec![Layer::point_type(t.clone())]), 0);
     let metrics = noto().metrics();
-    let glyphs = shape(&noto(), "Hamburg", &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(
+        &noto(),
+        "Hamburg",
+        &[] as &[(&str, u32)],
+        Language::EnglishUsa,
+    )
+    .unwrap();
     let advance: f32 = glyphs.iter().map(|g| g.advance).sum::<f32>() * 48.0;
     let [l, top, r, b] = rect(tysh.text.get("bounds"));
     let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 1e-3;
@@ -268,7 +280,7 @@ fn type_is_merged_with_the_text_gamma() {
         .unwrap();
     doc.add(Layer::point_type(t.clone())).unwrap();
     let merged = doc.composite().unwrap();
-    let glyphs = shape(&font, "o", &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(&font, "o", &[] as &[(&str, u32)], Language::EnglishUsa).unwrap();
     let mask = render(&font, &glyphs, 40.0, (10.0, 60.0)).unwrap();
     let mut lighter = 0;
     for y in 0..mask.height as i32 {

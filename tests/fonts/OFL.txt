@@ -1,5 +1,6 @@
-Test fonts for Sazba's test suites: subsets of Noto, Estedad and Source fonts (only the characters and
-features the tests need), distributed under the SIL Open Font License, Version 1.1, below.
+Test fonts for Sazba's test suites: Noto, Estedad and Source fonts, distributed under the SIL Open
+Font License, Version 1.1, below. NotoSansArabic-Medium.ttf is complete; the others are subsets
+(only the characters the tests need, with the OpenType features that apply to them).
 
 NotoSans-Regular.ttf, NotoSans-Variable.ttf:
   Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic)

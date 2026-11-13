@@ -1,9 +1,9 @@
-//! Ligatures and alternates: the OpenType features each setting draws, and how both places keep
-//! the settings.
+//! Ligatures, alternates and figures: the OpenType features each setting draws, and how both
+//! places keep the settings.
 
 use super::reader::Engine;
 use super::{noto, one, runs};
-use sazba::{CharStyle, Document, Layer, PointType};
+use sazba::{CharStyle, Document, Language, Layer, PointType};
 
 #[test]
 fn every_ligature_and_alternate_setting_is_written() {
@@ -12,6 +12,9 @@ fn every_ligature_and_alternate_setting_is_written() {
         swash: true,
         stylistic_alternates: true,
         titling_alternates: true,
+        ordinals: true,
+        fractions: true,
+        oldstyle_figures: true,
         stylistic_sets: 1 << 3 | 1 << 19,
         ..CharStyle::new(&noto(), 20.0)
     };
@@ -28,18 +31,21 @@ fn every_ligature_and_alternate_setting_is_written() {
         assert_eq!(style.at(name), &Engine::Bool(true), "{name}");
     }
     let txt2 = w.model.at("6/0/0/0/0/6");
-    for key in ["18", "19", "20", "25", "26", "27", "28"] {
+    for key in ["18", "19", "20", "22", "23", "24", "25", "26", "27", "28"] {
         assert_eq!(txt2.at(key), &Engine::Bool(true), "{key}");
     }
+    // Oldstyle figures come with the figure style that draws them proportionally.
+    assert_eq!(txt2.at("30"), &Engine::Int(2));
     assert_eq!(txt2.at("85"), &Engine::Int(0x80008));
     // Photoshop's own defaults: standard ligatures and contextual alternates only.
     let plain = one("fifl", CharStyle::new(&noto(), 20.0));
     let txt2 = plain.model.at("6/0/0/0/0/6");
-    let on: Vec<&str> = ["18", "19", "20", "25", "26", "27", "28"]
+    let on: Vec<&str> = ["18", "19", "20", "22", "23", "24", "25", "26", "27", "28"]
         .into_iter()
         .filter(|k| txt2.at(k) == &Engine::Bool(true))
         .collect();
     assert_eq!(on, ["18", "20", "27"]);
+    assert_eq!(txt2.at("30"), &Engine::Int(0));
     assert_eq!(txt2.at("85"), &Engine::Int(0));
 }
 
@@ -85,6 +91,56 @@ fn alternates_draw_the_fonts_other_glyphs() {
         },
     );
     assert_ne!(ligature.pixels, apart.pixels);
+}
+
+#[test]
+fn ordinals_fractions_and_oldstyle_figures_draw_the_fonts_forms() {
+    let ink = |text: &str, set: fn(&mut CharStyle)| {
+        let mut style = CharStyle::new(&noto(), 40.0);
+        set(&mut style);
+        one(text, style).ink
+    };
+    let width = |i: [f64; 4]| i[2] - i[0];
+    let height = |i: [f64; 4]| i[3] - i[1];
+    // An ordinal `o` is a small raised one: narrower.
+    let plain = ink("2o", |_| {});
+    assert!(width(ink("2o", |s| s.ordinals = true)) < width(plain) - 5.0);
+    // A fraction sets small figures on either side of a fraction slash: narrower.
+    let plain = ink("1/2", |_| {});
+    assert!(width(ink("1/2", |s| s.fractions = true)) < width(plain) - 5.0);
+    // Oldstyle 1, 2 and 0 are as tall as lowercase letters, below the lining figures' height.
+    let plain = ink("120", |_| {});
+    assert!(height(ink("120", |s| s.oldstyle_figures = true)) < height(plain) - 5.0);
+}
+
+#[test]
+fn the_language_is_written_as_photoshops_number() {
+    let written = |language: Language| {
+        let w = one(
+            "a",
+            CharStyle {
+                language,
+                ..CharStyle::new(&noto(), 20.0)
+            },
+        );
+        let engine = runs(&w)[0].1.at("Language").clone();
+        (engine, w.model.at("6/0/0/0/0/6").at("38").clone())
+    };
+    assert_eq!(
+        written(Language::EnglishUsa),
+        (Engine::Int(0), Engine::Int(0))
+    );
+    assert_eq!(written(Language::French), (Engine::Int(2), Engine::Int(2)));
+    assert_eq!(
+        written(Language::German),
+        (Engine::Int(42), Engine::Int(42))
+    );
+    // EngineData keeps 0 for Korean and Japanese; `Txt2` has the language.
+    assert_eq!(written(Language::Korean), (Engine::Int(0), Engine::Int(63)));
+    assert_eq!(
+        written(Language::Japanese),
+        (Engine::Int(0), Engine::Int(30))
+    );
 }
 
 #[test]

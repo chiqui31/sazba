@@ -3,16 +3,55 @@
 // A failing test panics, as tests should.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use sazba::{Font, Glyph, shape};
+use sazba::{Font, Glyph, Language, shape};
 
 fn test_font(name: &str) -> Font {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
     Font::from_file(path, 0).unwrap_or_else(|e| panic!("test font {name} can't be loaded: {e}"))
 }
 
-/// `text` shaped with `font` at its default location and `features`.
+/// `text` shaped with `font` at its default location and `features`, in English.
 fn shaped(font: &str, text: &str, features: &[(&str, u32)]) -> Vec<Glyph> {
-    shape(&test_font(font).default_instance(), text, features).unwrap()
+    shape(
+        &test_font(font).default_instance(),
+        text,
+        features,
+        Language::EnglishUsa,
+    )
+    .unwrap()
+}
+
+/// The glyph ids of `text` shaped with `font` in `language`.
+fn ids_in(font: &str, text: &str, language: Language) -> Vec<u32> {
+    shape(
+        &test_font(font).default_instance(),
+        text,
+        &[] as &[(&str, u32)],
+        language,
+    )
+    .unwrap()
+    .iter()
+    .map(|g| g.id)
+    .collect()
+}
+
+#[test]
+fn the_language_picks_the_fonts_forms_for_it() {
+    // Noto Sans KR has Korean brackets, Noto Sans JP Japanese quotes (in Japanese text: quotes
+    // alone have no script to look the language up in).
+    let english = ids_in("NotoSansKR-Regular.ttf", "(가)", Language::EnglishUsa);
+    let korean = ids_in("NotoSansKR-Regular.ttf", "(가)", Language::Korean);
+    assert_ne!(english[0], korean[0]);
+    assert_ne!(english[2], korean[2]);
+    assert_eq!(english[1], korean[1]);
+    let text = "あ\u{201c}";
+    let english = ids_in("NotoSansJP-Regular.ttf", text, Language::EnglishUsa);
+    let japanese = ids_in("NotoSansJP-Regular.ttf", text, Language::Japanese);
+    assert_eq!(english[0], japanese[0]);
+    assert_ne!(english[1], japanese[1]);
+    // A language the font has no forms for draws its default ones.
+    let french = ids_in("NotoSansJP-Regular.ttf", text, Language::French);
+    assert_eq!(english, french);
 }
 
 /// Each glyph's id, cluster and advance in font units (1000 per em in every test font).
@@ -110,6 +149,7 @@ fn a_variable_font_is_shaped_at_its_location() {
             &font.instance(&[("wght", wght)]),
             "a",
             &[] as &[(&str, u32)],
+            Language::EnglishUsa,
         );
         (glyphs.unwrap()[0].advance * 1000.0).round() as i32
     };

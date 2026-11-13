@@ -3,7 +3,7 @@
 
 use super::reader::Engine;
 use super::{each, instance, lengths, near, noto, one, runs, written};
-use sazba::{CharStyle, Kerning, PointType, shape};
+use sazba::{CharStyle, Kerning, Language, PointType, shape};
 
 fn kerned(kerning: Kerning) -> CharStyle {
     CharStyle {
@@ -19,7 +19,7 @@ fn width(w: &super::Written) -> f64 {
 
 /// The width of `text` at 20 px in Noto Sans, each glyph at its own advance.
 fn unkerned(text: &str) -> f64 {
-    let glyphs = shape(&noto(), text, &[("kern", 0)]).unwrap();
+    let glyphs = shape(&noto(), text, &[("kern", 0)], Language::EnglishUsa).unwrap();
     glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>() * 20.0
 }
 

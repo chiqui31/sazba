@@ -28,12 +28,14 @@
 //!   [`Alignment`]).
 
 mod breaks;
+mod language;
 mod paragraph;
 mod shape;
 mod style;
 
 pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
+pub use language::Language;
 pub use paragraph::{Alignment, ParagraphStyle};
 pub use shape::{Glyph, shape};
 pub(crate) use style::{
@@ -268,13 +270,18 @@ fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
     let mut first = 0;
     let mut run = 0;
     while first < spans.len() {
-        // The run: the spans from `first` set in the same font with the same features.
+        // The run: the spans from `first` set in the same font and language, with the same
+        // features.
         let style = &spans[first].style;
         let features = style.features();
         let end = first
             + spans[first..]
                 .iter()
-                .take_while(|s| s.style.font == style.font && s.style.features() == features)
+                .take_while(|s| {
+                    s.style.font == style.font
+                        && s.style.language == style.language
+                        && s.style.features() == features
+                })
                 .count();
         let spans_of_run = &spans[first..end];
         // The characters drawn, and where each span starts in them.
@@ -284,7 +291,7 @@ fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
             starts.push(text.len());
             text.extend(span.text.chars().map(|c| span.style.drawn(c).0));
         }
-        for g in shape(&style.font, &text, &features)? {
+        for g in shape(&style.font, &text, &features, style.language)? {
             if let Some(c) = clusters.last_mut() {
                 if c.run == run && c.at == g.cluster {
                     c.glyphs.push(g);

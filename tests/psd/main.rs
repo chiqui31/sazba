@@ -17,7 +17,7 @@ mod text;
 mod txt2;
 
 use reader::{Engine, Value, engine_data, read, txt2, tysh};
-use sazba::{CharStyle, Document, Font, Image, Instance, Layer, PointType, shape};
+use sazba::{CharStyle, Document, Font, Image, Instance, Language, Layer, PointType, shape};
 
 /// An image filled with one RGBA color.
 pub fn solid(left: i32, top: i32, width: u32, height: u32, rgba: [u8; 4]) -> Image {
@@ -155,6 +155,6 @@ pub(crate) fn near(a: f64, b: f64) -> bool {
 
 /// The width of `text` at `size` in Noto Sans, in pixels, kerned.
 pub(crate) fn advance(text: &str, size: f64) -> f64 {
-    let glyphs = shape(&noto(), text, &[] as &[(&str, u32)]).unwrap();
+    let glyphs = shape(&noto(), text, &[] as &[(&str, u32)], Language::EnglishUsa).unwrap();
     glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>() * size
 }
