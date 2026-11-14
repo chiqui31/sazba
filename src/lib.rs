@@ -21,7 +21,7 @@ pub use layout::{
     ambiguous_return, hard_return, soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer};
-pub use render::Image;
+pub use render::{AntiAlias, Image};
 pub use text::Text;
 pub use units::Unit;
 

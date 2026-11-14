@@ -4,9 +4,9 @@
 use crate::curves::Path;
 use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, set_lines};
 use crate::layout::{ambiguous_return, paragraphs, written};
-use crate::render::{ink, outline, paint};
+use crate::render::{Group, ink, outline, paint};
 use crate::units::Units;
-use crate::{CharacterStyle, Error, Image, ParagraphStyle, Result, Span};
+use crate::{AntiAlias, CharacterStyle, Error, Image, ParagraphStyle, Result, Span};
 
 /// Text set from a point (Photoshop's Point Type): spans of text, each in its own style, one
 /// after the other on a baseline, starting a new line at every return (see [`hard_return`] and
@@ -24,6 +24,8 @@ pub struct Text {
     /// paragraphs past the last style take it. Empty, every paragraph takes the default style.
     /// There can't be more styles than paragraphs.
     pub paragraphs: Vec<ParagraphStyle>,
+    /// How the type is fitted to the pixels, Smooth by default.
+    pub anti_alias: AntiAlias,
 }
 
 impl Text {
@@ -32,6 +34,7 @@ impl Text {
         Text {
             spans: vec![Span::new(text, style)],
             paragraphs: Vec::new(),
+            anti_alias: AntiAlias::default(),
         }
     }
 
@@ -121,14 +124,18 @@ impl Text {
     }
 
     /// Sets and draws the text, its lengths in pixels (see [`Text::in_pixels`]), from `origin`,
-    /// the first baseline's origin on the canvas. Fails when the text can't be shaped or drawn.
+    /// the first baseline's origin on the canvas, fitted to the pixels as its anti-aliasing
+    /// says. Fails when the text can't be shaped or drawn.
     pub(crate) fn set(&self, origin: (f64, f64)) -> Result<Set> {
         let lines = set_lines(&self.spans, &self.paragraphs)?;
+        let aa = self.anti_alias;
+        let (ox, oy) = origin;
 
-        // The outlines in text space (pixels, the origin at the first baseline's start, y down),
-        // by span. Faux italic slants them, faux bold grows them by half its widening on every
-        // side.
-        let mut by_span: Vec<Vec<Path>> = vec![Vec::new(); self.spans.len()];
+        // The outlines on the canvas (pixels, y down), by span and contrast, each glyph's origin
+        // on the setting's grid. Faux italic slants them; faux bold grows them by half its
+        // widening on every side, and Strong by its own growth.
+        let mut by_span: Vec<Vec<Group>> = self.spans.iter().map(|_| Vec::new()).collect();
+        let mut hinters = std::collections::HashMap::new();
         for line in &lines {
             for g in &line.glyphs {
                 let st = &self.spans[g.span].style;
@@ -138,43 +145,79 @@ impl Text {
                 } else {
                     0.0
                 };
-                let at = (g.x, line.baseline + g.y);
-                let Some(path) = outline(&st.font, g.id, g.size as f32, at, scale, slant)? else {
+                let at = aa.snap((ox + g.x, oy + line.baseline + g.y));
+                // Hinted at the glyph's height on the canvas: one hinter per span (one font) and
+                // height.
+                let height = g.size * scale.1;
+                let hinter = hinters
+                    .entry((g.span, height.to_bits()))
+                    .or_insert_with(|| aa.hinter(&st.font, height));
+                let size = g.size as f32;
+                let Some(path) = outline(&st.font, g.id, size, at, scale, slant, hinter.as_ref())?
+                else {
                     continue;
                 };
-                let path = if st.faux_bold {
-                    path.embolden(f64::from(FAUX_BOLD) / 2.0 * g.size)
+                let bold = if st.faux_bold {
+                    f64::from(FAUX_BOLD) / 2.0 * g.size
                 } else {
-                    path
+                    0.0
                 };
-                by_span[g.span].push(path);
-            }
-        }
-        // The ink is the glyphs': the box Photoshop writes leaves the lines out.
-        let ink = ink(&by_span.concat());
-        for line in &lines {
-            for (i, span) in self.spans.iter().enumerate() {
-                if let Some((x0, x1)) = line.reach[i] {
-                    let drawn = decorations(&span.style, x0, x1);
-                    by_span[i].extend(drawn.iter().map(|p| p.map(|(x, y)| (x, y + line.baseline))));
+                let path = if aa.bilevel() && bold > 0.0 {
+                    // Pixels on or off: struck by whole pixels, at least one across, right and
+                    // down.
+                    let across = (2.0 * bold).round().max(1.0) / 2.0;
+                    let down = (2.0 * bold).round() / 2.0;
+                    path.embolden_xy(across, down)
+                        .map(|(x, y)| (x + across, y + down))
+                } else {
+                    path.embolden(bold + aa.growth())
+                };
+                let contrast = aa.contrast(g.size * scale.0.max(scale.1));
+                let groups = &mut by_span[g.span];
+                match groups.iter_mut().find(|group| group.contrast == contrast) {
+                    Some(group) => group.paths.push(path),
+                    None => groups.push(Group {
+                        color: st.color,
+                        contrast,
+                        paths: vec![path],
+                    }),
                 }
             }
         }
-        // On the canvas, painted span after span in their colors.
-        let (ox, oy) = origin;
-        let groups: Vec<([u8; 3], Vec<Path>)> = self
-            .spans
+        // The ink is the glyphs', in text space: the box Photoshop writes leaves the lines out.
+        let glyphs: Vec<Path> = by_span
             .iter()
-            .zip(&by_span)
-            .map(|(span, paths)| {
-                let moved = paths
-                    .iter()
-                    .map(|p| p.map(|(x, y)| (x + ox, y + oy)))
-                    .collect();
-                (span.style.color, moved)
-            })
+            .flatten()
+            .flat_map(|group| group.paths.iter().cloned())
             .collect();
-        let image = paint(&groups)?;
+        let ink = ink(&glyphs).map(|[l, t, r, b]| [l - ox, t - oy, r - ox, b - oy]);
+        // Underlines and strikethroughs, with their span's full-contrast glyphs.
+        for line in &lines {
+            for (i, span) in self.spans.iter().enumerate() {
+                let Some((x0, x1)) = line.reach[i] else {
+                    continue;
+                };
+                let drawn = decorations(&span.style, x0, x1)
+                    .iter()
+                    .map(|p| p.map(|(x, y)| (x + ox, y + oy + line.baseline)))
+                    .collect::<Vec<_>>();
+                if drawn.is_empty() {
+                    continue;
+                }
+                let groups = &mut by_span[i];
+                match groups.iter_mut().find(|group| group.contrast == 1.0) {
+                    Some(group) => group.paths.extend(drawn),
+                    None => groups.push(Group {
+                        color: span.style.color,
+                        contrast: 1.0,
+                        paths: drawn,
+                    }),
+                }
+            }
+        }
+        // Painted span after span in their colors.
+        let groups: Vec<Group> = by_span.into_iter().flatten().collect();
+        let image = paint(&groups, aa.bilevel())?;
 
         // The text box: across every line with its spaces, from the first line's highest em box
         // top to the last line's lowest bounding box bottom, grown to hold the ink.
@@ -268,6 +311,18 @@ mod tests {
     /// `text` in `instance` at `size` pixels, drawn from `origin`.
     fn drawn(instance: impl Into<Instance>, text: &str, size: f32, origin: (f64, f64)) -> Image {
         let t = Text::new(text, CharacterStyle::new(instance, size));
+        t.set(origin).unwrap().image
+    }
+
+    /// `text` in Noto Sans at `size` pixels, drawn from `origin` with anti-aliasing `aa`.
+    fn drawn_as(aa: AntiAlias, text: &str, size: f32, origin: (f64, f64)) -> Image {
+        let t = Text {
+            anti_alias: aa,
+            ..Text::new(
+                text,
+                CharacterStyle::new(&font("NotoSans-Regular.ttf"), size),
+            )
+        };
         t.set(origin).unwrap().image
     }
 
@@ -406,5 +461,100 @@ mod tests {
         );
         let e = t.set((3e9, 0.0)).unwrap_err().to_string();
         assert!(e.contains("too far"), "{e}");
+    }
+
+    #[test]
+    fn strong_is_the_exact_shape_grown() {
+        // An H's outline is about 380 px long at 100 px: 0.145 px more on every side adds
+        // about 55 pixels' worth of ink.
+        let smooth = drawn_as(AntiAlias::Smooth, "H", 100.0, (10.0, 100.0));
+        let strong = drawn_as(AntiAlias::Strong, "H", 100.0, (10.0, 100.0));
+        let added = ink(&strong) - ink(&smooth);
+        assert!(added > 45.0 && added < 65.0, "{added}");
+    }
+
+    #[test]
+    fn crisp_puts_origins_on_quarter_pixels_across_and_whole_pixels_down() {
+        let at = |x: f64, y: f64| drawn_as(AntiAlias::Crisp, "l", 40.0, (x, y));
+        // Within an eighth of a pixel across and half a pixel down, the same pixels.
+        assert_eq!(at(10.0, 50.0), at(10.1, 50.4));
+        // A quarter pixel across moves the ink, but not the box's rows.
+        let (a, b) = (at(10.0, 50.0), at(10.25, 50.0));
+        assert_ne!(a.pixels, b.pixels);
+        assert_eq!((a.top, a.height), (b.top, b.height));
+        // Smooth draws wherever layout puts the glyph.
+        let smooth = |x| drawn_as(AntiAlias::Smooth, "l", 40.0, (x, 50.0));
+        assert_ne!(smooth(10.0).pixels, smooth(10.1).pixels);
+    }
+
+    #[test]
+    fn sharp_hints_heights_and_darkens_small_type() {
+        // Noto Sans's H at 24 px: its cap height, 17.1 px above a whole-pixel baseline as
+        // designed, lands on a pixel row once hinted, so its top row is full.
+        let smooth = drawn_as(AntiAlias::Smooth, "H", 24.0, (10.0, 100.0));
+        let sharp = drawn_as(AntiAlias::Sharp, "H", 24.0, (10.0, 100.0));
+        let top_row = |image: &Image| {
+            (0..image.width as i32)
+                .map(|x| alpha(image, image.left + x, image.top))
+                .max()
+        };
+        assert!(top_row(&smooth) < Some(128), "{:?}", top_row(&smooth));
+        assert_eq!(top_row(&sharp), Some(255));
+        // Small type gets more contrast: more ink, as many pixels.
+        let smooth = drawn_as(AntiAlias::Crisp, "Hamburg", 12.0, (10.0, 20.0));
+        let sharp = drawn_as(AntiAlias::Sharp, "Hamburg", 12.0, (10.0, 20.0));
+        assert!(
+            ink(&sharp) > 1.05 * ink(&smooth),
+            "{} {}",
+            ink(&sharp),
+            ink(&smooth)
+        );
+        // From 26 px up, none.
+        assert_eq!(AntiAlias::Sharp.contrast(26.0), 1.0);
+        assert!((AntiAlias::Sharp.contrast(12.0) - 0.56).abs() < 0.01);
+        assert_eq!(AntiAlias::Smooth.contrast(12.0), 1.0);
+    }
+
+    #[test]
+    fn none_turns_pixels_on_or_off_at_whole_pixel_origins() {
+        let image = drawn_as(AntiAlias::None, "Hamburg", 12.0, (10.3, 20.4));
+        assert!(image.pixels.chunks(4).all(|p| p[3] == 0 || p[3] == 255));
+        // A glyph within half a pixel of a whole one is drawn there.
+        assert_eq!(
+            drawn_as(AntiAlias::None, "l", 12.0, (10.3, 20.4)),
+            drawn_as(AntiAlias::None, "l", 12.0, (10.0, 20.0))
+        );
+        // Even at 5 px, every glyph keeps its strokes: no column of the l is lost.
+        let tiny = drawn_as(AntiAlias::None, "l", 5.0, (10.0, 20.0));
+        let rows = (0..tiny.height as i32)
+            .filter(|&y| {
+                (0..tiny.width as i32).any(|x| alpha(&tiny, tiny.left + x, tiny.top + y) > 0)
+            })
+            .count();
+        assert_eq!(rows, tiny.height as usize);
+        assert!(tiny.height >= 4, "{}", tiny.height);
+    }
+
+    #[test]
+    fn faux_bold_at_none_is_struck_by_whole_pixels() {
+        let style = |faux_bold| CharacterStyle {
+            faux_bold,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0)
+        };
+        let draw = |faux_bold| {
+            let t = Text {
+                anti_alias: AntiAlias::None,
+                ..Text::new("l", style(faux_bold))
+            };
+            t.set((10.0, 30.0)).unwrap().image
+        };
+        // 0.0135 em on each side at 20 px, 0.54 px in all, rounds to one pixel each way, struck
+        // right and down: the same top left, a pixel wider and taller.
+        let (plain, bold) = (draw(false), draw(true));
+        assert_eq!((bold.left, bold.top), (plain.left, plain.top));
+        assert_eq!(
+            (bold.width, bold.height),
+            (plain.width + 1, plain.height + 1)
+        );
     }
 }

@@ -2,7 +2,7 @@
 
 use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{layer_image, saved, solid};
-use sazba::{Canvas, CharacterStyle, Document, Font, Instance, Layer, Text, Unit};
+use sazba::{AntiAlias, Canvas, CharacterStyle, Document, Font, Instance, Layer, Text, Unit};
 
 fn instance(name: &str) -> Instance {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -126,6 +126,28 @@ fn the_text_box_runs_from_the_em_box_top_to_the_bounding_box_bottom() {
     let [layer_top, layer_left, ..] = psd.layers[0].bounds;
     assert_eq!((il + 20.5).floor() as i32, layer_left);
     assert_eq!((it + 70.0).floor() as i32, layer_top);
+}
+
+#[test]
+fn the_anti_aliasing_is_written_as_photoshop_names_it() {
+    for (anti_alias, name, number) in [
+        (AntiAlias::None, "Anno", 0),
+        (AntiAlias::Crisp, "AnCr", 1),
+        (AntiAlias::Strong, "AnSt", 2),
+        (AntiAlias::Smooth, "AnSm", 3),
+        (AntiAlias::Sharp, "antiAliasSharp", 4),
+    ] {
+        let t = Text {
+            anti_alias,
+            ..red_hamburg()
+        };
+        let (tysh, e) = type_of(&written(vec![Layer::text(t, (20.5, 70.0))]), 0);
+        assert_eq!(
+            tysh.text.get("AntA"),
+            Some(&Value::Enumerated("Annt".into(), name.into()))
+        );
+        assert_eq!(e.at("EngineDict/AntiAlias"), &Engine::Int(number));
+    }
 }
 
 #[test]

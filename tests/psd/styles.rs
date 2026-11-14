@@ -224,7 +224,7 @@ fn styles_outside_photoshops_ranges_are_refused() {
     }
     let no_spans = Text {
         spans: Vec::<Span>::new(),
-        paragraphs: Vec::new(),
+        ..Text::new("", base.clone())
     };
     assert!(doc.add(Layer::text(no_spans, (0.0, 50.0))).is_err());
     assert!(doc.names().is_empty());

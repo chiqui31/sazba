@@ -12,7 +12,7 @@ use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
 use crate::text::{Set, Text};
-use crate::{CharacterStyle, ParagraphStyle, Result};
+use crate::{AntiAlias, CharacterStyle, ParagraphStyle, Result};
 
 /// The `TySh` block: version 1, the transform (a move to the origin), the text descriptor,
 /// the warp descriptor (none), and the warped box (zeros: no warp).
@@ -34,7 +34,7 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
         )
         .with("textGridding", D::Enumerated("textGridding", "None"))
         .with("Ornt", D::Enumerated("Ornt", "Hrzn"))
-        .with("AntA", D::Enumerated("Annt", "AnSm"))
+        .with("AntA", D::Enumerated("Annt", anti_alias(t.anti_alias).0))
         .with("bounds", rect("bounds", text_box))
         .with("boundingBox", rect("boundingBox", ink))
         .with("TextIndex", D::Integer(index))
@@ -61,8 +61,20 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
     Ok(out.into_inner())
 }
 
-/// The layer's EngineData: its text, the paragraph and style runs over it, Smooth
-/// anti-aliasing, the point frame, and the resources (fonts and default sheets).
+/// An anti-aliasing setting as a PSD stores it: its value in `TySh`'s `AntA` and its number in
+/// EngineData's `AntiAlias`.
+fn anti_alias(a: AntiAlias) -> (&'static str, i64) {
+    match a {
+        AntiAlias::None => ("Anno", 0),
+        AntiAlias::Crisp => ("AnCr", 1),
+        AntiAlias::Strong => ("AnSt", 2),
+        AntiAlias::Smooth => ("AnSm", 3),
+        AntiAlias::Sharp => ("antiAliasSharp", 4),
+    }
+}
+
+/// The layer's EngineData: its text, the paragraph and style runs over it, its anti-aliasing,
+/// the point frame, and the resources (fonts and default sheets).
 fn engine_data(t: &Text) -> Result<E> {
     // Runs count UTF-16 units.
     let text = written_text(t);
@@ -221,8 +233,7 @@ fn engine_data(t: &Text) -> Result<E> {
                 ("Editor", dict([("Text", E::String(text))])),
                 ("ParagraphRun", paragraph_run),
                 ("StyleRun", style_run),
-                // 3: Smooth.
-                ("AntiAlias", E::Int(3)),
+                ("AntiAlias", E::Int(anti_alias(t.anti_alias).1)),
                 ("UseFractionalGlyphWidths", E::Bool(true)),
                 (
                     "Rendered",

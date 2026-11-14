@@ -206,8 +206,14 @@ impl Path {
     /// by the whole outline's direction, so holes shrink as the ink grows. A sharp tip moves at
     /// most twice the radius.
     pub(crate) fn embolden(&self, radius: f64) -> Path {
+        self.embolden_xy(radius, radius)
+    }
+
+    /// The outline grown as [`Path::embolden`] grows it, by `rx` across and `ry` down.
+    pub(crate) fn embolden_xy(&self, rx: f64, ry: f64) -> Path {
         let mut out = self.clone();
-        if !(radius.is_finite() && radius > 0.0) {
+        let fine = |r: f64| r.is_finite() && r >= 0.0;
+        if !(fine(rx) && fine(ry) && rx.max(ry) > 0.0) {
             return out;
         }
         // Each contour's points in order: its start, then each segment's other points. The
@@ -248,7 +254,7 @@ impl Path {
             let moved: Vec<Point> = (0..n)
                 .map(|k| {
                     let (dx, dy) = grow(points, k, sign);
-                    (points[k].0 + dx * radius, points[k].1 + dy * radius)
+                    (points[k].0 + dx * rx, points[k].1 + dy * ry)
                 })
                 .collect();
             // The segments again, through the moved points.
