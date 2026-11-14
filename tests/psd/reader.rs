@@ -132,8 +132,7 @@ pub struct Psd {
     pub height: u32,
     /// Each resource's id and data.
     pub resources: Vec<(u16, Vec<u8>)>,
-    /// The layer count as stored: negative when the merged image's fourth channel is its
-    /// transparency.
+    /// The layer count as stored.
     pub layer_count: i16,
     pub layers: Vec<Record>,
     /// The merged image's channels.

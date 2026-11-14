@@ -2,28 +2,23 @@
 //! make.
 
 use super::reader::{Engine, Value, engine_data, read, txt2, tysh};
-use super::{lengths, noto, one, written};
-use sazba::{CharStyle, Document, Layer, PointType, Warning};
+use super::{lengths, noto, one, saved, written};
+use sazba::{Canvas, CharacterStyle, Document, Layer, Text, Warning};
 
 #[test]
 fn every_return_is_written_as_photoshops_two_with_a_paragraph_run_per_line() {
-    let style = CharStyle::new(&noto(), 20.0);
-    let t = PointType::new(
-        "a\r\nb\u{2028}c\nd\u{b}e\u{2029}f",
-        style.clone(),
-        (10.0, 40.0),
-    )
-    .then(
+    let style = CharacterStyle::new(noto(), 20.0);
+    let t = Text::new("a\r\nb\u{2028}c\nd\u{b}e\u{2029}f", style.clone()).then(
         "\rg",
-        CharStyle {
+        CharacterStyle {
             size: 30.0,
             ..style
         },
     );
-    let mut doc = Document::new(200, 300).unwrap();
-    doc.add(Layer::point_type(t)).unwrap();
+    let mut doc = Document::new(Canvas::new(200, 300)).unwrap();
+    doc.add(Layer::text(t, (10.0, 40.0))).unwrap();
     assert!(doc.warnings().is_empty());
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     let text = "a\rb\u{3}c\rd\u{3}e\rf\rg\r";
 
     let e = match tysh(psd.layers[0].block("TySh").unwrap())
@@ -47,8 +42,8 @@ fn every_return_is_written_as_photoshops_two_with_a_paragraph_run_per_line() {
 
 #[test]
 fn a_crlf_split_across_spans_is_one_return() {
-    let style = CharStyle::new(&noto(), 20.0);
-    let w = written(PointType::new("a\r", style.clone(), (10.0, 40.0)).then("\nb", style));
+    let style = CharacterStyle::new(noto(), 20.0);
+    let w = written(Text::new("a\r", style.clone()).then("\nb", style));
     assert_eq!(
         w.engine.at("EngineDict/Editor/Text"),
         &Engine::String("a\rb\r".into())
@@ -62,7 +57,7 @@ fn a_crlf_split_across_spans_is_one_return() {
 
 #[test]
 fn lines_are_spaced_by_the_largest_size_on_them() {
-    let at = |size: f32| CharStyle::new(&noto(), size);
+    let at = |size: f32| CharacterStyle::new(noto(), size);
     let x20 = one("x", at(20.0)).bounds;
     let x40 = one("x", at(40.0)).bounds;
     // Two lines at 20 px: the second baseline 24 px lower (auto leading, 120 %).
@@ -72,7 +67,7 @@ fn lines_are_spaced_by_the_largest_size_on_them() {
     // A soft return spaces lines the same way.
     assert_eq!(one("x\u{2028}x", at(20.0)).bounds, two);
     // The second line has 40 px type: 48 px lower, its box bottom the 40 px one's.
-    let mixed = written(PointType::new("x\r", at(20.0), (20.0, 100.0)).then("x", at(40.0)));
+    let mixed = written(Text::new("x\r", at(20.0)).then("x", at(40.0)));
     assert!((mixed.bounds[1] - x20[1]).abs() < 1e-3);
     assert!(
         (mixed.bounds[3] - (x40[3] + 48.0)).abs() < 1e-3,
@@ -85,14 +80,9 @@ fn lines_are_spaced_by_the_largest_size_on_them() {
 
 #[test]
 fn ambiguous_returns_are_hard_returns_with_a_warning() {
-    let t = PointType::new(
-        "a\u{c}b\u{85}c",
-        CharStyle::new(&noto(), 20.0),
-        (10.0, 40.0),
-    );
-    assert_eq!(t.ambiguous_returns(), [(1, '\u{c}'), (3, '\u{85}')]);
-    let mut doc = Document::new(200, 200).unwrap();
-    doc.add(Layer::point_type(t)).unwrap();
+    let t = Text::new("a\u{c}b\u{85}c", CharacterStyle::new(noto(), 20.0));
+    let mut doc = Document::new(Canvas::new(200, 200)).unwrap();
+    doc.add(Layer::text(t, (10.0, 40.0))).unwrap();
     let [Warning::AmbiguousReturns { layer, returns }] = doc.warnings() else {
         panic!("{:?}", doc.warnings());
     };
@@ -100,17 +90,15 @@ fn ambiguous_returns_are_hard_returns_with_a_warning() {
     assert_eq!(returns, &[(1, '\u{c}'), (3, '\u{85}')]);
     let message = doc.warnings()[0].to_string();
     assert!(message.contains("U+000C at byte 1") && message.contains("U+0085 at byte 3"));
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     let t = txt2(psd.txt2.as_deref().unwrap());
     assert_eq!(t.at("1/1/0/0/0"), &Engine::String("a\rb\rc\r".into()));
 }
 
 #[test]
 fn a_type_layer_is_named_with_a_space_for_each_return() {
-    let t = PointType::new(
-        "one\r\ntwo\u{3}three",
-        CharStyle::new(&noto(), 20.0),
-        (0.0, 0.0),
-    );
-    assert_eq!(Layer::point_type(t).name, "one two three");
+    let t = Text::new("one\r\ntwo\u{3}three", CharacterStyle::new(noto(), 20.0));
+    let mut doc = Document::new(Canvas::new(200, 200)).unwrap();
+    doc.add(Layer::text(t, (0.0, 50.0))).unwrap();
+    assert_eq!(doc.names(), ["one two three"]);
 }

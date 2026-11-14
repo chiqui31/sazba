@@ -1,34 +1,35 @@
 //! Raster layers and the merged image.
 
 use super::reader::read;
+use super::{layer_image, noto, saved};
 use super::{plane, solid};
-use sazba::{Document, Font, Image, Language, Layer, render, shape};
+use sazba::{Canvas, CharacterStyle, Document, Image, Layer, Text};
 
 #[test]
 fn rendered_type_round_trips_as_a_raster_layer() {
-    let path = format!(
-        "{}/tests/fonts/NotoSans-Regular.ttf",
-        env!("CARGO_MANIFEST_DIR")
-    );
-    let font = Font::from_file(path, 0).unwrap().default_instance();
-    let glyphs = shape(
-        &font,
-        "Hamburg",
-        &[] as &[(&str, u32)],
-        Language::EnglishUsa,
-    )
+    // Type's pixels, drawn as a type layer, then added as a raster layer.
+    let style = CharacterStyle {
+        color: [200, 30, 40],
+        ..CharacterStyle::new(noto(), 48.0)
+    };
+    let mut typed = Document::new(Canvas::new(300, 100)).unwrap();
+    typed
+        .add(Layer::text(Text::new("Hamburg", style), (20.0, 70.0)))
+        .unwrap();
+    let (image, l, t) = layer_image(&read(&saved(&typed, false).unwrap()).layers[0]);
+    let mut doc = Document::new(Canvas::new(300, 100)).unwrap();
+    let position = (l as f32, t as f32);
+    doc.add(Layer {
+        name: Some("Hamburg".into()),
+        ..Layer::image(image.clone(), position)
+    })
     .unwrap();
-    let image = render(&font, &glyphs, 48.0, (20.0, 70.0))
-        .unwrap()
-        .filled([200, 30, 40]);
-    let mut doc = Document::new(300, 100).unwrap();
-    doc.add(Layer::new("Hamburg", image.clone())).unwrap();
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
 
-    // Transparent around the type: four channels, the fourth the transparency.
+    // The merged image on white: three channels, whatever the transparency.
     assert_eq!(
         (psd.width, psd.height, psd.channels, psd.layer_count),
-        (300, 100, 4, -1)
+        (300, 100, 3, 1)
     );
     let ids: Vec<u16> = psd.resources.iter().map(|r| r.0).collect();
     assert_eq!(ids, [1005, 1037, 1049, 1057]);
@@ -39,8 +40,7 @@ fn rendered_type_round_trips_as_a_raster_layer() {
     assert_eq!(psd.resources[2].1, 30i32.to_be_bytes());
 
     let layer = &psd.layers[0];
-    let (l, t) = (image.left, image.top);
-    let (w, h) = (image.width as i32, image.height as i32);
+    let (w, h) = (image.width() as i32, image.height() as i32);
     assert_eq!(layer.bounds, [t, l, t + h, l + w]);
     assert_eq!((layer.opacity, layer.flags), (255, 0));
     assert_eq!(
@@ -55,32 +55,34 @@ fn rendered_type_round_trips_as_a_raster_layer() {
         [-1, 0, 1, 2]
     );
 
-    // The merged image: the type's color against white, and its transparency.
+    // The merged image: the type's color on white.
     let merged = doc.composite().unwrap();
-    assert_eq!(psd.merged[3], plane(&merged, 3));
-    let inked = merged.pixels.chunks(4).position(|p| p[3] == 255).unwrap();
-    let blank = merged.pixels.chunks(4).position(|p| p[3] == 0).unwrap();
+    let inked = merged.pixels().chunks(4).position(|p| p[3] == 255).unwrap();
+    let blank = merged.pixels().chunks(4).position(|p| p[3] == 0).unwrap();
     let rgb = |i: usize| [psd.merged[0][i], psd.merged[1][i], psd.merged[2][i]];
     assert_eq!((rgb(inked), rgb(blank)), ([200, 30, 40], [255, 255, 255]));
 }
 
 #[test]
 fn layers_are_composited_bottom_to_top() {
-    let mut doc = Document::new(4, 2).unwrap();
-    doc.add(Layer::new("blue", solid(0, 0, 4, 2, [0, 0, 255, 255])))
-        .unwrap();
-    let red = Layer {
+    let mut doc = Document::new(Canvas::new(4, 2)).unwrap();
+    doc.add(Layer {
+        name: Some("blue".into()),
+        ..Layer::image(solid(4, 2, [0, 0, 255, 255]), (0.0, 0.0))
+    })
+    .unwrap();
+    doc.add(Layer {
         opacity: 0.5,
-        ..Layer::new("red", solid(2, 0, 2, 2, [255, 0, 0, 255]))
-    };
-    doc.add(red).unwrap();
+        ..Layer::image(solid(2, 2, [255, 0, 0, 255]), (2.0, 0.0))
+    })
+    .unwrap();
     // A hidden layer is kept, but not merged.
-    let green = Layer {
+    doc.add(Layer {
         visible: false,
-        ..Layer::new("green", solid(0, 0, 4, 2, [0, 255, 0, 255]))
-    };
-    doc.add(green).unwrap();
-    let psd = read(&doc.to_psd().unwrap());
+        ..Layer::image(solid(4, 2, [0, 255, 0, 255]), (0.0, 0.0))
+    })
+    .unwrap();
+    let psd = read(&saved(&doc, false).unwrap());
     // Opaque all over: three channels, a positive count.
     assert_eq!((psd.channels, psd.layer_count), (3, 3));
     assert_eq!(psd.layers[1].opacity, 128);
@@ -91,10 +93,13 @@ fn layers_are_composited_bottom_to_top() {
 
 #[test]
 fn a_layer_past_the_canvas_is_kept_whole() {
-    let mut doc = Document::new(2, 2).unwrap();
-    doc.add(Layer::new("big", solid(-1, -1, 4, 4, [9, 9, 9, 255])))
-        .unwrap();
-    let psd = read(&doc.to_psd().unwrap());
+    let mut doc = Document::new(Canvas::new(2, 2)).unwrap();
+    doc.add(Layer {
+        name: Some("big".into()),
+        ..Layer::image(solid(4, 4, [9, 9, 9, 255]), (-1.0, -1.0))
+    })
+    .unwrap();
+    let psd = read(&saved(&doc, false).unwrap());
     assert_eq!(psd.layers[0].bounds, [-1, -1, 3, 3]);
     assert_eq!(psd.layers[0].channels[1].1.as_ref().map(Vec::len), Some(16));
     assert_eq!((psd.channels, &psd.merged[0]), (3, &vec![9; 4]));
@@ -102,10 +107,13 @@ fn a_layer_past_the_canvas_is_kept_whole() {
 
 #[test]
 fn names_are_kept_whole_in_unicode() {
-    let mut doc = Document::new(2, 2).unwrap();
-    doc.add(Layer::new("Título 日本", Image::default()))
-        .unwrap();
-    let psd = read(&doc.to_psd().unwrap());
+    let mut doc = Document::new(Canvas::new(2, 2)).unwrap();
+    doc.add(Layer {
+        name: Some("Título 日本".into()),
+        ..Layer::image(Image::default(), (0.0, 0.0))
+    })
+    .unwrap();
+    let psd = read(&saved(&doc, false).unwrap());
     let layer = &psd.layers[0];
     assert_eq!(
         (layer.ascii_name.as_str(), layer.name.as_str()),
@@ -117,42 +125,106 @@ fn names_are_kept_whole_in_unicode() {
 }
 
 #[test]
-fn an_empty_document_is_white() {
-    let psd = read(&Document::new(3, 1).unwrap().to_psd().unwrap());
-    assert_eq!((psd.channels, psd.layer_count, psd.layers.len()), (3, 0, 0));
-    assert!(psd.merged.iter().all(|c| c == &[255; 3]));
+fn names_hold_255_utf16_units_and_their_ascii_start_31_characters() {
+    let long = "a".repeat(255);
+    let mut doc = Document::new(Canvas::new(2, 2)).unwrap();
+    let mut add = |name: &str| {
+        doc.add(Layer {
+            name: Some(name.into()),
+            ..Layer::image(Image::default(), (0.0, 0.0))
+        })
+    };
+    add(&long).unwrap();
+    // 127 emoji and a letter: 255 units. One emoji more is 256.
+    let emoji = format!("{}a", "😀".repeat(127));
+    add(&emoji).unwrap();
+    assert!(add(&"😀".repeat(128)).is_err());
+    assert!(add(&format!("{long}a")).is_err());
+    let psd = read(&saved(&doc, false).unwrap());
+    assert_eq!(psd.layers[0].name, long);
+    assert_eq!(psd.layers[0].ascii_name, "a".repeat(31));
+    assert_eq!(psd.layers[1].name, emoji);
+    assert_eq!(psd.layers[1].ascii_name, "?".repeat(31));
+}
+
+#[test]
+fn a_document_without_layers_is_refused() {
+    let doc = Document::new(Canvas::new(3, 1)).unwrap();
+    assert!(saved(&doc, false).is_err());
+    assert!(saved(&doc, true).is_err());
+}
+
+#[test]
+fn unnamed_layers_are_named_by_their_number_or_their_text() {
+    let mut doc = Document::new(Canvas::new(2, 2)).unwrap();
+    for _ in 0..2 {
+        doc.add(Layer::image(solid(1, 1, [0; 4]), (0.0, 0.0)))
+            .unwrap();
+    }
+    doc.add(Layer {
+        name: Some("Paper".into()),
+        ..Layer::image(Image::default(), (0.0, 0.0))
+    })
+    .unwrap();
+    doc.add(Layer::image(Image::default(), (0.0, 0.0))).unwrap();
+    assert_eq!(doc.names(), ["Layer 1", "Layer 2", "Paper", "Layer 4"]);
 }
 
 #[test]
 fn bad_canvases_and_layers_are_refused() {
     for (w, h) in [(0, 10), (10, 0), (30_001, 10), (20_000, 20_000)] {
-        assert!(Document::new(w, h).is_err(), "{w} × {h}");
+        assert!(Document::new(Canvas::new(w, h)).is_err(), "{w} × {h}");
     }
-    let mut doc = Document::new(10, 10).unwrap();
-    let image = solid(0, 0, 2, 2, [0; 4]);
+    // A resolution a PSD can't store; its limits are fine.
+    let at = |ppi: f32| {
+        Document::new(Canvas {
+            ppi,
+            ..Canvas::new(10, 10)
+        })
+    };
+    for ppi in [0.0, -72.0, 65536.0, f32::NAN, f32::INFINITY] {
+        assert!(at(ppi).is_err(), "{ppi}");
+    }
+    for ppi in [1.0 / 65536.0, 65535.5] {
+        assert!(at(ppi).is_ok(), "{ppi}");
+    }
+    assert!(Image::new(2, 2, vec![0; 15]).is_err());
+    let mut doc = Document::new(Canvas::new(10, 10)).unwrap();
+    let image = solid(2, 2, [0; 4]);
+    let at = (0.0, 0.0);
     let bad = [
-        Layer::new(
-            "short",
-            Image {
-                pixels: vec![0; 15],
-                ..image.clone()
+        ("wide", Layer::image(solid(30_001, 1, [0; 4]), at)),
+        (
+            "far",
+            Layer::image(solid(200, 1, [0; 4]), (2_147_483_520.0, 0.0)),
+        ),
+        ("beyond", Layer::image(image.clone(), (3e9, 0.0))),
+        ("between", Layer::image(image.clone(), (0.5, 0.0))),
+        ("nowhere", Layer::image(image.clone(), (f32::NAN, 0.0))),
+        (
+            "opaque",
+            Layer {
+                opacity: 1.5,
+                ..Layer::image(image.clone(), at)
             },
         ),
-        Layer::new("wide", solid(0, 0, 30_001, 1, [0; 4])),
-        Layer::new("far", solid(i32::MAX, 0, 2, 2, [0; 4])),
-        Layer {
-            opacity: 1.5,
-            ..Layer::new("opaque", image.clone())
-        },
-        Layer {
-            opacity: f32::NAN,
-            ..Layer::new("nan", image.clone())
-        },
-        Layer::new("n".repeat(256), image.clone()),
+        (
+            "nan",
+            Layer {
+                opacity: f32::NAN,
+                ..Layer::image(image.clone(), at)
+            },
+        ),
+        (
+            "long",
+            Layer {
+                name: Some("n".repeat(256)),
+                ..Layer::image(image.clone(), at)
+            },
+        ),
     ];
-    for layer in bad {
-        let name = layer.name.chars().take(10).collect::<String>();
-        assert!(doc.add(layer).is_err(), "{name}");
+    for (what, layer) in bad {
+        assert!(doc.add(layer).is_err(), "{what}");
     }
-    assert!(doc.layers().is_empty());
+    assert!(doc.names().is_empty());
 }

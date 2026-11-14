@@ -1,16 +1,19 @@
 //! The document's `Txt2` block: the text engine document of every type layer.
 
 use super::reader::{Engine, Value, engine_data, read, txt2, tysh};
-use super::{instance, noto, solid};
-use sazba::{CharStyle, Document, Layer, PointType};
+use super::{instance, noto, saved, solid};
+use sazba::{Canvas, CharacterStyle, Document, Font, Layer, Text};
+
+/// Where the layers go.
+const AT: (f32, f32) = (10.0, 60.0);
 
 /// The `Txt2` block of a document of `layers`, parsed, and each type layer's EngineData.
 fn written(layers: Vec<Layer>) -> (Option<Engine>, Vec<Engine>) {
-    let mut doc = Document::new(400, 200).unwrap();
+    let mut doc = Document::new(Canvas::new(400, 200)).unwrap();
     for layer in layers {
         doc.add(layer).unwrap();
     }
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     let engines = psd
         .layers
         .iter()
@@ -32,7 +35,7 @@ fn array(v: &Engine) -> &[Engine] {
 
 #[test]
 fn a_document_without_type_has_no_txt2() {
-    let (txt2, _) = written(vec![Layer::new("paper", solid(0, 0, 4, 4, [255; 4]))]);
+    let (txt2, _) = written(vec![Layer::image(solid(4, 4, [255; 4]), AT)]);
     assert!(txt2.is_none());
 }
 
@@ -40,17 +43,9 @@ fn a_document_without_type_has_no_txt2() {
 fn each_type_layer_has_a_text_object_in_the_order_of_its_text_index() {
     let font = noto();
     let (txt2, _) = written(vec![
-        Layer::point_type(PointType::new(
-            "one",
-            CharStyle::new(&font, 20.0),
-            (10.0, 40.0),
-        )),
-        Layer::new("paper", solid(0, 0, 4, 4, [255; 4])),
-        Layer::point_type(PointType::new(
-            "two",
-            CharStyle::new(&font, 20.0),
-            (10.0, 90.0),
-        )),
+        Layer::text(Text::new("one", CharacterStyle::new(&font, 20.0)), AT),
+        Layer::image(solid(4, 4, [255; 4]), AT),
+        Layer::text(Text::new("two", CharacterStyle::new(&font, 20.0)), AT),
     ]);
     let t = txt2.unwrap();
     assert_eq!(t.at("98/0"), &Engine::Int(14));
@@ -75,18 +70,18 @@ fn each_type_layer_has_a_text_object_in_the_order_of_its_text_index() {
 
 #[test]
 fn runs_carry_the_same_values_as_engine_data() {
-    let red = CharStyle {
+    let red = CharacterStyle {
         color: [255, 0, 0],
         tracking: 50,
-        ..CharStyle::new(&noto(), 30.0)
+        ..CharacterStyle::new(noto(), 30.0)
     };
-    let cff = CharStyle {
+    let cff = CharacterStyle {
         underline: true,
         faux_bold: true,
-        ..CharStyle::new(&instance("CffSans-Subset.otf"), 20.0)
+        ..CharacterStyle::new(instance("CffSans-Subset.otf"), 20.0)
     };
-    let t = PointType::new("Ham", red, (10.0, 60.0)).then("burg", cff);
-    let (txt2, engines) = written(vec![Layer::point_type(t)]);
+    let t = Text::new("Ham", red).then("burg", cff);
+    let (txt2, engines) = written(vec![Layer::text(t, AT)]);
     let (t, e) = (txt2.unwrap(), &engines[0]);
     let model = t.at("1/1/0/0");
     let runs = array(model.at("6/0"));
@@ -128,9 +123,63 @@ fn runs_carry_the_same_values_as_engine_data() {
 }
 
 #[test]
+fn a_variable_font_is_listed_at_each_location_it_is_set_at() {
+    // Noto Sans at its default (Regular), at a named instance (Black), and between them, set by
+    // its axes; each listed with its location, wght then wdth, in 16.16 fixed point.
+    let path = format!(
+        "{}/tests/fonts/NotoSans-Variable.ttf",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let font = Font::from_file(path).unwrap();
+    let at = |values: &[(&str, f32)]| {
+        let style = CharacterStyle::new(font.instance(values), 40.0);
+        Layer::text(Text::new("Hamburg", style), AT)
+    };
+    let (txt2, engines) = written(vec![
+        at(&[]),
+        at(&[("wght", 900.0)]),
+        at(&[("wght", 450.0), ("wdth", 81.0)]),
+        at(&[("wght", 100.0), ("wdth", 62.5)]),
+    ]);
+    let t = txt2.unwrap();
+    let fonts = array(t.at("0/1/0"));
+    let fixed = |v: f64| Engine::Int((v * 65536.0) as i64);
+    for (i, (name, wght, wdth)) in [
+        ("NotoSans-Regular", 400.0, 100.0),
+        ("NotoSans-Black", 900.0, 100.0),
+        ("NotoSans_450.000wght_81.000wdth_0ital", 450.0, 81.0),
+        ("NotoSans_100.000wght_62.500wdth_0ital", 100.0, 62.5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let entry = fonts[i].at("0/0");
+        assert_eq!(entry.at("0"), &Engine::String(name.into()));
+        assert_eq!(
+            entry.at("4"),
+            &Engine::Array(vec![fixed(wght), fixed(wdth)])
+        );
+        // EngineData has the name only.
+        let font_set = engines[i].at("ResourceDict/FontSet/0");
+        assert_eq!(font_set.at("Name"), &Engine::String(name.into()));
+    }
+    // A static font has no location.
+    let (txt2, _) = written(vec![Layer::text(
+        Text::new("a", CharacterStyle::new(noto(), 20.0)),
+        AT,
+    )]);
+    let t = txt2.unwrap();
+    let fonts = array(t.at("0/1/0"));
+    let Engine::Dict(entry) = fonts[0].at("0/0") else {
+        panic!("not a dictionary");
+    };
+    assert!(entry.iter().all(|(k, _)| k != "4"));
+}
+
+#[test]
 fn the_document_has_its_default_styles_sets_and_settings() {
-    let t = PointType::new("a", CharStyle::new(&noto(), 20.0), (10.0, 60.0));
-    let (txt2, _) = written(vec![Layer::point_type(t)]);
+    let t = Text::new("a", CharacterStyle::new(noto(), 20.0));
+    let (txt2, _) = written(vec![Layer::text(t, AT)]);
     let t = txt2.unwrap();
     // The normal sheets hold the default styles.
     for (sheets, properties, defaults) in [("0/5", "6", "1/2"), ("0/6", "5", "1/3")] {

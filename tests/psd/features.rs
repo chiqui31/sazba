@@ -3,11 +3,11 @@
 
 use super::reader::Engine;
 use super::{noto, one, runs};
-use sazba::{CharStyle, Document, Language, Layer, PointType};
+use sazba::{Canvas, CharacterStyle, Document, Language, Layer, Text};
 
 #[test]
 fn every_ligature_and_alternate_setting_is_written() {
-    let all = CharStyle {
+    let all = CharacterStyle {
         discretionary_ligatures: true,
         swash: true,
         stylistic_alternates: true,
@@ -16,7 +16,7 @@ fn every_ligature_and_alternate_setting_is_written() {
         fractions: true,
         oldstyle_figures: true,
         stylistic_sets: 1 << 3 | 1 << 19,
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     };
     let w = one("fifl", all);
     let style = &runs(&w)[0].1;
@@ -38,7 +38,7 @@ fn every_ligature_and_alternate_setting_is_written() {
     assert_eq!(txt2.at("30"), &Engine::Int(2));
     assert_eq!(txt2.at("85"), &Engine::Int(0x80008));
     // Photoshop's own defaults: standard ligatures and contextual alternates only.
-    let plain = one("fifl", CharStyle::new(&noto(), 20.0));
+    let plain = one("fifl", CharacterStyle::new(noto(), 20.0));
     let txt2 = plain.model.at("6/0/0/0/0/6");
     let on: Vec<&str> = ["18", "19", "20", "22", "23", "24", "25", "26", "27", "28"]
         .into_iter()
@@ -54,10 +54,10 @@ fn contextual_ligatures_need_both_ligatures_and_contextual_alternates() {
     let at = |ligatures: bool, contextual_alternates: bool| {
         let w = one(
             "fi",
-            CharStyle {
+            CharacterStyle {
                 ligatures,
                 contextual_alternates,
-                ..CharStyle::new(&noto(), 20.0)
+                ..CharacterStyle::new(noto(), 20.0)
             },
         );
         let txt2 = w.model.at("6/0/0/0/0/6");
@@ -71,23 +71,23 @@ fn contextual_ligatures_need_both_ligatures_and_contextual_alternates() {
 #[test]
 fn alternates_draw_the_fonts_other_glyphs() {
     // Noto Sans has a stylistic alternate `I`, without serifs: narrower ink.
-    let plain = one("I", CharStyle::new(&noto(), 40.0));
+    let plain = one("I", CharacterStyle::new(noto(), 40.0));
     let alternate = one(
         "I",
-        CharStyle {
+        CharacterStyle {
             stylistic_alternates: true,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     let ink = |w: &super::Written| w.ink[2] - w.ink[0];
     assert!(ink(&alternate) < ink(&plain) - 5.0);
     // Without ligatures, `fi` is two glyphs: the ink of the dot of the `i` shows.
-    let ligature = one("fi", CharStyle::new(&noto(), 40.0));
+    let ligature = one("fi", CharacterStyle::new(noto(), 40.0));
     let apart = one(
         "fi",
-        CharStyle {
+        CharacterStyle {
             ligatures: false,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     assert_ne!(ligature.pixels, apart.pixels);
@@ -95,8 +95,8 @@ fn alternates_draw_the_fonts_other_glyphs() {
 
 #[test]
 fn ordinals_fractions_and_oldstyle_figures_draw_the_fonts_forms() {
-    let ink = |text: &str, set: fn(&mut CharStyle)| {
-        let mut style = CharStyle::new(&noto(), 40.0);
+    let ink = |text: &str, set: fn(&mut CharacterStyle)| {
+        let mut style = CharacterStyle::new(noto(), 40.0);
         set(&mut style);
         one(text, style).ink
     };
@@ -118,9 +118,9 @@ fn the_language_is_written_as_photoshops_number() {
     let written = |language: Language| {
         let w = one(
             "a",
-            CharStyle {
+            CharacterStyle {
                 language,
-                ..CharStyle::new(&noto(), 20.0)
+                ..CharacterStyle::new(noto(), 20.0)
             },
         );
         let engine = runs(&w)[0].1.at("Language").clone();
@@ -145,13 +145,13 @@ fn the_language_is_written_as_photoshops_number() {
 
 #[test]
 fn stylistic_sets_past_ss20_are_refused() {
-    let mut doc = Document::new(100, 100).unwrap();
-    let style = |sets: u32| CharStyle {
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+    let style = |sets: u32| CharacterStyle {
         stylistic_sets: sets,
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     };
-    let t = PointType::new("a", style(1 << 20), (0.0, 50.0));
-    assert!(doc.add(Layer::point_type(t)).is_err());
-    let t = PointType::new("a", style((1 << 20) - 1), (0.0, 50.0));
-    doc.add(Layer::point_type(t)).unwrap();
+    let t = Text::new("a", style(1 << 20));
+    assert!(doc.add(Layer::text(t, (0.0, 50.0))).is_err());
+    let t = Text::new("a", style((1 << 20) - 1));
+    doc.add(Layer::text(t, (0.0, 50.0))).unwrap();
 }

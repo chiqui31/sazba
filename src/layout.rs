@@ -21,7 +21,7 @@
 //!   heightens glyphs from the baseline, and the baseline shift moves a span up.
 //! * **Lines.** Text is cut into lines at every return (`breaks.rs`). The first baseline is the
 //!   origin's; each next one is lower by its line's leading, the largest of its characters'
-//!   (see [`CharStyle::leading`]). A paragraph's first line is also lower by the space after
+//!   (see [`CharacterStyle::leading`]). A paragraph's first line is also lower by the space after
 //!   the previous paragraph and the space before its own. An empty line takes the leading of
 //!   the return that ends it.
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
@@ -37,11 +37,11 @@ pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
 pub use language::Language;
 pub use paragraph::{Alignment, ParagraphStyle};
-pub use shape::{Glyph, shape};
+pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
     AUTO_LEADING, FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE,
 };
-pub use style::{Caps, CharStyle, Kerning, Position, Span};
+pub use style::{Caps, CharacterStyle, Kerning, Position, Span};
 
 use crate::Result;
 use crate::font::Optical;

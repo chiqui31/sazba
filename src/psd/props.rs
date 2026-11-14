@@ -6,7 +6,7 @@
 //! wrapper), it has a row for each.
 
 use super::engine_data::{Value as E, dict, real, reals};
-use crate::{Alignment, Caps, CharStyle, Kerning, Language, ParagraphStyle, Position};
+use crate::{Alignment, Caps, CharacterStyle, Kerning, Language, ParagraphStyle, Position};
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
 pub(super) struct Prop {
@@ -80,7 +80,7 @@ fn reals32(vs: &[f32]) -> E {
 /// EngineData keeps a manual kern on the pair's second character: `kerned` is the manual kerning
 /// of the pair the run's first character ends, `None` when that pair is kerned automatically.
 /// EngineData has no optical kerning: it reads as automatic.
-pub(super) fn character(font: i64, style: &CharStyle, kerned: Option<i64>) -> Vec<Prop> {
+pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) -> Vec<Prop> {
     let [r, g, b] = style.color.map(|c| f64::from(c) / 255.0);
     let argb = |values: [f64; 4]| reals(&values);
     let paint = |values: [f64; 4]| dict([("Type", E::Int(1)), ("Values", argb(values))]);
@@ -226,16 +226,13 @@ mod tests {
 
     #[test]
     fn every_property_has_a_place_and_each_key_is_used_once() {
-        let font = crate::Font::from_file(
-            format!(
-                "{}/tests/fonts/NotoSans-Regular.ttf",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            0,
-        )
+        let font = crate::Font::from_file(format!(
+            "{}/tests/fonts/NotoSans-Regular.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
         .unwrap();
         for props in [
-            character(0, &CharStyle::new(&font.default_instance(), 12.0), None),
+            character(0, &CharacterStyle::new(font.default_instance(), 12.0), None),
             paragraph(&ParagraphStyle::default()),
         ] {
             let mut names = std::collections::HashSet::new();

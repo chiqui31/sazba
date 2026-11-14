@@ -1,5 +1,6 @@
 //! Character styles: how a span of text is set, as Photoshop's Character panel sets it.
 
+use crate::units::Units;
 use crate::{Error, Instance, Language, Result};
 
 /// Photoshop's range of type sizes, in points.
@@ -11,7 +12,7 @@ const TRACKING: std::ops::RangeInclusive<i32> = -1000..=10_000;
 /// Photoshop's range of leading, in points.
 const LEADINGS: std::ops::RangeInclusive<f32> = 0.01..=5000.0;
 
-/// The stylistic sets, `ss01` to `ss20`, in the order of [`CharStyle::stylistic_sets`]' bits.
+/// The stylistic sets, `ss01` to `ss20`, in the order of [`CharacterStyle::stylistic_sets`]' bits.
 const STYLISTIC_SETS: [&str; 20] = [
     "ss01", "ss02", "ss03", "ss04", "ss05", "ss06", "ss07", "ss08", "ss09", "ss10", "ss11", "ss12",
     "ss13", "ss14", "ss15", "ss16", "ss17", "ss18", "ss19", "ss20",
@@ -90,15 +91,18 @@ pub enum Caps {
 }
 
 /// How a span of text is set: font, size, color, spacing and the styles Photoshop synthesizes.
+///
+/// The size, leading and baseline shift are in the document's type unit (see
+/// [`Unit`](crate::Unit)); their ranges are Photoshop's, in points.
 #[derive(Clone, Debug, PartialEq)]
-pub struct CharStyle {
-    /// The font, at its default location.
+pub struct CharacterStyle {
+    /// The font, at a location of its design space (a static font's only one).
     pub font: Instance,
-    /// The size in points: pixels in a document of 72 pixels per inch. 0.01 to 1296.
+    /// The size: 0.01 to 1296 points.
     pub size: f32,
     /// The color, RGB.
     pub color: [u8; 3],
-    /// The distance from the line before, baseline to baseline, in points: 0.01 to 5000. `None`
+    /// The distance from the line before, baseline to baseline: 0.01 to 5000 points. `None`
     /// for automatic leading, the paragraph's [`auto_leading`] times the size. A line is as far
     /// below the one before as the largest leading of its characters.
     ///
@@ -108,8 +112,8 @@ pub struct CharStyle {
     pub tracking: i32,
     /// How each pair this span's characters start is kerned.
     pub kerning: Kerning,
-    /// How far the text is moved up from the baseline, in points (down when negative):
-    /// -1296 to 1296.
+    /// How far the text is moved up from the baseline (down when negative): -1296 to 1296
+    /// points.
     pub baseline_shift: f32,
     /// The width of the glyphs and their advances: 1 as designed, 0 to 10.
     pub horizontal_scale: f32,
@@ -139,11 +143,11 @@ pub struct CharStyle {
     pub language: Language,
     /// The stylistic sets used, one bit each: bit 0 for `ss01` to bit 19 for `ss20`.
     pub stylistic_sets: u32,
-    /// Faux bold: the outlines grown and the advances widened.
-    /// Raise a warning when true for a variable font since Photoshop doesn't apply it.
+    /// Faux bold: the outlines grown and the advances widened. Photoshop doesn't apply it to a
+    /// variable font: such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
     pub faux_bold: bool,
-    /// Faux italic: the glyphs slanted by 10°.
-    /// Raise a warning when true for a variable font since Photoshop doesn't apply it.
+    /// Faux italic: the glyphs slanted by 10°. Photoshop doesn't apply it to a variable font:
+    /// such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
     pub faux_italic: bool,
     /// Superscript or subscript.
     pub position: Position,
@@ -155,13 +159,16 @@ pub struct CharStyle {
     pub strikethrough: bool,
 }
 
-impl CharStyle {
-    /// Black type in `font` at `size` points, set as the font is designed: automatic leading, the
+impl CharacterStyle {
+    /// Black type in `font` at `size`, set as the font is designed: automatic leading, the
     /// font's kerning, no tracking, shift or scale, the font's standard ligatures and contextual
-    /// alternates, no synthesized style.
-    pub fn new(font: &Instance, size: f32) -> CharStyle {
-        CharStyle {
-            font: font.clone(),
+    /// alternates, no synthesized style. `font` is an [`Instance`], or a [`Font`] for its default
+    /// instance.
+    ///
+    /// [`Font`]: crate::Font
+    pub fn new(font: impl Into<Instance>, size: f32) -> CharacterStyle {
+        CharacterStyle {
+            font: font.into(),
             size,
             color: [0, 0, 0],
             leading: None,
@@ -190,20 +197,16 @@ impl CharStyle {
         }
     }
 
-    /// Checks every setting is in Photoshop's range (see each field).
-    pub(crate) fn check(&self) -> Result<()> {
+    /// Checks every setting is in Photoshop's range (see each field), lengths given in `units`.
+    pub(crate) fn check(&self, units: Units) -> Result<()> {
         let bad = |what: &str, v: &dyn std::fmt::Display, range: &str| {
             Err(Error::Invalid(format!(
                 "the {what} must be {range}, not {v}"
             )))
         };
-        if !SIZES.contains(&self.size) {
-            return bad("type size", &self.size, "0.01 to 1296 points");
-        }
+        units.check("type size", self.size, SIZES)?;
         if let Some(leading) = self.leading {
-            if !LEADINGS.contains(&leading) {
-                return bad("leading", &leading, "0.01 to 5000 points");
-            }
+            units.check("leading", leading, LEADINGS)?;
         }
         if !TRACKING.contains(&self.tracking) {
             return bad("tracking", &self.tracking, "-1000 to 10000");
@@ -219,23 +222,12 @@ impl CharStyle {
                 self.stylistic_sets
             )));
         }
-        if !BASELINE_SHIFTS.contains(&self.baseline_shift) {
-            return bad(
-                "baseline shift",
-                &self.baseline_shift,
-                "-1296 to 1296 points",
-            );
-        }
+        units.check("baseline shift", self.baseline_shift, BASELINE_SHIFTS)?;
         if !SCALES.contains(&self.horizontal_scale) {
             return bad("horizontal scale", &self.horizontal_scale, "0 to 10");
         }
         if !SCALES.contains(&self.vertical_scale) {
             return bad("vertical scale", &self.vertical_scale, "0 to 10");
-        }
-        if !self.font.is_default() {
-            return Err(Error::Invalid(
-                "type in a variable font is written at the font's default location only".into(),
-            ));
         }
         Ok(())
     }
@@ -328,7 +320,7 @@ impl CharStyle {
         }
     }
 
-    /// The size the span's glyphs are drawn at, in points, and how far its baseline is raised:
+    /// The size the span's glyphs are drawn at, in pixels, and how far its baseline is raised:
     /// the size and baseline shift, with superscript or subscript applied.
     pub(crate) fn placed_size(&self) -> (f32, f32) {
         match self.position {
@@ -351,12 +343,12 @@ pub struct Span {
     /// The text.
     pub text: String,
     /// How it is set.
-    pub style: CharStyle,
+    pub style: CharacterStyle,
 }
 
 impl Span {
     /// `text` in `style`.
-    pub fn new(text: impl Into<String>, style: CharStyle) -> Span {
+    pub fn new(text: impl Into<String>, style: CharacterStyle) -> Span {
         Span {
             text: text.into(),
             style,

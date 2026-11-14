@@ -2,35 +2,42 @@
 //! the layer's `lfx2` block.
 
 use super::reader::{Descriptor, Value, lfx2, read};
-use super::{noto, solid};
+use super::{noto, saved, solid};
 use sazba::{
-    BlendMode, CharStyle, Contour, ContourPoint, Document, DropShadow, Effect, GlobalLight,
-    GlowTechnique, Layer, OuterGlow, PointType, Stroke, StrokePosition,
+    BlendMode, Canvas, CharacterStyle, Contour, ContourPoint, Document, DropShadow, Effect,
+    GlobalLight, GlowTechnique, Layer, OuterGlow, Stroke, StrokePosition, Text,
 };
 
 /// A white canvas, 100 × 100, and on it a black square, 20 pixels a side at (40, 40), with
 /// `effects`.
 fn square(effects: Vec<Effect>) -> Document {
-    let mut doc = Document::new(100, 100).unwrap();
-    doc.add(Layer::new(
-        "White",
-        solid(0, 0, 100, 100, [255, 255, 255, 255]),
-    ))
+    square_on(Document::new(Canvas::new(100, 100)).unwrap(), effects)
+}
+
+/// [`square`] on `doc`, a 100 × 100 document without layers.
+fn square_on(mut doc: Document, effects: Vec<Effect>) -> Document {
+    doc.add(Layer {
+        name: Some("White".into()),
+        ..Layer::image(solid(100, 100, [255, 255, 255, 255]), (0.0, 0.0))
+    })
     .unwrap();
-    let mut layer = Layer::new("Square", solid(40, 40, 20, 20, [0, 0, 0, 255]));
-    layer.effects = effects;
-    doc.add(layer).unwrap();
+    doc.add(Layer {
+        name: Some("Square".into()),
+        effects,
+        ..Layer::image(solid(20, 20, [0, 0, 0, 255]), (40.0, 40.0))
+    })
+    .unwrap();
     doc
 }
 
 /// The red channel of the merged image at (`x`, `y`).
 fn red(doc: &Document, x: usize, y: usize) -> u8 {
-    doc.composite().unwrap().pixels[(y * 100 + x) * 4]
+    doc.composite().unwrap().pixels()[(y * 100 + x) * 4]
 }
 
 /// The pixel of the merged image at (`x`, `y`).
 fn pixel(doc: &Document, x: usize, y: usize) -> [u8; 4] {
-    let p = doc.composite().unwrap().pixels;
+    let p = doc.composite().unwrap().into_pixels();
     let i = (y * 100 + x) * 4;
     [p[i], p[i + 1], p[i + 2], p[i + 3]]
 }
@@ -81,24 +88,23 @@ fn a_drop_shadow_falls_away_from_the_light() {
 #[test]
 fn shadows_using_the_global_light_take_its_angle() {
     // Lit from 0° (the right), the shadow falls to the left.
-    let mut doc = square(vec![Effect::DropShadow(DropShadow {
+    let light = |altitude: f32| {
+        Document::new(Canvas {
+            global_light: GlobalLight {
+                angle: 0.0,
+                altitude,
+            },
+            ..Canvas::new(100, 100)
+        })
+    };
+    let shadow = vec![Effect::DropShadow(DropShadow {
         use_global_light: true,
         ..hard_shadow(90.0, 10.0)
-    })]);
-    doc.set_global_light(GlobalLight {
-        angle: 0.0,
-        altitude: 30.0,
-    })
-    .unwrap();
+    })];
+    let doc = square_on(light(30.0).unwrap(), shadow);
     assert_eq!(red(&doc, 35, 50), 64);
     assert_eq!(red(&doc, 50, 65), 255);
-    assert!(
-        doc.set_global_light(GlobalLight {
-            angle: 0.0,
-            altitude: 91.0
-        })
-        .is_err()
-    );
+    assert!(light(91.0).is_err());
 }
 
 #[test]
@@ -166,13 +172,16 @@ fn an_outer_glow_fades_out_from_the_shape() {
 
 #[test]
 fn layer_opacity_fades_the_effects_with_the_layer() {
-    let mut doc = Document::new(100, 100).unwrap();
-    doc.add(Layer::new("White", solid(0, 0, 100, 100, [255; 4])))
-        .unwrap();
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+    doc.add(Layer {
+        name: Some("White".into()),
+        ..Layer::image(solid(100, 100, [255; 4]), (0.0, 0.0))
+    })
+    .unwrap();
     doc.add(Layer {
         opacity: 0.5,
         effects: vec![Effect::DropShadow(hard_shadow(90.0, 10.0))],
-        ..Layer::new("Square", solid(40, 40, 20, 20, [0, 0, 0, 255]))
+        ..Layer::image(solid(20, 20, [0, 0, 0, 255]), (40.0, 40.0))
     })
     .unwrap();
     // Halfway between the shadow's 63.75 and white.
@@ -212,7 +221,7 @@ fn a_disabled_effect_is_written_but_not_drawn() {
         ..hard_shadow(90.0, 10.0)
     })]);
     assert_eq!(red(&doc, 50, 65), 255);
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     let fx = lfx2(psd.layers[1].block("lfx2").unwrap());
     assert_eq!(child(&fx, "DrSh").get("enab"), Some(&Value::Boolean(false)));
 }
@@ -220,7 +229,7 @@ fn a_disabled_effect_is_written_but_not_drawn() {
 #[test]
 fn the_layers_own_pixels_are_written_without_its_effects() {
     let doc = square(vec![Effect::Stroke(Stroke::default())]);
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     assert_eq!(psd.layers[1].bounds, [40, 40, 60, 60]);
     assert!(psd.layers[0].block("lfx2").is_none());
 }
@@ -262,7 +271,7 @@ fn effects_are_written_as_the_layer_style_dialog_sets_them() {
             ..Stroke::default()
         }),
     ]);
-    let psd = read(&doc.to_psd().unwrap());
+    let psd = read(&saved(&doc, false).unwrap());
     let fx = lfx2(psd.layers[1].block("lfx2").unwrap());
     assert_eq!(fx.get("masterFXSwitch"), Some(&Value::Boolean(true)));
 
@@ -323,25 +332,27 @@ fn effects_are_written_as_the_layer_style_dialog_sets_them() {
 
 #[test]
 fn effects_work_on_type() {
-    let mut doc = Document::new(400, 120).unwrap();
-    doc.add(Layer::new("White", solid(0, 0, 400, 120, [255; 4])))
-        .unwrap();
+    let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
+    doc.add(Layer {
+        name: Some("White".into()),
+        ..Layer::image(solid(400, 120, [255; 4]), (0.0, 0.0))
+    })
+    .unwrap();
     let plain = doc.composite().unwrap();
-    let mut layer = Layer::point_type(PointType::new(
-        "Ham",
-        CharStyle::new(&noto(), 60.0),
-        (20.0, 80.0),
-    ));
-    layer.effects = vec![Effect::Stroke(Stroke {
-        color: [255, 0, 0],
-        ..Stroke::default()
-    })];
-    doc.add(layer).unwrap();
+    let text = Text::new("Ham", CharacterStyle::new(noto(), 60.0));
+    doc.add(Layer {
+        effects: vec![Effect::Stroke(Stroke {
+            color: [255, 0, 0],
+            ..Stroke::default()
+        })],
+        ..Layer::text(text, (20.0, 80.0))
+    })
+    .unwrap();
     let stroked = doc.composite().unwrap();
     let reds = stroked
-        .pixels
+        .pixels()
         .chunks(4)
-        .zip(plain.pixels.chunks(4))
+        .zip(plain.pixels().chunks(4))
         .filter(|(s, p)| s != p && s[0] == 255 && s[1] == 0)
         .count();
     assert!(reds > 100, "{reds}");
@@ -350,10 +361,12 @@ fn effects_work_on_type() {
 #[test]
 fn effects_outside_photoshops_ranges_are_refused() {
     let refused = |effects: Vec<Effect>| {
-        let mut doc = Document::new(100, 100).unwrap();
-        let mut layer = Layer::new("Square", solid(40, 40, 20, 20, [0, 0, 0, 255]));
-        layer.effects = effects;
-        doc.add(layer).is_err()
+        let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+        doc.add(Layer {
+            effects,
+            ..Layer::image(solid(20, 20, [0, 0, 0, 255]), (40.0, 40.0))
+        })
+        .is_err()
     };
     let shadow = |s: DropShadow| Effect::DropShadow(s);
     assert!(refused(vec![shadow(DropShadow {

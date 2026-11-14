@@ -1,5 +1,5 @@
 //! A layered RGB document written as an 8-bit PSD, the format of Adobe's *Photoshop File Formats
-//! Specification*: raster layers, and the merged image of them all.
+//! Specification*: raster and type layers, and the merged image of them all.
 //!
 //! A PSD file is, in order:
 //! * **the header**: the signature `8BPS`, version 1, channels, canvas size, 8 bits, RGB;
@@ -8,24 +8,27 @@
 //! * **layer and mask information**: a record per layer, bottom to top (its box, channels,
 //!   opacity, flags, name, and its type and effects when it has them), then each layer's
 //!   channels: transparency, red, green and blue;
-//! * **the merged image**: the layers composited on the canvas, which Photoshop shows as the file
-//!   opens and other readers (previews, file browsers) show instead of the layers.
+//! * **the merged image**: the layers composited on white, which Photoshop shows as the file
+//!   opens and other readers (previews, file browsers) show instead of the layers. A minified file
+//!   holds a white placeholder instead, marked as not real, and Photoshop composites the layers
+//!   itself (see [`Document::save_minified`]).
 //!
 //! Pixels are stored in RLE (PackBits, row by row).
 
 mod descriptor;
 mod engine_data;
+mod fonts;
 mod lfx2;
 mod props;
-mod text;
+mod runs;
 mod txt2;
+mod tysh;
 mod write;
 
 use crate::effects::{self, Effect, GlobalLight, linear_to_srgb, srgb_to_linear};
-use crate::layout::written;
+use crate::text::Text;
+use crate::units::{Unit, Units};
 use crate::{Error, Image, Result, Warning};
-pub use text::PointType;
-use text::{Typeset, typeset};
 use txt2::txt2;
 use write::{Out, rle};
 
@@ -36,14 +39,18 @@ const MAX_SIDE: u32 = 30_000;
 /// The largest canvas, in pixels: 256 megapixels, a safety limit.
 const MAX_CANVAS_PIXELS: u64 = 256 << 20;
 
-/// The longest layer name, in characters: Photoshop's.
-const MAX_NAME_CHARS: usize = 255;
+/// The longest layer name, in UTF-16 code units: Photoshop cuts longer ones, even inside a pair
+/// of surrogates. An emoji counts 2.
+const MAX_NAME_UNITS: usize = 255;
+
+/// The longest legacy layer name (the ASCII one before `luni`), in characters: Photoshop's.
+const MAX_ASCII_NAME_CHARS: usize = 31;
 
 /// The most layers a document holds: a PSD stores their count in 16 bits.
 const MAX_LAYERS: usize = i16::MAX as usize;
 
-/// The resolution written, in pixels per inch: Photoshop's default for screen documents.
-const DPI: u32 = 72;
+/// The default resolution, in pixels per inch: Photoshop's for screen documents.
+const DEFAULT_PPI: f32 = 72.0;
 
 /// Photoshop's text gamma ("Blend Text Colors Using Gamma", 1.45): type is mixed with what is
 /// under it in linear light raised to 1 / 1.45, so its anti-aliased edges blend as Photoshop
@@ -53,20 +60,25 @@ const TEXT_GAMMA: f32 = 1.45;
 /// What a layer holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
-    /// Pixels, at their position on the canvas; they may reach past it.
+    /// Pixels.
     Raster(Image),
-    /// Point type: Photoshop draws it from the file's pixels, and sets it again when it is
-    /// edited.
-    PointType(PointType),
+    /// Type: Photoshop draws it from the file's pixels, and sets it again when it is edited.
+    Text(Text),
 }
 
-/// A layer: its content, a name, an opacity, a visibility and effects.
+/// A layer: its content, where it sits on the canvas, its name, opacity, visibility and effects:
+/// what Photoshop's Layers panel shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
-    /// The name in the Layers panel.
-    pub name: String,
     /// What the layer holds.
     pub content: Content,
+    /// Where the content sits, in pixels from the canvas's top left corner: an image's top left
+    /// corner, in whole pixels, or text's first baseline origin, anywhere.
+    pub position: (f32, f32),
+    /// The name in the Layers panel. Without one, a type layer is named by its text as Photoshop
+    /// names one, with a space for each return, and a raster layer "Layer" and its number from
+    /// the bottom, from 1.
+    pub name: Option<String>,
     /// From 0, transparent, to 1, as opaque as the pixels are.
     pub opacity: f32,
     /// Whether the layer is shown (the eye in the Layers panel); a hidden layer is kept but not
@@ -78,33 +90,23 @@ pub struct Layer {
 }
 
 impl Layer {
-    /// A visible, fully opaque raster layer of `image`.
-    pub fn new(name: impl Into<String>, image: Image) -> Layer {
-        Layer {
-            name: name.into(),
-            content: Content::Raster(image),
-            opacity: 1.0,
-            visible: true,
-            effects: Vec::new(),
-        }
+    /// A visible, fully opaque raster layer of `image` at `position` (see [`Layer::position`]),
+    /// named by default, without effects.
+    pub fn image(image: Image, position: (f32, f32)) -> Layer {
+        Layer::of(Content::Raster(image), position)
     }
 
-    /// A visible, fully opaque type layer, named by its text as Photoshop names one, with a
-    /// space for each return.
-    pub fn point_type(text: PointType) -> Layer {
-        let name = written(&text.spans)
-            .iter()
-            .map(|w| {
-                if matches!(w.c, '\r' | '\u{3}') {
-                    ' '
-                } else {
-                    w.c
-                }
-            })
-            .collect();
+    /// A visible, fully opaque type layer of `text` at `position` (see [`Layer::position`]),
+    /// named by default, without effects.
+    pub fn text(text: Text, position: (f32, f32)) -> Layer {
+        Layer::of(Content::Text(text), position)
+    }
+
+    fn of(content: Content, position: (f32, f32)) -> Layer {
         Layer {
-            name,
-            content: Content::PointType(text),
+            content,
+            position,
+            name: None,
             opacity: 1.0,
             visible: true,
             effects: Vec::new(),
@@ -112,32 +114,86 @@ impl Layer {
     }
 }
 
-/// A layer as written: a type layer set and drawn.
+/// A layer as written: its name, its pixels on the canvas, its text when it keeps it, and its
+/// opacity, visibility and effects.
 #[derive(Clone, Debug)]
-enum Drawn {
-    Raster,
-    Type(Typeset),
+struct Entry {
+    name: String,
+    image: Image,
+    text: Option<Typed>,
+    opacity: f32,
+    visible: bool,
+    effects: Vec<Effect>,
 }
 
-/// A document: a transparent canvas and layers, stacked in the order they are added, the first
-/// at the bottom.
+/// A type layer's text and its `TySh` block.
+#[derive(Clone, Debug)]
+struct Typed {
+    text: Text,
+    tysh: Vec<u8>,
+}
+
+/// A document's settings: its size, resolution, type unit and global light.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Canvas {
+    /// The width, in pixels: 1 to 30,000 (PSD's limit).
+    pub width: u32,
+    /// The height, in pixels: 1 to 30,000.
+    pub height: u32,
+    /// The resolution, in pixels per inch: how points become pixels (see [`Unit`]). Above 0 and
+    /// below 65,536, as a PSD stores it (16.16 fixed point, rounded to 1/65,536).
+    pub ppi: f32,
+    /// The unit of the type's lengths (see [`Unit`]).
+    pub type_unit: Unit,
+    /// The light that effects using the global light take their angle from (see
+    /// [`GlobalLight`]).
+    pub global_light: GlobalLight,
+}
+
+impl Canvas {
+    /// A canvas of `width` × `height` pixels, at 72 pixels per inch, type measured in pixels, and
+    /// the default global light.
+    pub fn new(width: u32, height: u32) -> Canvas {
+        Canvas {
+            width,
+            height,
+            ppi: DEFAULT_PPI,
+            type_unit: Unit::Pixels,
+            global_light: GlobalLight::default(),
+        }
+    }
+
+    /// The resolution as a PSD stores it: 16.16 fixed point.
+    fn fixed_ppi(&self) -> u32 {
+        (f64::from(self.ppi) * 65536.0).round() as u32
+    }
+
+    /// How the type's lengths become pixels.
+    fn units(&self) -> Units {
+        Units {
+            unit: self.type_unit,
+            ppi: self.ppi,
+        }
+    }
+}
+
+/// A document: a canvas and layers, stacked in the order they are added, the first at the
+/// bottom.
 #[derive(Clone, Debug)]
 pub struct Document {
-    width: u32,
-    height: u32,
-    layers: Vec<Layer>,
-    /// Each layer as written, in the same order.
-    drawn: Vec<Drawn>,
+    canvas: Canvas,
+    entries: Vec<Entry>,
     warnings: Vec<Warning>,
-    global_light: GlobalLight,
 }
 
 impl Document {
-    /// An empty, transparent canvas of `width` × `height` pixels.
+    /// An empty, transparent document on `canvas`.
     ///
-    /// Fails when a side is 0 or over 30,000 pixels (PSD's limit), or the canvas is over 256
-    /// megapixels.
-    pub fn new(width: u32, height: u32) -> Result<Document> {
+    /// Fails when a side is 0 or over 30,000 pixels (PSD's limit), the canvas is over 256
+    /// megapixels, the resolution can't be stored, or the global light's angle isn't finite or
+    /// its altitude isn't 0 to 90 degrees.
+    pub fn new(canvas: Canvas) -> Result<Document> {
+        let Canvas { width, height, .. } = canvas;
         if !(1..=MAX_SIDE).contains(&width) || !(1..=MAX_SIDE).contains(&height) {
             return Err(Error::Invalid(format!(
                 "a canvas of {width} × {height} pixels: each side must be 1 to {MAX_SIDE}"
@@ -148,43 +204,29 @@ impl Document {
                 "a canvas of {width} × {height} pixels is over the 256-megapixel limit"
             )));
         }
+        let fixed = (f64::from(canvas.ppi) * 65536.0).round();
+        if !(1.0..=f64::from(u32::MAX)).contains(&fixed) {
+            return Err(Error::Invalid(format!(
+                "a resolution of {} ppi: it must be above 0 and below 65,536",
+                canvas.ppi
+            )));
+        }
+        canvas.global_light.check()?;
         Ok(Document {
-            width,
-            height,
-            layers: Vec::new(),
-            drawn: Vec::new(),
+            canvas,
+            entries: Vec::new(),
             warnings: Vec::new(),
-            global_light: GlobalLight::default(),
         })
     }
 
-    /// The canvas width, in pixels.
-    pub fn width(&self) -> u32 {
-        self.width
+    /// The document's settings.
+    pub fn canvas(&self) -> &Canvas {
+        &self.canvas
     }
 
-    /// The canvas height, in pixels.
-    pub fn height(&self) -> u32 {
-        self.height
-    }
-
-    /// The layers, bottom to top.
-    pub fn layers(&self) -> &[Layer] {
-        &self.layers
-    }
-
-    /// The light that effects using the global light take their angle from: 120° and 30° unless
-    /// set.
-    pub fn global_light(&self) -> GlobalLight {
-        self.global_light
-    }
-
-    /// Sets the global light (see [`Document::global_light`]). Fails when its angle isn't finite
-    /// or its altitude isn't 0 to 90 degrees.
-    pub fn set_global_light(&mut self, light: GlobalLight) -> Result<()> {
-        light.check()?;
-        self.global_light = light;
-        Ok(())
+    /// The layers' names, bottom to top.
+    pub fn names(&self) -> Vec<&str> {
+        self.entries.iter().map(|e| e.name.as_str()).collect()
     }
 
     /// The warnings raised by the layers added so far, in the order they were added (see
@@ -193,87 +235,140 @@ impl Document {
         &self.warnings
     }
 
-    /// Adds `layer` on top of the others. Point type is set and drawn here, so that a layer
-    /// that can't be written is refused now, not when the file is.
+    /// Adds `layer` on top of the others. Text is converted to pixels from the canvas's type
+    /// unit, set and drawn here, so that a layer that can't be written is refused now, not when
+    /// the file is.
     ///
-    /// Fails when its opacity isn't from 0 to 1, its name is over 255 characters, the document
-    /// already holds 32,767 layers, an effect is out of Photoshop's ranges (see [`Effect`]), or
-    /// its content can't be written: an image whose pixels aren't `4 × width × height` values,
-    /// over 30,000 pixels a side or reaching past ±2³¹, or point type that [`PointType`]
-    /// refuses.
+    /// Fails when the layer's opacity isn't from 0 to 1, its name is over 255 UTF-16 units (an
+    /// emoji counts 2), the document already holds 32,767 layers, an effect is out of
+    /// Photoshop's ranges (see [`Effect`]), the position isn't finite (or whole, for an image),
+    /// or the content can't be written: an image over 30,000 pixels a side or reaching past
+    /// ±2³¹, or text that [`Text`] refuses.
     pub fn add(&mut self, layer: Layer) -> Result<()> {
-        let name = &layer.name;
+        self.push(layer, false)
+    }
+
+    /// Adds `layer` on top of the others as plain pixels, as Photoshop's Rasterize Layer Style
+    /// does: type loses its text, and disabled effects are dropped. Enabled ones are drawn in
+    /// with the canvas's global light, faded by the layer's opacity, which becomes 100 %; without
+    /// them, the opacity is kept. Type edges then blend over the layers below as any pixels do,
+    /// without the text gamma.
+    ///
+    /// Fails as [`Document::add`] does, or when the effects would be drawn over more than 64
+    /// megapixels.
+    pub fn add_rasterized(&mut self, layer: Layer) -> Result<()> {
+        self.push(layer, true)
+    }
+
+    /// Adds `layer`, kept or rasterized (see [`Document::add`] and [`Document::add_rasterized`]).
+    fn push(&mut self, layer: Layer, rasterize: bool) -> Result<()> {
+        let name = match layer.name {
+            Some(name) => name,
+            None => match &layer.content {
+                Content::Text(t) => t.layer_name(),
+                Content::Raster(_) => format!("Layer {}", self.entries.len() + 1),
+            },
+        };
+        let in_layer = |e: Error| match e {
+            Error::Font(m) => Error::Font(format!("layer {name:?}: {m}")),
+            Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
+            e => e,
+        };
         if !(0.0..=1.0).contains(&layer.opacity) {
             return Err(Error::Invalid(format!(
                 "layer {name:?}: the opacity must be from 0 to 1, not {}",
                 layer.opacity
             )));
         }
-        if name.chars().count() > MAX_NAME_CHARS {
+        if name.encode_utf16().count() > MAX_NAME_UNITS {
             return Err(Error::Invalid(format!(
-                "layer {name:?}: the name is over {MAX_NAME_CHARS} characters"
+                "layer {name:?}: the name is over {MAX_NAME_UNITS} UTF-16 units (an emoji counts 2)"
             )));
         }
-        if self.layers.len() >= MAX_LAYERS {
+        if self.entries.len() >= MAX_LAYERS {
             return Err(Error::Invalid(format!(
                 "a document holds at most {MAX_LAYERS} layers"
             )));
         }
-        effects::check(&layer.effects).map_err(|e| match e {
-            Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
-            e => e,
-        })?;
-        let drawn = match &layer.content {
-            Content::Raster(image) => {
-                check_image(name, image)?;
-                Drawn::Raster
+        effects::check(&layer.effects).map_err(in_layer)?;
+        let (x, y) = (f64::from(layer.position.0), f64::from(layer.position.1));
+        if !(x.is_finite() && y.is_finite()) {
+            return Err(Error::Invalid(format!(
+                "layer {name:?}: the position must be finite, not {:?}",
+                layer.position
+            )));
+        }
+        let (mut image, text) = match layer.content {
+            Content::Raster(mut image) => {
+                let whole = |v: f64| v.fract() == 0.0 && v.abs() <= f64::from(i32::MAX);
+                if !(whole(x) && whole(y)) {
+                    return Err(Error::Invalid(format!(
+                        "layer {name:?}: an image is placed at whole pixels, not {:?}",
+                        layer.position
+                    )));
+                }
+                (image.left, image.top) = (x as i32, y as i32);
+                check_image(&name, &image)?;
+                (image, None)
             }
-            Content::PointType(t) => {
-                let index = self
-                    .drawn
-                    .iter()
-                    .filter(|d| matches!(d, Drawn::Type(_)))
-                    .count();
-                let set = typeset(t, index as i32).map_err(|e| match e {
-                    Error::Font(m) => Error::Font(format!("layer {name:?}: {m}")),
-                    Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
-                    e => e,
-                })?;
-                check_image(name, &set.image)?;
-                if set.faux_in_variable_font {
-                    self.warnings.push(Warning::FauxStyleInVariableFont {
-                        layer: name.clone(),
-                    });
+            Content::Text(text) => {
+                let text = text.in_pixels(self.canvas.units()).map_err(in_layer)?;
+                let set = text.set((x, y)).map_err(in_layer)?;
+                check_image(&name, &set.image)?;
+                if rasterize {
+                    (set.image, None)
+                } else {
+                    let index = self.entries.iter().filter(|e| e.text.is_some()).count();
+                    let tysh = tysh::tysh(&text, (x, y), index as i32, &set).map_err(in_layer)?;
+                    if set.faux_in_variable_font {
+                        self.warnings.push(Warning::FauxStyleInVariableFont {
+                            layer: name.clone(),
+                        });
+                    }
+                    let returns = text.ambiguous_returns();
+                    if !returns.is_empty() {
+                        self.warnings.push(Warning::AmbiguousReturns {
+                            layer: name.clone(),
+                            returns,
+                        });
+                    }
+                    (set.image, Some(Typed { text, tysh }))
                 }
-                let returns = t.ambiguous_returns();
-                if !returns.is_empty() {
-                    self.warnings.push(Warning::AmbiguousReturns {
-                        layer: name.clone(),
-                        returns,
-                    });
-                }
-                Drawn::Type(set)
             }
         };
-        self.layers.push(layer);
-        self.drawn.push(drawn);
+        let (mut opacity, mut effects) = (layer.opacity, layer.effects);
+        if rasterize {
+            if effects.iter().any(Effect::enabled) {
+                image = effects::render::bake(
+                    &image,
+                    &effects,
+                    &self.canvas.global_light,
+                    opacity,
+                    1.0,
+                )
+                .map_err(in_layer)?;
+                opacity = 1.0;
+            }
+            effects.clear();
+        }
+        self.entries.push(Entry {
+            name,
+            image,
+            text,
+            opacity,
+            visible: layer.visible,
+            effects,
+        });
         Ok(())
     }
 
-    /// The pixels of layer `i`.
-    fn image(&self, i: usize) -> Option<&Image> {
-        match (self.layers.get(i).map(|l| &l.content), self.drawn.get(i)) {
-            (Some(Content::Raster(image)), _) => Some(image),
-            (_, Some(Drawn::Type(set))) => Some(&set.image),
-            _ => None,
-        }
-    }
-
-    /// The merged image: the visible layers composited bottom to top on the transparent canvas,
-    /// each over those below it as its opacity and alpha say ("normal" blending), with its
-    /// effects. Fails when a layer's effects would be computed over more than 64 megapixels.
+    /// The visible layers composited bottom to top on the transparent canvas, each over those
+    /// below it as its opacity and alpha say ("normal" blending), with its effects: the merged
+    /// image before it is put on white. Fails when a layer's effects would be computed over more
+    /// than 64 megapixels.
     pub fn composite(&self) -> Result<Image> {
-        let len = self.width as usize * self.height as usize * 4;
+        let (width, height) = (self.canvas.width, self.canvas.height);
+        let len = width as usize * height as usize * 4;
         let mut pixels = Vec::new();
         pixels
             .try_reserve_exact(len)
@@ -282,32 +377,30 @@ impl Document {
         let mut merged = Image {
             left: 0,
             top: 0,
-            width: self.width,
-            height: self.height,
+            width,
+            height,
             pixels,
         };
-        for (i, layer) in self.layers.iter().enumerate() {
-            let Some(image) = self
-                .image(i)
-                .filter(|_| layer.visible && layer.opacity > 0.0)
-            else {
+        for entry in &self.entries {
+            if !entry.visible || entry.opacity <= 0.0 {
                 continue;
+            }
+            let gamma = if entry.text.is_some() {
+                TEXT_GAMMA
+            } else {
+                1.0
             };
-            let gamma = match layer.content {
-                Content::PointType(_) => TEXT_GAMMA,
-                Content::Raster(_) => 1.0,
-            };
-            if layer.effects.iter().any(Effect::enabled) {
+            if entry.effects.iter().any(Effect::enabled) {
                 effects::render::draw(
-                    image,
-                    &layer.effects,
-                    &self.global_light,
-                    layer.opacity,
+                    &entry.image,
+                    &entry.effects,
+                    &self.canvas.global_light,
+                    entry.opacity,
                     gamma,
                     &mut merged,
                 )?;
             } else {
-                self.draw(&mut merged.pixels, image, layer.opacity, gamma);
+                self.draw(&mut merged.pixels, &entry.image, entry.opacity, gamma);
             }
         }
         Ok(merged)
@@ -316,7 +409,7 @@ impl Document {
     /// Composites `image` over `canvas`, the part on the canvas, mixing colors with `gamma`
     /// (see [`over`]).
     fn draw(&self, canvas: &mut [u8], image: &Image, opacity: f32, gamma: f32) {
-        let (cw, ch) = (i64::from(self.width), i64::from(self.height));
+        let (cw, ch) = (i64::from(self.canvas.width), i64::from(self.canvas.height));
         let (left, top) = (i64::from(image.left), i64::from(image.top));
         let (iw, ih) = (i64::from(image.width), i64::from(image.height));
         for y in top.max(0)..(top + ih).min(ch) {
@@ -332,49 +425,67 @@ impl Document {
         }
     }
 
-    /// The PSD file.
-    pub fn to_psd(&self) -> Result<Vec<u8>> {
-        let merged = self.composite()?;
-        // The merged image keeps its transparency when it has some, as a fourth channel.
-        let alpha = !self.layers.is_empty() && merged.pixels.chunks_exact(4).any(|p| p[3] != 255);
-        let channels: u16 = if alpha { 4 } else { 3 };
+    /// Writes the PSD file at `path`, with the real merged image: the layers composited on white.
+    /// Fails when the document has no
+    /// layers, a layer's effects would be computed over more than 64 megapixels, or the file
+    /// can't be written.
+    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path, self.to_psd(false)?)?;
+        Ok(())
+    }
 
+    /// Writes the PSD file at `path` minified: a white placeholder as the merged image, marked as
+    /// not real (resource 1057), smaller and faster to write. Photoshop composites the layers
+    /// when it opens the file, as it does for its own files saved without Maximize
+    /// Compatibility; readers that only show the merged image (previews, file browsers) show
+    /// white. Fails when the document has no layers, or the file can't be written.
+    pub fn save_minified(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        std::fs::write(path, self.to_psd(true)?)?;
+        Ok(())
+    }
+
+    /// The PSD file, minified or not (see [`Document::save`] and [`Document::save_minified`]).
+    fn to_psd(&self, minify: bool) -> Result<Vec<u8>> {
+        if self.entries.is_empty() {
+            return Err(Error::Invalid(
+                "a document without layers isn't written: add one first".into(),
+            ));
+        }
+        let merged = if minify {
+            None
+        } else {
+            Some(self.composite()?)
+        };
+        let (width, height) = (self.canvas.width, self.canvas.height);
         let mut out = Out::default();
         out.bytes(b"8BPS");
         out.u16(1);
         out.zeros(6);
-        out.u16(channels);
-        out.u32(self.height);
-        out.u32(self.width);
+        out.u16(3);
+        out.u32(height);
+        out.u32(width);
         out.u16(8);
         out.u16(3); // RGB
         out.u32(0); // no color mode data
 
         let resources = out.begin_len();
-        resource(&mut out, 1005, &resolution_info());
+        resource(&mut out, 1005, &resolution_info(self.canvas.fixed_ppi()));
         // The global light's angle and altitude, whole degrees.
-        let light = self.global_light;
+        let light = self.canvas.global_light;
         let degrees = |v: f32| (v.round() as i32).to_be_bytes();
         resource(&mut out, 1037, &degrees(effects::wrapped(light.angle)));
         resource(&mut out, 1049, &degrees(light.altitude));
-        resource(&mut out, 1057, &version_info());
+        resource(&mut out, 1057, &version_info(merged.is_some()));
         out.end_len(resources)?;
 
         let section = out.begin_len();
-        if self.layers.is_empty() {
-            out.u32(0); // an empty layer info
-        } else {
-            self.layer_info(&mut out, alpha)?;
-        }
+        self.layer_info(&mut out)?;
         out.u32(0); // no global layer mask
         // The text engine document of every type layer, in the order of their `TextIndex`.
-        let texts: Vec<&PointType> = self
-            .layers
+        let texts: Vec<&Text> = self
+            .entries
             .iter()
-            .filter_map(|l| match &l.content {
-                Content::PointType(t) => Some(t),
-                Content::Raster(_) => None,
-            })
+            .filter_map(|e| e.text.as_ref().map(|t| &t.text))
             .collect();
         if let Some(block) = txt2(&texts)? {
             out.bytes(b"8BIMTxt2");
@@ -385,24 +496,23 @@ impl Document {
         }
         out.end_len(section)?;
 
-        // The merged image's channels, its color against white where it isn't opaque (an empty
-        // document is white); RLE, every row count first, then every row.
+        // The merged image's red, green and blue, composited on white, or white throughout for
+        // the placeholder; RLE, every row count first, then every row.
         out.u16(1);
-        let width = self.width as usize;
         let mut planes = Vec::new();
-        for c in 0..usize::from(channels) {
-            let plane: Vec<u8> = merged
-                .pixels
-                .chunks_exact(4)
-                .map(|p| {
-                    if c == 3 {
-                        return p[3];
-                    }
-                    let (v, a) = (u32::from(p[c]), u32::from(p[3]));
-                    ((v * a + 255 * (255 - a) + 127) / 255) as u8
-                })
-                .collect();
-            planes.push(rle(&plane, width)?);
+        for c in 0..3 {
+            let plane: Vec<u8> = match &merged {
+                Some(merged) => merged
+                    .pixels
+                    .chunks_exact(4)
+                    .map(|p| {
+                        let (v, a) = (u32::from(p[c]), u32::from(p[3]));
+                        ((v * a + 255 * (255 - a) + 127) / 255) as u8
+                    })
+                    .collect(),
+                None => vec![255; width as usize * height as usize],
+            };
+            planes.push(rle(&plane, width as usize)?);
         }
         for (counts, _) in &planes {
             out.bytes(counts);
@@ -413,22 +523,13 @@ impl Document {
         Ok(out.into_inner())
     }
 
-    /// Writes the PSD file at `path`.
-    pub fn save(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
-        std::fs::write(path, self.to_psd()?)?;
-        Ok(())
-    }
-
-    /// The layer info: the layer count, each layer's record, then each layer's channels. A
-    /// negative count says the merged image's fourth channel is its transparency.
-    fn layer_info(&self, out: &mut Out, alpha: bool) -> Result<()> {
+    /// The layer info: the layer count, each layer's record, then each layer's channels.
+    fn layer_info(&self, out: &mut Out) -> Result<()> {
         let info = out.begin_len();
-        let count = self.layers.len() as i16;
-        out.i16(if alpha { -count } else { count });
+        out.i16(self.entries.len() as i16);
         let mut channels = Vec::new();
-        let empty = Image::default();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let image = self.image(i).unwrap_or(&empty);
+        for (i, layer) in self.entries.iter().enumerate() {
+            let image = &layer.image;
             // Transparency (-1), red (0), green (1) and blue (2); an empty image has none.
             let data = if image.pixels.is_empty() {
                 vec![None; 4]
@@ -467,7 +568,8 @@ impl Document {
             for _ in 0..4 {
                 out.bytes(&[0, 0, 255, 255, 0, 0, 255, 255]);
             }
-            // The name in a Pascal string of ASCII, padded to 4 bytes; the full name in `luni`.
+            // The name's start in a Pascal string of ASCII, padded to 4 bytes, as Photoshop writes
+            // it; the full name in `luni`.
             let ascii: Vec<u8> = layer
                 .name
                 .chars()
@@ -478,7 +580,7 @@ impl Document {
                         b'?'
                     }
                 })
-                .take(255)
+                .take(MAX_ASCII_NAME_CHARS)
                 .collect();
             let start = out.len();
             out.u8(ascii.len() as u8);
@@ -486,8 +588,8 @@ impl Document {
             out.pad_from(start, 4);
             block(out, b"luni", &unicode_name(&layer.name));
             block(out, b"lyid", &(i as u32 + 1).to_be_bytes());
-            if let Some(Drawn::Type(set)) = self.drawn.get(i) {
-                block(out, b"TySh", &set.tysh);
+            if let Some(typed) = &layer.text {
+                block(out, b"TySh", &typed.tysh);
             }
             if let Some(fx) = lfx2::lfx2(&layer.effects) {
                 block(out, b"lfx2", &fx);
@@ -541,16 +643,10 @@ fn over(dst: &mut [u8], src: &[u8], opacity: f32, gamma: f32) {
     dst[3] = (a * 255.0).round() as u8;
 }
 
-/// Checks that `image` can be written as layer `name`'s pixels: `4 × width × height` values, at
-/// most 30,000 pixels a side, its box within ±2³¹.
+/// Checks that `image` can be written as layer `name`'s pixels: at most 30,000 pixels a side,
+/// its box within ±2³¹.
 fn check_image(name: &str, image: &Image) -> Result<()> {
     let (w, h) = (image.width, image.height);
-    if usize::try_from(u64::from(w) * u64::from(h) * 4).ok() != Some(image.pixels.len()) {
-        return Err(Error::Invalid(format!(
-            "layer {name:?}: {} values for a {w} × {h} image, not 4 per pixel",
-            image.pixels.len()
-        )));
-    }
     if w > MAX_SIDE || h > MAX_SIDE {
         return Err(Error::Invalid(format!(
             "layer {name:?}: {w} × {h} pixels, over PSD's {MAX_SIDE} a side"
@@ -598,24 +694,24 @@ fn unicode_name(name: &str) -> Vec<u8> {
     out.into_inner()
 }
 
-/// Resource 1005: the resolution, across and down, in pixels per inch (16.16 fixed point), shown
-/// in inches.
-fn resolution_info() -> Vec<u8> {
+/// Resource 1005: the resolution, across and down, in pixels per inch (`ppi`, 16.16 fixed point),
+/// shown in inches.
+fn resolution_info(ppi: u32) -> Vec<u8> {
     let mut out = Out::default();
     for _ in 0..2 {
-        out.u32(DPI << 16);
+        out.u32(ppi);
         out.u16(1); // pixels per inch
         out.u16(1); // shown in inches
     }
     out.into_inner()
 }
 
-/// Resource 1057: version 1, the merged image is real (readers may show it), the writer and
-/// reader names, file version 1.
-fn version_info() -> Vec<u8> {
+/// Resource 1057: version 1, whether the merged image is `real` (readers may show it) or a
+/// placeholder, the writer and reader names, file version 1.
+fn version_info(real: bool) -> Vec<u8> {
     let mut out = Out::default();
     out.u32(1);
-    out.u8(1);
+    out.u8(u8::from(real));
     for name in ["Sazba", "Sazba"] {
         let units: Vec<u16> = name.encode_utf16().collect();
         out.u32(units.len() as u32);

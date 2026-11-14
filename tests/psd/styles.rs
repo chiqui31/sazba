@@ -3,19 +3,19 @@
 
 use super::reader::Engine;
 use super::{advance, instance, near, noto, one, runs, written};
-use sazba::{CharStyle, Document, Layer, PointType, Span};
+use sazba::{Canvas, CharacterStyle, Document, Layer, Span, Text};
 
 #[test]
 fn each_span_is_a_style_run_and_is_drawn_in_its_color() {
-    let red = CharStyle {
+    let red = CharacterStyle {
         color: [220, 0, 0],
-        ..CharStyle::new(&noto(), 48.0)
+        ..CharacterStyle::new(noto(), 48.0)
     };
-    let blue = CharStyle {
+    let blue = CharacterStyle {
         color: [0, 0, 220],
-        ..CharStyle::new(&noto(), 30.0)
+        ..CharacterStyle::new(noto(), 30.0)
     };
-    let w = written(PointType::new("Ham", red, (20.0, 100.0)).then("burg", blue));
+    let w = written(Text::new("Ham", red).then("burg", blue));
     assert_eq!(
         w.engine.at("EngineDict/Editor/Text"),
         &Engine::String("Hamburg\r".into())
@@ -60,12 +60,12 @@ fn each_span_is_a_style_run_and_is_drawn_in_its_color() {
 #[test]
 fn spans_in_different_fonts_list_each_font() {
     let w = written(
-        PointType::new("Sans ", CharStyle::new(&noto(), 40.0), (20.0, 100.0))
+        Text::new("Sans ", CharacterStyle::new(noto(), 40.0))
             .then(
                 "CFF ",
-                CharStyle::new(&instance("CffSans-Subset.otf"), 40.0),
+                CharacterStyle::new(instance("CffSans-Subset.otf"), 40.0),
             )
-            .then("Sans", CharStyle::new(&noto(), 40.0)),
+            .then("Sans", CharacterStyle::new(noto(), 40.0)),
     );
     let names: Vec<Engine> = (0..3)
         .map(|i| {
@@ -86,12 +86,12 @@ fn spans_in_different_fonts_list_each_font() {
 
 #[test]
 fn tracking_is_added_after_each_character_but_the_last() {
-    let plain = one("Hamburg", CharStyle::new(&noto(), 40.0));
+    let plain = one("Hamburg", CharacterStyle::new(noto(), 40.0));
     let tracked = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             tracking: 100,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     // 100/1000 em of 40 px after six of the seven characters.
@@ -106,21 +106,21 @@ fn tracking_is_added_after_each_character_but_the_last() {
 
 #[test]
 fn scales_widen_and_heighten_glyphs_from_the_baseline() {
-    let plain = one("Hamburg", CharStyle::new(&noto(), 40.0));
+    let plain = one("Hamburg", CharacterStyle::new(noto(), 40.0));
     let wide = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             horizontal_scale: 2.0,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     assert!(near(wide.bounds[2], 2.0 * plain.bounds[2]) && near(wide.ink[0], 2.0 * plain.ink[0]));
     assert!(near(wide.ink[1], plain.ink[1]) && near(wide.ink[3], plain.ink[3]));
     let tall = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             vertical_scale: 2.0,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     assert!(near(tall.ink[1], 2.0 * plain.ink[1]) && near(tall.ink[3], 2.0 * plain.ink[3]));
@@ -134,12 +134,12 @@ fn scales_widen_and_heighten_glyphs_from_the_baseline() {
 
 #[test]
 fn a_baseline_shift_moves_the_span_up() {
-    let plain = one("Hamburg", CharStyle::new(&noto(), 40.0));
+    let plain = one("Hamburg", CharacterStyle::new(noto(), 40.0));
     let up = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             baseline_shift: 10.0,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     assert!(near(up.ink[1], plain.ink[1] - 10.0) && near(up.ink[3], plain.ink[3] - 10.0));
@@ -150,12 +150,12 @@ fn a_baseline_shift_moves_the_span_up() {
 
 #[test]
 fn ligatures_off_draws_each_letter_and_ligatures_cross_colors() {
-    let with = one("fi", CharStyle::new(&noto(), 40.0));
+    let with = one("fi", CharacterStyle::new(noto(), 40.0));
     let without = one(
         "fi",
-        CharStyle {
+        CharacterStyle {
             ligatures: false,
-            ..CharStyle::new(&noto(), 40.0)
+            ..CharacterStyle::new(noto(), 40.0)
         },
     );
     assert!(near(with.bounds[2], advance("fi", 40.0)));
@@ -165,12 +165,11 @@ fn ligatures_off_draws_each_letter_and_ligatures_cross_colors() {
     // f and i in two colors, one font and the same features: shaped together, still a ligature.
     // (The same file loaded twice is two fonts, shaped apart.)
     let font = noto();
-    let red = CharStyle {
+    let red = CharacterStyle {
         color: [255, 0, 0],
-        ..CharStyle::new(&font, 40.0)
+        ..CharacterStyle::new(&font, 40.0)
     };
-    let split =
-        written(PointType::new("f", red, (20.0, 100.0)).then("i", CharStyle::new(&font, 40.0)));
+    let split = written(Text::new("f", red).then("i", CharacterStyle::new(&font, 40.0)));
     assert_eq!(
         (split.ink, split.left, split.top),
         (with.ink, with.left, with.top)
@@ -180,75 +179,72 @@ fn ligatures_off_draws_each_letter_and_ligatures_cross_colors() {
 #[test]
 fn empty_spans_are_left_out() {
     let w = written(
-        PointType::new("", CharStyle::new(&noto(), 80.0), (20.0, 100.0))
-            .then("Ham", CharStyle::new(&noto(), 40.0))
-            .then("", CharStyle::new(&noto(), 10.0)),
+        Text::new("", CharacterStyle::new(noto(), 80.0))
+            .then("Ham", CharacterStyle::new(noto(), 40.0))
+            .then("", CharacterStyle::new(noto(), 10.0)),
     );
     assert_eq!(runs(&w).iter().map(|r| r.0).collect::<Vec<_>>(), [4]);
-    let plain = one("Ham", CharStyle::new(&noto(), 40.0));
+    let plain = one("Ham", CharacterStyle::new(noto(), 40.0));
     assert_eq!(w.bounds, plain.bounds);
 }
 
 #[test]
 fn styles_outside_photoshops_ranges_are_refused() {
-    let base = CharStyle::new(&noto(), 20.0);
+    let base = CharacterStyle::new(noto(), 20.0);
     let bad = [
-        CharStyle {
+        CharacterStyle {
             tracking: 10_001,
             ..base.clone()
         },
-        CharStyle {
+        CharacterStyle {
             tracking: -1001,
             ..base.clone()
         },
-        CharStyle {
+        CharacterStyle {
             horizontal_scale: -0.01,
             ..base.clone()
         },
-        CharStyle {
+        CharacterStyle {
             vertical_scale: 10.5,
             ..base.clone()
         },
-        CharStyle {
+        CharacterStyle {
             baseline_shift: f32::NAN,
             ..base.clone()
         },
-        CharStyle {
+        CharacterStyle {
             baseline_shift: 1300.0,
             ..base.clone()
         },
     ];
-    let mut doc = Document::new(100, 100).unwrap();
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
     for style in bad {
-        let t = PointType::new("a", base.clone(), (0.0, 50.0)).then("b", style);
-        assert!(doc.add(Layer::point_type(t)).is_err());
+        let t = Text::new("a", base.clone()).then("b", style);
+        assert!(doc.add(Layer::text(t, (0.0, 50.0))).is_err());
     }
-    let no_spans = PointType {
+    let no_spans = Text {
         spans: Vec::<Span>::new(),
         paragraphs: Vec::new(),
-        origin: (0.0, 0.0),
     };
-    assert!(doc.add(Layer::point_type(no_spans)).is_err());
-    assert!(doc.layers().is_empty());
+    assert!(doc.add(Layer::text(no_spans, (0.0, 50.0))).is_err());
+    assert!(doc.names().is_empty());
     // Photoshop's limits themselves are fine, 0 % scales included.
-    let big = CharStyle {
+    let big = CharacterStyle {
         tracking: 10_000,
         baseline_shift: -1296.0,
         horizontal_scale: 0.0,
-        ..CharStyle::new(&noto(), 1296.0)
+        ..CharacterStyle::new(noto(), 1296.0)
     };
-    let tall = CharStyle {
+    let tall = CharacterStyle {
         tracking: -1000,
         vertical_scale: 10.0,
-        ..CharStyle::new(&noto(), 0.01)
+        ..CharacterStyle::new(noto(), 0.01)
     };
-    let flat = CharStyle {
+    let flat = CharacterStyle {
         vertical_scale: 0.0,
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     };
     // A space: the limits are checked, without drawing a glyph 1296 points high.
-    let t = PointType::new(" ", big, (0.0, 50.0))
-        .then("b", tall)
-        .then("c", flat);
-    doc.add(Layer::point_type(t)).unwrap();
+    let t = Text::new(" ", big).then("b", tall).then("c", flat);
+    doc.add(Layer::text(t, (0.0, 50.0))).unwrap();
 }

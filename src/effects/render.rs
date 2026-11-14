@@ -1,4 +1,4 @@
-//! Drawing a layer with its effects onto what lies beneath it.
+//! Drawing a layer with its effects onto what lies beneath it, or into the layer itself.
 //!
 //! * **Order.** Bottom to top: drop shadows, outer glows, the outside part of strokes, then the
 //!   layer with the inside part of strokes over it. Of several effects of a kind, the first
@@ -374,6 +374,17 @@ fn fade_fringe(mut m: Map, pre: &Map) -> Map {
     m
 }
 
+/// How far shadow `s` falls from the layer, away from its light (`light` when it uses the
+/// global light): whole pixels.
+fn shadow_offset(s: &DropShadow, light: &GlobalLight) -> (i64, i64) {
+    let angle = if s.use_global_light {
+        light.angle
+    } else {
+        s.angle
+    };
+    offset(angle, s.distance)
+}
+
 /// How far a shadow lit from `angle` falls at `distance`, away from the light: whole pixels.
 fn offset(angle: f32, distance: f32) -> (i64, i64) {
     let a = angle.to_radians();
@@ -415,11 +426,6 @@ fn fades(t: Option<&Vec<f32>>, noise: f32) -> bool {
 
 /// A drop shadow's coverage: the shape grown, blurred, reshaped and moved, then its noise.
 fn shadow_map(shape: &Map, s: &DropShadow, light: &GlobalLight) -> Map {
-    let angle = if s.use_global_light {
-        light.angle
-    } else {
-        s.angle
-    };
     let (r, blur) = spread_split(s.size, s.spread);
     let mut m = dilate(shape.clone(), r);
     soft_blur(&mut m, blur);
@@ -427,8 +433,7 @@ fn shadow_map(shape: &Map, s: &DropShadow, light: &GlobalLight) -> Map {
     let t = contour::table(&s.contour);
     let fade = fades(t.as_ref(), s.noise);
     let mut m = reshape(m, t, s.anti_alias);
-    let to = offset(angle, s.distance);
-    m.rect = m.rect.moved(to);
+    m.rect = m.rect.moved(shadow_offset(s, light));
     noise(&mut m, s.noise);
     if fade {
         m = fade_fringe(m, &pre);
@@ -671,9 +676,107 @@ fn opaque(c: [u8; 3]) -> [f32; 4] {
     ]
 }
 
+/// `image` with its enabled `effects` drawn in, over nothing, as Photoshop's Rasterize Layer
+/// Style makes it: the layer's colors mixed in the space of `gamma`, the whole faded by
+/// `opacity`, cropped to what isn't transparent. Fails as [`draw`] does, or when the image
+/// would be over 64 megapixels.
+pub(crate) fn bake(
+    image: &Image,
+    effects: &[Effect],
+    light: &GlobalLight,
+    opacity: f32,
+    gamma: f32,
+) -> Result<Image> {
+    // What the effects reach: the layer grown by their size, and moved by each shadow.
+    let region = own_rect(image).inflate(effects_reach(effects));
+    let area = effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::DropShadow(s) if s.enabled => Some(region.moved(shadow_offset(s, light))),
+            _ => None,
+        })
+        .fold(region, |r, m| r.union(&m));
+    if area.area() > MAX_PIXELS {
+        return Err(Error::Invalid(format!(
+            "a {} × {} layer with its effects would be {} × {} pixels, over the 64-megapixel \
+             limit",
+            image.width,
+            image.height,
+            area.width(),
+            area.height()
+        )));
+    }
+    let (width, height) = (area.width(), area.height());
+    let mut canvas = Image {
+        left: area.x0 as i32,
+        top: area.y0 as i32,
+        width: width as u32,
+        height: height as u32,
+        pixels: vec![0; width * height * 4],
+    };
+    draw(image, effects, light, opacity, gamma, &mut canvas)?;
+    Ok(cropped(&canvas))
+}
+
+/// `image` cropped to its pixels that aren't transparent; empty when none are.
+fn cropped(image: &Image) -> Image {
+    let w = image.width as usize;
+    let mut ink = (usize::MAX, usize::MAX, 0, 0);
+    for (i, p) in image.pixels.chunks_exact(4).enumerate() {
+        if p[3] > 0 {
+            let (x, y) = (i % w, i / w);
+            ink = (
+                ink.0.min(x),
+                ink.1.min(y),
+                ink.2.max(x + 1),
+                ink.3.max(y + 1),
+            );
+        }
+    }
+    let (x0, y0, x1, y1) = ink;
+    if x1 == 0 {
+        return Image::default();
+    }
+    let pixels = (y0..y1)
+        .flat_map(|y| {
+            let row = image.pixels.get((y * w + x0) * 4..(y * w + x1) * 4);
+            row.unwrap_or_default().iter().copied()
+        })
+        .collect();
+    Image {
+        left: image.left + x0 as i32,
+        top: image.top + y0 as i32,
+        width: (x1 - x0) as u32,
+        height: (y1 - y0) as u32,
+        pixels,
+    }
+}
+
+/// The box `image` covers on the canvas.
+fn own_rect(image: &Image) -> Rect {
+    Rect {
+        x0: i64::from(image.left),
+        y0: i64::from(image.top),
+        x1: i64::from(image.left) + i64::from(image.width),
+        y1: i64::from(image.top) + i64::from(image.height),
+    }
+}
+
+/// How far past the layer its enabled `effects` are computed: the largest size, and two more
+/// pixels for the blur's edge.
+fn effects_reach(effects: &[Effect]) -> i64 {
+    let far = effects
+        .iter()
+        .filter(|e| e.enabled())
+        .map(reach)
+        .fold(0.0f32, f32::max);
+    far.ceil() as i64 + 2
+}
+
 /// Draws the part of `image` that lies on `canvas`, with its enabled `effects` lit by `light`:
 /// the layer's colors mixed in the space of `gamma` (the text gamma, or 1 for none), the whole
-/// faded by `opacity`. Fails when an effect would be computed over more than 64 megapixels.
+/// faded by `opacity`. The canvas is where its `left` and `top` say. Fails when an effect would
+/// be computed over more than 64 megapixels.
 pub(crate) fn draw(
     image: &Image,
     effects: &[Effect],
@@ -682,18 +785,12 @@ pub(crate) fn draw(
     gamma: f32,
     canvas: &mut Image,
 ) -> Result<()> {
-    let (width, height) = (canvas.width, canvas.height);
+    let canvas_rect = own_rect(canvas);
+    let width = i64::from(canvas.width);
     let canvas = &mut canvas.pixels;
-    let own = Rect {
-        x0: i64::from(image.left),
-        y0: i64::from(image.top),
-        x1: i64::from(image.left) + i64::from(image.width),
-        y1: i64::from(image.top) + i64::from(image.height),
-    };
+    let own = own_rect(image);
     let enabled: Vec<&Effect> = effects.iter().filter(|e| e.enabled()).collect();
-    let far = enabled.iter().map(|e| reach(e)).fold(0.0f32, f32::max);
-    // Two more pixels for the blur's edge.
-    let region = own.inflate(far.ceil() as i64 + 2);
+    let region = own.inflate(effects_reach(effects));
     if region.area() > MAX_PIXELS {
         return Err(Error::Invalid(format!(
             "the effects of a {} × {} layer would be computed over {} × {} pixels, over the \
@@ -739,12 +836,6 @@ pub(crate) fn draw(
         )
     });
 
-    let canvas_rect = Rect {
-        x0: 0,
-        y0: 0,
-        x1: i64::from(width),
-        y1: i64::from(height),
-    };
     let area = maps
         .iter()
         .flatten()
@@ -753,7 +844,7 @@ pub(crate) fn draw(
     if area.is_empty() {
         return Ok(());
     }
-    let at = |x: i64, y: i64| (y * i64::from(width) + x) as usize * 4;
+    let at = |x: i64, y: i64| ((y - canvas_rect.y0) * width + (x - canvas_rect.x0)) as usize * 4;
     let before: Vec<[f32; 4]> = area
         .pixels()
         .map(|(x, y)| unit(canvas.get(at(x, y)..at(x, y) + 4).unwrap_or(&[0; 4])))

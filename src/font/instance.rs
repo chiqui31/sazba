@@ -7,7 +7,9 @@ use skrifa::MetadataProvider;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::raw::types::Tag;
 
-use super::Font;
+use super::{Font, postscript_name as checked_postscript_name, string};
+use crate::{Error, Result};
+use skrifa::string::StringId;
 
 /// A [`Font`] at one location of its design space (see [`Font::instance`]).
 ///
@@ -25,7 +27,7 @@ pub struct Instance {
 
 impl Font {
     /// The font at its default location, where every axis has its default value.
-    pub fn default_instance(&self) -> Instance {
+    pub(crate) fn default_instance(&self) -> Instance {
         self.instance::<&str>(&[])
     }
 
@@ -87,6 +89,46 @@ impl Font {
     }
 }
 
+impl Font {
+    /// The font at the location of its named style `name` ("Black", "ExtraCondensed Thin"…), as
+    /// font menus list them (see [`Font::named_instances`]). Fails when the font has no style of
+    /// that name, listing those it has.
+    pub fn named_instance(&self, name: &str) -> Result<Instance> {
+        let named = self.named_instances();
+        match named.iter().find(|n| n.name == name) {
+            Some(n) => Ok(self.instance(&n.coords)),
+            None => {
+                let names: Vec<&str> = named.iter().map(|n| n.name.as_str()).collect();
+                Err(Error::Invalid(if names.is_empty() {
+                    format!(
+                        "{} has no named styles: it isn't variable",
+                        self.postscript_name()
+                    )
+                } else {
+                    format!(
+                        "{} has no style {name:?}, only {}",
+                        self.postscript_name(),
+                        names.join(", ")
+                    )
+                }))
+            }
+        }
+    }
+}
+
+impl From<&Font> for Instance {
+    /// The font at its default location, where every axis has its default value.
+    fn from(font: &Font) -> Instance {
+        font.default_instance()
+    }
+}
+
+impl From<&Instance> for Instance {
+    fn from(instance: &Instance) -> Instance {
+        instance.clone()
+    }
+}
+
 impl Instance {
     /// The font this is an instance of.
     pub fn font(&self) -> &Font {
@@ -112,6 +154,57 @@ impl Instance {
     /// Whether this is the font's default location.
     pub fn is_default(&self) -> bool {
         self.coords.is_empty()
+    }
+
+    /// The PostScript name a PSD finds this instance by, as Photoshop names it: the font's own
+    /// for a static font; for a variable font, a named instance's at its location (from `fvar`,
+    /// or the variations prefix and the style name), the font's own at the default location, and
+    /// elsewhere the prefix then each `STAT` design axis's value and tag, `fvar` axes with three
+    /// decimals (`NotoSans_450.000wght_81.000wdth_0ital`). The location itself is written apart
+    /// (see [`Instance::values`]); Photoshop finds the font by the name and the location by the
+    /// values. Fails when the name isn't one a PSD can store.
+    pub(crate) fn postscript_name(&self) -> Result<String> {
+        if self.values.is_empty() {
+            return Ok(self.font.postscript_name().to_string());
+        }
+        let face = self.font.face()?;
+        let here = |coords: &mut dyn Iterator<Item = f32>| {
+            coords
+                .zip(&self.values)
+                .all(|(c, (_, v))| (c - v).abs() < 1e-3)
+        };
+        let prefix = || {
+            string(&face, StringId::VARIATIONS_POSTSCRIPT_NAME_PREFIX).unwrap_or_else(|| {
+                let family = self.font.family();
+                family.chars().filter(char::is_ascii_alphanumeric).collect()
+            })
+        };
+        if let Some(named) = face
+            .named_instances()
+            .iter()
+            .find(|n| here(&mut n.user_coords()))
+        {
+            let name = match named.postscript_name_id().and_then(|id| string(&face, id)) {
+                Some(name) => name,
+                None => {
+                    let style = string(&face, named.subfamily_name_id()).unwrap_or_default();
+                    let style: String = style.chars().filter(char::is_ascii_alphanumeric).collect();
+                    format!("{}-{style}", prefix())
+                }
+            };
+            return checked_postscript_name(Some(name));
+        }
+        if self.is_default() {
+            return Ok(self.font.postscript_name().to_string());
+        }
+        let mut name = prefix();
+        for (tag, value) in stat_axes(&face, &self.values) {
+            match self.values.iter().find(|(t, _)| *t == tag) {
+                Some((_, v)) => name.push_str(&format!("_{v:.3}{tag}")),
+                None => name.push_str(&format!("_{value}{tag}")),
+            }
+        }
+        checked_postscript_name(Some(name))
     }
 
     /// The advance of the font's space (U+0020), in em; 0 when it has none.
@@ -146,6 +239,51 @@ impl PartialEq for Instance {
 }
 
 impl Eq for Instance {}
+
+/// The font's `STAT` design axes in their naming order, each with its tag and its value in the
+/// font: the first axis value `STAT` gives it, or 0 (an axis `fvar` has takes its location's
+/// value instead). Without `STAT`, the `fvar` axes of `values`.
+fn stat_axes(face: &skrifa::FontRef, values: &[(String, f32)]) -> Vec<(String, f32)> {
+    use skrifa::raw::TableProvider;
+    use skrifa::raw::tables::stat::AxisValue;
+    let fvar = || values.iter().map(|(t, _)| (t.clone(), 0.0)).collect();
+    let Ok(stat) = face.stat() else {
+        return fvar();
+    };
+    let Ok(axes) = stat.design_axes() else {
+        return fvar();
+    };
+    let mut axes: Vec<(u16, usize, String)> = axes
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (a.axis_ordering(), i, a.axis_tag().to_string()))
+        .collect();
+    axes.sort();
+    let records: Vec<(u16, f32)> = stat
+        .offset_to_axis_values()
+        .and_then(|v| v.ok())
+        .map(|v| {
+            v.axis_values()
+                .iter()
+                .filter_map(|v| match v.ok()? {
+                    AxisValue::Format1(v) => Some((v.axis_index(), v.value().to_f32())),
+                    AxisValue::Format2(v) => Some((v.axis_index(), v.nominal_value().to_f32())),
+                    AxisValue::Format3(v) => Some((v.axis_index(), v.value().to_f32())),
+                    AxisValue::Format4(_) => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    axes.into_iter()
+        .map(|(_, i, tag)| {
+            let value = records
+                .iter()
+                .find(|(index, _)| usize::from(*index) == i)
+                .map_or(0.0, |&(_, v)| v);
+            (tag, value)
+        })
+        .collect()
+}
 
 /// `s` as an OpenType tag: one to four printable ASCII characters, padded with spaces (`"wght"`,
 /// `"ab"` is `"ab  "`); a space may only follow the others.

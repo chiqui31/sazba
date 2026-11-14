@@ -2,12 +2,12 @@
 //! and all caps, underline and strikethrough.
 
 use super::reader::Engine;
-use super::{instance, near, noto, one, runs, written};
-use sazba::{Caps, CharStyle, Document, Layer, PointType, Position, Warning};
+use super::{instance, near, noto, one, runs, written, written_at};
+use sazba::{Canvas, Caps, CharacterStyle, Document, Layer, Position, Text, Warning};
 
 /// Noto Sans at 40 px.
-fn noto40() -> CharStyle {
-    CharStyle::new(&noto(), 40.0)
+fn noto40() -> CharacterStyle {
+    CharacterStyle::new(noto(), 40.0)
 }
 
 /// The FontSet entry of the first font.
@@ -20,7 +20,7 @@ fn faux_bold_grows_the_outlines_and_widens_the_advances() {
     let plain = one("Hamburg", noto40());
     let bold = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             faux_bold: true,
             ..noto40()
         },
@@ -51,7 +51,7 @@ fn faux_italic_slants_the_glyphs_from_the_baseline() {
     let plain = one("H", noto40());
     let italic = one(
         "H",
-        CharStyle {
+        CharacterStyle {
             faux_italic: true,
             ..noto40()
         },
@@ -69,7 +69,7 @@ fn faux_italic_slants_the_glyphs_from_the_baseline() {
     assert!(near(italic.bounds[2], italic.ink[2]) && italic.bounds[2] > plain.bounds[2]);
     let both = one(
         "H",
-        CharStyle {
+        CharacterStyle {
             faux_italic: true,
             faux_bold: true,
             ..noto40()
@@ -87,24 +87,24 @@ fn superscripts_and_subscripts_are_smaller_and_moved() {
     let as_shift = |shift: f32| {
         one(
             "2",
-            CharStyle {
+            CharacterStyle {
                 baseline_shift: shift,
-                ..CharStyle::new(&font, 40.0 * 0.583)
+                ..CharacterStyle::new(&font, 40.0 * 0.583)
             },
         )
     };
     let sup = one(
         "2",
-        CharStyle {
+        CharacterStyle {
             position: Position::Superscript,
-            ..CharStyle::new(&font, 40.0)
+            ..CharacterStyle::new(&font, 40.0)
         },
     );
     let sub = one(
         "2",
-        CharStyle {
+        CharacterStyle {
             position: Position::Subscript,
-            ..CharStyle::new(&font, 40.0)
+            ..CharacterStyle::new(&font, 40.0)
         },
     );
     let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
@@ -129,14 +129,14 @@ fn small_caps_are_the_fonts_own_or_capitals_at_70_percent() {
     let cff = instance("CffSans-Subset.otf");
     let small = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             caps: Caps::SmallCaps,
-            ..CharStyle::new(&cff, 40.0)
+            ..CharacterStyle::new(&cff, 40.0)
         },
     );
     let built = written(
-        PointType::new("H", CharStyle::new(&cff, 40.0), (20.0, 100.0))
-            .then("AMBURG", CharStyle::new(&cff, 28.0)),
+        Text::new("H", CharacterStyle::new(&cff, 40.0))
+            .then("AMBURG", CharacterStyle::new(&cff, 28.0)),
     );
     let same = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
     assert!(
@@ -154,7 +154,7 @@ fn small_caps_are_the_fonts_own_or_capitals_at_70_percent() {
     // Noto Sans has its own (`smcp`): small capitals that are neither capitals nor lowercase.
     let own = one(
         "x",
-        CharStyle {
+        CharacterStyle {
             caps: Caps::SmallCaps,
             ..noto40()
         },
@@ -171,7 +171,7 @@ fn small_caps_are_the_fonts_own_or_capitals_at_70_percent() {
 fn all_caps_draws_capitals() {
     let caps = one(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             caps: Caps::AllCaps,
             ..noto40()
         },
@@ -186,7 +186,7 @@ fn all_caps_draws_capitals() {
     // ß has no one-letter capital: it is kept.
     let eszett = one(
         "ß",
-        CharStyle {
+        CharacterStyle {
             caps: Caps::AllCaps,
             ..noto40()
         },
@@ -201,7 +201,7 @@ fn underline_and_strikethrough_run_under_and_through_the_span() {
     let plain = one("a  b", noto40());
     let lined = one(
         "a  b",
-        CharStyle {
+        CharacterStyle {
             underline: true,
             strikethrough: true,
             ..noto40()
@@ -229,15 +229,15 @@ fn a_superscript_keeps_the_lines_underline() {
     // thickness: at 44 px from a baseline at 650, the rows 662 to 664. The expected coverages
     // were read from a PSD file saved by Photoshop with the same text.
     let font = noto();
-    let under = CharStyle {
+    let under = CharacterStyle {
         underline: true,
-        ..CharStyle::new(&font, 44.0)
+        ..CharacterStyle::new(&font, 44.0)
     };
-    let sup = CharStyle {
+    let sup = CharacterStyle {
         position: Position::Superscript,
         ..under.clone()
     };
-    let w = written(PointType::new("x", under, (20.0, 650.0)).then("2", sup));
+    let w = written_at(Text::new("x", under).then("2", sup), (20.0, 650.0));
     let rows: Vec<i32> = (0..w.pixels.len() / w.width)
         .filter(|&y| (0..w.width).all(|x| w.pixels[y * w.width + x][3] > 0))
         .map(|y| w.top + y as i32)
@@ -258,25 +258,22 @@ fn a_superscript_keeps_the_lines_underline() {
 
 #[test]
 fn faux_styles_in_a_variable_font_are_drawn_with_a_warning() {
-    let variable = sazba::Font::from_file(
-        format!(
-            "{}/tests/fonts/NotoSans-Variable.ttf",
-            env!("CARGO_MANIFEST_DIR")
-        ),
-        0,
-    )
-    .unwrap()
-    .default_instance();
-    let mut doc = Document::new(300, 100).unwrap();
-    let plain = PointType::new("Hamburg", CharStyle::new(&variable, 40.0), (10.0, 60.0));
-    doc.add(Layer::point_type(plain)).unwrap();
+    let variable = sazba::Font::from_file(format!(
+        "{}/tests/fonts/NotoSans-Variable.ttf",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let variable = sazba::Instance::from(&variable);
+    let mut doc = Document::new(Canvas::new(300, 100)).unwrap();
+    let plain = Text::new("Hamburg", CharacterStyle::new(&variable, 40.0));
+    doc.add(Layer::text(plain, (10.0, 60.0))).unwrap();
     assert!(doc.warnings().is_empty());
-    let bold = CharStyle {
+    let bold = CharacterStyle {
         faux_bold: true,
-        ..CharStyle::new(&variable, 40.0)
+        ..CharacterStyle::new(&variable, 40.0)
     };
-    let t = PointType::new("Ham", CharStyle::new(&variable, 40.0), (10.0, 60.0)).then("burg", bold);
-    doc.add(Layer::point_type(t)).unwrap();
+    let t = Text::new("Ham", CharacterStyle::new(&variable, 40.0)).then("burg", bold);
+    doc.add(Layer::text(t, (10.0, 60.0))).unwrap();
     assert_eq!(
         doc.warnings(),
         [Warning::FauxStyleInVariableFont {
@@ -285,15 +282,14 @@ fn faux_styles_in_a_variable_font_are_drawn_with_a_warning() {
     );
     assert!(doc.warnings()[0].to_string().contains("variable font"));
     // Drawn bold, and written so.
-    let w = written(PointType::new(
+    let w = written(Text::new(
         "Hamburg",
-        CharStyle {
+        CharacterStyle {
             faux_bold: true,
-            ..CharStyle::new(&variable, 40.0)
+            ..CharacterStyle::new(&variable, 40.0)
         },
-        (20.0, 100.0),
     ));
-    let regular = one("Hamburg", CharStyle::new(&variable, 40.0));
+    let regular = one("Hamburg", CharacterStyle::new(&variable, 40.0));
     assert!(w.ink[2] - w.ink[0] > regular.ink[2] - regular.ink[0]);
     assert_eq!(runs(&w)[0].1.at("FauxBold"), &Engine::Bool(true));
 }

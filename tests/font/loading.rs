@@ -21,7 +21,7 @@ fn font_loads_with_its_names() {
 
 #[test]
 fn font_loads_from_bytes_without_a_path() {
-    let f = Font::from_bytes(std::fs::read(path("NotoSansJP-Regular.ttf")).unwrap(), 0).unwrap();
+    let f = Font::from_bytes(std::fs::read(path("NotoSansJP-Regular.ttf")).unwrap()).unwrap();
     assert_eq!(f.postscript_name(), "NotoSansJP-Regular");
     assert_eq!(f.path(), None);
 }
@@ -58,7 +58,7 @@ fn a_single_font_file_has_one_face() {
     let data = std::fs::read(path("NotoSans-Regular.ttf")).unwrap();
     assert_eq!(Font::faces(&data).unwrap(), ["NotoSans-Regular"]);
     assert!(
-        Font::from_bytes(data, 1)
+        Font::from_collection_bytes(data, 1)
             .unwrap_err()
             .to_string()
             .contains("no face 1")
@@ -73,12 +73,10 @@ fn files_that_arent_fonts_are_refused() {
         b"OTTO\0\0\0\0garbage".to_vec(),
         vec![0xFF; 4096],
     ] {
-        assert!(Font::from_bytes(data, 0).is_err());
+        assert!(Font::from_bytes(data).is_err());
     }
     assert!(refusal(b"wOF2\0\0\0\0".to_vec()).contains("web fonts"));
-    assert!(
-        Font::from_file(path("missing.ttf"), 0).is_err_and(|e| matches!(e, sazba::Error::Io(_)))
-    );
+    assert!(Font::from_file(path("missing.ttf")).is_err_and(|e| matches!(e, sazba::Error::Io(_))));
 }
 
 #[test]
@@ -103,7 +101,7 @@ fn an_empty_table_may_point_anywhere() {
     let mut data = std::fs::read(path("NotoSans-Regular.ttf")).unwrap();
     let post = record(&data, b"post");
     data[post + 8..post + 16].copy_from_slice(&[0xFF, 0xFF, 0xFF, 0xF0, 0, 0, 0, 0]);
-    assert!(Font::from_bytes(data, 0).is_ok());
+    assert!(Font::from_bytes(data).is_ok());
 }
 
 #[test]
@@ -180,7 +178,7 @@ fn a_font_without_a_family_or_postscript_name_is_refused() {
     assert!(refusal(without_names(&[6])).contains("no PostScript name"));
     assert!(Font::faces(&without_names(&[6])).is_err());
     // Without a style name, the style is "Regular".
-    let f = Font::from_bytes(without_names(&[2, 17]), 0).unwrap();
+    let f = Font::from_bytes(without_names(&[2, 17])).unwrap();
     assert_eq!(f.style(), "Regular");
 }
 

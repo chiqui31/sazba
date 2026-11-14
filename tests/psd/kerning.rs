@@ -3,12 +3,12 @@
 
 use super::reader::Engine;
 use super::{each, instance, lengths, near, noto, one, runs, written};
-use sazba::{CharStyle, Kerning, Language, PointType, shape};
+use sazba::{Canvas, CharacterStyle, Kerning, Text};
 
-fn kerned(kerning: Kerning) -> CharStyle {
-    CharStyle {
+fn kerned(kerning: Kerning) -> CharacterStyle {
+    CharacterStyle {
         kerning,
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     }
 }
 
@@ -19,8 +19,7 @@ fn width(w: &super::Written) -> f64 {
 
 /// The width of `text` at 20 px in Noto Sans, each glyph at its own advance.
 fn unkerned(text: &str) -> f64 {
-    let glyphs = shape(&noto(), text, &[("kern", 0)], Language::EnglishUsa).unwrap();
-    glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>() * 20.0
+    super::shaped_width(text, &[(b"kern", 0)]) * 20.0
 }
 
 #[test]
@@ -34,8 +33,7 @@ fn manual_kerning_sets_each_pair_its_characters_start() {
     assert!(near(wide, zero + 4.0), "{wide}");
     // A pair is kerned as its first character says: `A`'s pair with `V` (2 px) and `V`'s with
     // the next span's `A` (2 px); that `A` ends the line, with no pair.
-    let t = PointType::new("AV", kerned(Kerning::Manual(100)), (20.0, 100.0))
-        .then("A", kerned(Kerning::Metrics));
+    let t = Text::new("AV", kerned(Kerning::Manual(100))).then("A", kerned(Kerning::Metrics));
     assert!(near(width(&written(t)), zero + 4.0));
     // No pair crosses a return.
     let lines = one("AV\rA", kerned(Kerning::Manual(100)));
@@ -57,8 +55,7 @@ fn optical_kerning_spaces_pairs_by_their_shapes() {
 #[test]
 fn the_fonts_pairs_stop_where_metrics_kerning_does() {
     // `AV` in metrics, then `A` optical: `VA` is set at its advances, as `AV` alone then `A`.
-    let t = PointType::new("AV", kerned(Kerning::Metrics), (20.0, 100.0))
-        .then("A", kerned(Kerning::Optical));
+    let t = Text::new("AV", kerned(Kerning::Metrics)).then("A", kerned(Kerning::Optical));
     let mixed = width(&written(t));
     let av = width(&one("AV", kerned(Kerning::Metrics)));
     let a = unkerned("A");
@@ -68,9 +65,9 @@ fn the_fonts_pairs_stop_where_metrics_kerning_does() {
 #[test]
 fn metrics_kerning_uses_the_fonts_proportional_widths() {
     // Noto Sans JP narrows its brackets and kana with `palt`; kerning 0 leaves them full width.
-    let jp = |kerning| CharStyle {
+    let jp = |kerning| CharacterStyle {
         kerning,
-        ..CharStyle::new(&instance("NotoSansJP-Regular.ttf"), 20.0)
+        ..CharacterStyle::new(instance("NotoSansJP-Regular.ttf"), 20.0)
     };
     let metrics = width(&one("「あ」", jp(Kerning::Metrics)));
     let zero = width(&one("「あ」", jp(Kerning::Manual(0))));
@@ -80,7 +77,7 @@ fn metrics_kerning_uses_the_fonts_proportional_widths() {
 
 #[test]
 fn kerning_is_written_on_the_pair_as_each_place_reads_it() {
-    let t = PointType::new("abc", kerned(Kerning::Manual(50)), (20.0, 100.0))
+    let t = Text::new("abc", kerned(Kerning::Manual(50)))
         .then("d", kerned(Kerning::Metrics))
         .then("e", kerned(Kerning::Optical));
     let w = written(t);
@@ -130,14 +127,14 @@ fn text_without_manual_kerns_has_no_kerning_runs() {
 
 #[test]
 fn kerning_outside_photoshops_range_is_refused() {
-    let mut doc = sazba::Document::new(100, 100).unwrap();
+    let mut doc = sazba::Document::new(Canvas::new(100, 100)).unwrap();
     for k in [-1001, 10_001] {
-        let t = PointType::new("ab", kerned(Kerning::Manual(k)), (0.0, 50.0));
-        assert!(doc.add(sazba::Layer::point_type(t)).is_err());
+        let t = Text::new("ab", kerned(Kerning::Manual(k)));
+        assert!(doc.add(sazba::Layer::text(t, (0.0, 50.0))).is_err());
     }
     for k in [-1000, 10_000] {
-        let t = PointType::new("ab", kerned(Kerning::Manual(k)), (0.0, 50.0));
-        doc.add(sazba::Layer::point_type(t)).unwrap();
+        let t = Text::new("ab", kerned(Kerning::Manual(k)));
+        doc.add(sazba::Layer::text(t, (0.0, 50.0))).unwrap();
     }
 }
 

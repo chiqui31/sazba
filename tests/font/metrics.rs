@@ -15,7 +15,7 @@ fn edited(name: &str, edits: &[(&[u8; 4], usize, i16)]) -> Font {
         let start = table(&data, tag);
         put(&mut data, start + at, v);
     }
-    Font::from_bytes(data, 0).unwrap()
+    Font::from_bytes(data).unwrap()
 }
 
 #[test]

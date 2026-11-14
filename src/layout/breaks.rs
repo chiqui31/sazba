@@ -118,18 +118,15 @@ pub(crate) fn paragraphs(spans: &[Span]) -> usize {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::CharStyle;
+    use crate::CharacterStyle;
 
     fn spans(texts: &[&str]) -> Vec<Span> {
-        let font = crate::Font::from_file(
-            format!(
-                "{}/tests/fonts/NotoSans-Regular.ttf",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            0,
-        )
+        let font = crate::Font::from_file(format!(
+            "{}/tests/fonts/NotoSans-Regular.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
         .unwrap();
-        let style = CharStyle::new(&font.default_instance(), 12.0);
+        let style = CharacterStyle::new(font.default_instance(), 12.0);
         texts.iter().map(|t| Span::new(*t, style.clone())).collect()
     }
 

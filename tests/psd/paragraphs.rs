@@ -3,12 +3,15 @@
 
 use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
-use sazba::{Alignment, CharStyle, Document, Layer, ParagraphStyle, PointType};
+use sazba::{Alignment, Canvas, CharacterStyle, Document, Layer, ParagraphStyle, Text};
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
 fn set(text: &str, styles: Vec<ParagraphStyle>) -> super::Written {
-    let t = PointType::new(text, CharStyle::new(&noto(), 20.0), (20.0, 100.0));
-    written(t.with_paragraphs(styles))
+    let t = Text::new(text, CharacterStyle::new(noto(), 20.0));
+    written(Text {
+        paragraphs: styles,
+        ..t
+    })
 }
 
 fn aligned(alignment: Alignment, start_indent: f32, first_line_indent: f32) -> ParagraphStyle {
@@ -34,15 +37,15 @@ fn paragraph_property(w: &super::Written, name: &str, key: &str) -> Vec<Engine> 
 
 #[test]
 fn a_line_is_as_far_below_the_one_before_as_its_largest_leading() {
-    let at = |leading: Option<f32>| CharStyle {
+    let at = |leading: Option<f32>| CharacterStyle {
         leading,
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     };
     let x = one("x", at(None)).bounds;
     let two = one("x\rx", at(Some(50.0))).bounds;
     assert!(near(two[1], x[1]) && near(two[3], x[3] + 50.0), "{two:?}");
     // 30 px against the automatic 24 px of the other span on the line.
-    let mixed = written(PointType::new("x\rx", at(None), (20.0, 100.0)).then("x", at(Some(30.0))));
+    let mixed = written(Text::new("x\rx", at(None)).then("x", at(Some(30.0))));
     assert!(near(mixed.bounds[3], x[3] + 30.0), "{:?}", mixed.bounds);
     // Written as a leading, not automatic, in both places.
     let w = one("x", at(Some(50.0)));
@@ -55,7 +58,7 @@ fn a_line_is_as_far_below_the_one_before_as_its_largest_leading() {
 
 #[test]
 fn automatic_leading_is_the_paragraphs() {
-    let x = one("x", CharStyle::new(&noto(), 20.0)).bounds;
+    let x = one("x", CharacterStyle::new(noto(), 20.0)).bounds;
     let style = ParagraphStyle {
         auto_leading: 2.0,
         ..ParagraphStyle::default()
@@ -70,7 +73,7 @@ fn automatic_leading_is_the_paragraphs() {
 
 #[test]
 fn space_before_and_after_separate_paragraphs_only() {
-    let x = one("x", CharStyle::new(&noto(), 20.0)).bounds;
+    let x = one("x", CharacterStyle::new(noto(), 20.0)).bounds;
     // The first paragraph's space before isn't added: it has no paragraph above it. The soft
     // return's line is in the same paragraph: no space.
     let first = ParagraphStyle {
@@ -236,27 +239,27 @@ fn paragraph_styles_outside_photoshops_ranges_are_refused() {
             ..base.clone()
         },
     ];
-    let mut doc = Document::new(100, 100).unwrap();
-    let t = || PointType::new("a\rb", CharStyle::new(&noto(), 20.0), (0.0, 50.0));
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+    let t = |paragraphs: Vec<ParagraphStyle>| Text {
+        paragraphs,
+        ..Text::new("a\rb", CharacterStyle::new(noto(), 20.0))
+    };
     for style in bad {
-        let e = doc.add(Layer::point_type(t().with_paragraphs(vec![style])));
+        let e = doc.add(Layer::text(t(vec![style]), (0.0, 50.0)));
         assert!(e.is_err());
     }
     // More styles than paragraphs.
     let three = vec![base.clone(), base.clone(), base.clone()];
-    assert!(
-        doc.add(Layer::point_type(t().with_paragraphs(three)))
-            .is_err()
-    );
-    let leading = CharStyle {
+    assert!(doc.add(Layer::text(t(three), (0.0, 50.0))).is_err());
+    let leading = CharacterStyle {
         leading: Some(0.0),
-        ..CharStyle::new(&noto(), 20.0)
+        ..CharacterStyle::new(noto(), 20.0)
     };
     assert!(
-        doc.add(Layer::point_type(PointType::new("a", leading, (0.0, 50.0))))
+        doc.add(Layer::text(Text::new("a", leading), (0.0, 50.0)))
             .is_err()
     );
-    assert!(doc.layers().is_empty());
+    assert!(doc.names().is_empty());
     // Photoshop's limits themselves are fine.
     let edge = ParagraphStyle {
         start_indent: -1296.0,
@@ -267,6 +270,6 @@ fn paragraph_styles_outside_photoshops_ranges_are_refused() {
         glyph_scaling: [0.5, 2.0, 2.0],
         ..base.clone()
     };
-    doc.add(Layer::point_type(t().with_paragraphs(vec![base, edge])))
+    doc.add(Layer::text(t(vec![base, edge]), (0.0, 50.0)))
         .unwrap();
 }

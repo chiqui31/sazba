@@ -1,21 +1,21 @@
 //! Type layers: their pixels, `TySh` block and EngineData.
 
 use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
-use super::{plane, solid};
-use sazba::{CharStyle, Document, Font, Instance, Language, Layer, PointType, render, shape};
+use super::{layer_image, saved, solid};
+use sazba::{Canvas, CharacterStyle, Document, Font, Instance, Layer, Text, Unit};
 
 fn instance(name: &str) -> Instance {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
-    Font::from_file(path, 0).unwrap().default_instance()
+    Instance::from(&Font::from_file(path).unwrap())
 }
 
 /// A document of `layers` on a 400 × 120 canvas, written and read back.
 fn written(layers: Vec<Layer>) -> Psd {
-    let mut doc = Document::new(400, 120).unwrap();
+    let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
     for layer in layers {
         doc.add(layer).unwrap();
     }
-    read(&doc.to_psd().unwrap())
+    read(&saved(&doc, false).unwrap())
 }
 
 /// Layer `i`'s `TySh` block, and its EngineData.
@@ -39,50 +39,37 @@ fn rect(v: Option<&Value>) -> [f64; 4] {
     })
 }
 
-/// Point type of `text` in `font` at `size`, from `origin`, in black.
-fn point(text: &str, font: &Instance, size: f32, origin: (f32, f32)) -> PointType {
-    PointType::new(text, CharStyle::new(font, size), origin)
+/// `text` in `font` at `size`, in black.
+fn point(text: &str, font: &Instance, size: f32) -> Text {
+    Text::new(text, CharacterStyle::new(font, size))
 }
 
 fn noto() -> Instance {
     instance("NotoSans-Regular.ttf")
 }
 
-fn red_hamburg() -> PointType {
-    let style = CharStyle {
+fn red_hamburg() -> Text {
+    let style = CharacterStyle {
         color: [200, 30, 40],
-        ..CharStyle::new(&noto(), 48.0)
+        ..CharacterStyle::new(noto(), 48.0)
     };
-    PointType::new("Hamburg", style, (20.5, 70.0))
+    Text::new("Hamburg", style)
 }
 
 #[test]
 fn point_type_is_its_rendered_pixels_and_a_tysh_block() {
     let t = red_hamburg();
-    let psd = written(vec![Layer::point_type(t.clone())]);
+    let psd = written(vec![Layer::text(t.clone(), (20.5, 70.0))]);
     let layer = &psd.layers[0];
     assert_eq!(layer.name, "Hamburg");
     let keys: Vec<&str> = layer.blocks.iter().map(|(k, _)| k.as_str()).collect();
     assert_eq!(keys, ["luni", "lyid", "TySh"]);
-    // The pixels are the type rendered at its origin, in its color.
-    let glyphs = shape(
-        &noto(),
-        "Hamburg",
-        &[] as &[(&str, u32)],
-        Language::EnglishUsa,
-    )
-    .unwrap();
-    let image = render(&noto(), &glyphs, 48.0, (20.5, 70.0))
-        .unwrap()
-        .filled([200, 30, 40]);
-    let (l, top) = (image.left, image.top);
-    assert_eq!(
-        layer.bounds,
-        [top, l, top + image.height as i32, l + image.width as i32]
-    );
-    for ((id, pixels), c) in layer.channels.iter().zip([3, 0, 1, 2]) {
-        assert_eq!(pixels.as_ref(), Some(&plane(&image, c)), "channel {id}");
-    }
+    // The pixels are the type in its color, as opaque as it covers each pixel, around the
+    // origin: from the H's stem to the g's tail.
+    let (image, l, top) = layer_image(layer);
+    assert!(image.pixels().chunks(4).all(|p| p[..3] == [200, 30, 40]));
+    assert!(image.pixels().chunks(4).any(|p| p[3] == 255));
+    assert!(l > 20 && top < 70 - 30 && top + image.height() as i32 > 70);
 
     let (tysh, _) = type_of(&psd, 0);
     // The transform moves text space to the origin.
@@ -121,34 +108,29 @@ fn point_type_is_its_rendered_pixels_and_a_tysh_block() {
 #[test]
 fn the_text_box_runs_from_the_em_box_top_to_the_bounding_box_bottom() {
     let t = red_hamburg();
-    let (tysh, _) = type_of(&written(vec![Layer::point_type(t.clone())]), 0);
+    let psd = written(vec![Layer::text(t, (20.5, 70.0))]);
+    let (tysh, _) = type_of(&psd, 0);
     let metrics = noto().metrics();
-    let glyphs = shape(
-        &noto(),
-        "Hamburg",
-        &[] as &[(&str, u32)],
-        Language::EnglishUsa,
-    )
-    .unwrap();
-    let advance: f32 = glyphs.iter().map(|g| g.advance).sum::<f32>() * 48.0;
+    let advance = super::advance("Hamburg", 48.0);
     let [l, top, r, b] = rect(tysh.text.get("bounds"));
-    let near = |a: f64, b: f32| (a - f64::from(b)).abs() < 1e-3;
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-3;
     assert!(l == 0.0 && near(r, advance), "{l} {r} vs {advance}");
-    assert!(near(top, -metrics.em_box_top * 48.0) && near(b, metrics.bbox_bottom * 48.0));
-    // The ink is inside it, in text space: the mask's box moved back by the origin.
+    let em = |v: f32| f64::from(v) * 48.0;
+    assert!(near(top, -em(metrics.em_box_top)) && near(b, em(metrics.bbox_bottom)));
+    // The ink is inside it, in text space: the layer's pixels moved back by the origin.
     let [il, it, ir, ib] = rect(tysh.text.get("boundingBox"));
     assert!(
         il > l && it > top && ir < r && ib <= b,
         "{il} {it} {ir} {ib}"
     );
-    let mask = render(&noto(), &glyphs, 48.0, (20.5, 70.0)).unwrap();
-    assert_eq!((il + 20.5).floor() as i32, mask.left);
-    assert_eq!((it + 70.0).floor() as i32, mask.top);
+    let [layer_top, layer_left, ..] = psd.layers[0].bounds;
+    assert_eq!((il + 20.5).floor() as i32, layer_left);
+    assert_eq!((it + 70.0).floor() as i32, layer_top);
 }
 
 #[test]
 fn engine_data_holds_the_text_font_size_and_color() {
-    let (_, e) = type_of(&written(vec![Layer::point_type(red_hamburg())]), 0);
+    let (_, e) = type_of(&written(vec![Layer::text(red_hamburg(), (20.5, 70.0))]), 0);
     assert_eq!(
         e.at("EngineDict/Editor/Text"),
         &Engine::String("Hamburg\r".into())
@@ -193,10 +175,61 @@ fn engine_data_holds_the_text_font_size_and_color() {
 }
 
 #[test]
+fn type_measured_in_points_is_written_in_pixels_at_the_resolution() {
+    // 12 points at 300 ppi are 50 pixels, as Photoshop stores them; 1.5 points 6.25.
+    let points = Canvas {
+        ppi: 300.0,
+        type_unit: Unit::Points,
+        ..Canvas::new(400, 120)
+    };
+    let style = |size: f32, baseline_shift: f32| CharacterStyle {
+        baseline_shift,
+        ..CharacterStyle::new(noto(), size)
+    };
+    let write = |canvas: Canvas, style: CharacterStyle| {
+        let mut doc = Document::new(canvas).unwrap();
+        doc.add(Layer::text(Text::new("Hamburg", style), (20.0, 70.0)))
+            .unwrap();
+        read(&saved(&doc, false).unwrap())
+    };
+    let psd = write(points, style(12.0, 1.5));
+    assert_eq!(psd.resources[0].1[..4], (300u32 << 16).to_be_bytes());
+    let (_, e) = type_of(&psd, 0);
+    let sheet = e.at("EngineDict/StyleRun/RunArray/0/StyleSheet/StyleSheetData");
+    assert_eq!(sheet.at("FontSize"), &Engine::Real(50.0));
+    assert_eq!(sheet.at("BaselineShift"), &Engine::Real(6.25));
+    // Drawn as the same type given in pixels.
+    let pixels = write(Canvas::new(400, 120), style(50.0, 6.25));
+    assert_eq!(psd.layers[0].channels, pixels.layers[0].channels);
+
+    // Photoshop's ranges are in points whatever the unit: 1296 points, 5400 pixels at 300 ppi.
+    let size = |canvas: Canvas, size: f32| {
+        let t = Text::new("a", CharacterStyle::new(noto(), size));
+        Document::new(canvas)
+            .unwrap()
+            .add(Layer::text(t, (0.0, 0.0)))
+    };
+    let e = size(points, 1296.5).unwrap_err().to_string();
+    assert!(e.contains("0.01 to 1296 points, not 1296.5"), "{e}");
+    let e = size(Canvas::new(100, 100), 1296.5).unwrap_err().to_string();
+    assert!(e.contains("0.01 to 1296 pixels, not 1296.5"), "{e}");
+    let at_300 = Canvas {
+        ppi: 300.0,
+        ..Canvas::new(100, 100)
+    };
+    size(at_300, 1296.5).unwrap();
+    let e = size(at_300, 5401.0).unwrap_err().to_string();
+    assert!(
+        e.contains("0.04 to 5400 pixels at 300 ppi, not 5401"),
+        "{e}"
+    );
+}
+
+#[test]
 fn fonts_are_listed_with_their_outlines_and_script() {
     let font_of = |font: &str, text: &str| {
-        let t = point(text, &instance(font), 30.0, (10.0, 60.0));
-        let (_, e) = type_of(&written(vec![Layer::point_type(t)]), 0);
+        let t = point(text, &instance(font), 30.0);
+        let (_, e) = type_of(&written(vec![Layer::text(t, (10.0, 60.0))]), 0);
         e.at("ResourceDict/FontSet/0").clone()
     };
     let cff = font_of("CffSans-Subset.otf", "AV");
@@ -208,8 +241,8 @@ fn fonts_are_listed_with_their_outlines_and_script() {
 #[test]
 fn text_with_parentheses_and_backslashes_survives_engine_data() {
     let text = "a(b)c\\d \u{5C00}";
-    let t = point(text, &instance("NotoSans-Regular.ttf"), 20.0, (10.0, 60.0));
-    let (tysh, e) = type_of(&written(vec![Layer::point_type(t)]), 0);
+    let t = point(text, &instance("NotoSans-Regular.ttf"), 20.0);
+    let (tysh, e) = type_of(&written(vec![Layer::text(t, (10.0, 60.0))]), 0);
     assert_eq!(
         e.at("EngineDict/Editor/Text"),
         &Engine::String(format!("{text}\r"))
@@ -224,9 +257,9 @@ fn text_with_parentheses_and_backslashes_survives_engine_data() {
 fn type_layers_are_numbered_and_mixed_with_raster_layers() {
     let font = instance("NotoSans-Regular.ttf");
     let psd = written(vec![
-        Layer::point_type(point("one", &font, 20.0, (10.0, 40.0))),
-        Layer::new("paper", solid(0, 0, 400, 120, [255, 255, 255, 255])),
-        Layer::point_type(point("two", &font, 20.0, (10.0, 90.0))),
+        Layer::text(point("one", &font, 20.0), (10.0, 40.0)),
+        Layer::image(solid(400, 120, [255, 255, 255, 255]), (0.0, 0.0)),
+        Layer::text(point("two", &font, 20.0), (10.0, 90.0)),
     ]);
     assert!(psd.layers[1].block("TySh").is_none());
     for (layer, index) in [(0, 0), (2, 1)] {
@@ -238,63 +271,51 @@ fn type_layers_are_numbered_and_mixed_with_raster_layers() {
 #[test]
 fn point_type_outside_photoshops_ranges_is_refused() {
     let font = instance("NotoSans-Regular.ttf");
-    let variable = Font::from_file(
-        format!(
-            "{}/tests/fonts/NotoSans-Variable.ttf",
-            env!("CARGO_MANIFEST_DIR")
-        ),
-        0,
-    )
-    .unwrap();
-    let bold = variable.instance(&[("wght", 700.0)]);
     let bad = [
-        point("tiny", &font, 0.0, (0.0, 0.0)),
-        point("huge", &font, 1296.5, (0.0, 0.0)),
-        point("nan", &font, f32::NAN, (0.0, 0.0)),
-        point("nowhere", &font, 20.0, (f32::INFINITY, 0.0)),
-        point("bold", &bold, 20.0, (0.0, 0.0)),
+        (point("tiny", &font, 0.0), 0.0),
+        (point("huge", &font, 1296.5), 0.0),
+        (point("nan", &font, f32::NAN), 0.0),
+        (point("nowhere", &font, 20.0), f32::INFINITY),
     ];
-    let mut doc = Document::new(100, 100).unwrap();
-    for t in bad {
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+    for (t, x) in bad {
         let text = t.text();
-        let e = doc.add(Layer::point_type(t)).unwrap_err().to_string();
+        let e = doc.add(Layer::text(t, (x, 0.0))).unwrap_err().to_string();
         assert!(e.contains(&format!("{text:?}")), "{e}");
     }
-    assert!(doc.layers().is_empty());
-    // A variable font at its default location is fine.
-    let regular = point("regular", &variable.default_instance(), 20.0, (0.0, 50.0));
-    doc.add(Layer::point_type(regular)).unwrap();
+    assert!(doc.names().is_empty());
 }
 
 #[test]
 fn type_is_merged_with_the_text_gamma() {
     // White type on black: its edges come out lighter than a plain mix would make them.
     let font = instance("NotoSans-Regular.ttf");
-    let white = CharStyle {
+    let white = CharacterStyle {
         color: [255, 255, 255],
-        ..CharStyle::new(&font, 40.0)
+        ..CharacterStyle::new(&font, 40.0)
     };
-    let t = PointType::new("o", white, (10.0, 60.0));
-    let mut doc = Document::new(60, 80).unwrap();
-    doc.add(Layer::new("black", solid(0, 0, 60, 80, [0, 0, 0, 255])))
+    let t = Text::new("o", white);
+    // The type's coverage: its layer's alpha.
+    let alone = written(vec![Layer::text(t.clone(), (10.0, 60.0))]);
+    let (coverage, left, top) = layer_image(&alone.layers[0]);
+    let mut doc = Document::new(Canvas::new(60, 80)).unwrap();
+    doc.add(Layer::image(solid(60, 80, [0, 0, 0, 255]), (0.0, 0.0)))
         .unwrap();
-    doc.add(Layer::point_type(t.clone())).unwrap();
+    doc.add(Layer::text(t, (10.0, 60.0))).unwrap();
     let merged = doc.composite().unwrap();
-    let glyphs = shape(&font, "o", &[] as &[(&str, u32)], Language::EnglishUsa).unwrap();
-    let mask = render(&font, &glyphs, 40.0, (10.0, 60.0)).unwrap();
     let mut lighter = 0;
-    for y in 0..mask.height as i32 {
-        for x in 0..mask.width as i32 {
-            let (cx, cy) = (mask.left + x, mask.top + y);
-            let coverage = mask.at(cx, cy);
+    for y in 0..coverage.height() as i32 {
+        for x in 0..coverage.width() as i32 {
+            let (cx, cy) = (left + x, top + y);
+            let coverage = coverage.pixels()[((y * coverage.width() as i32 + x) * 4 + 3) as usize];
             let i = ((cy * 60 + cx) * 4) as usize;
             if coverage > 20 && coverage < 235 {
                 assert!(
-                    merged.pixels[i] >= coverage,
+                    merged.pixels()[i] >= coverage,
                     "{} at {coverage}",
-                    merged.pixels[i]
+                    merged.pixels()[i]
                 );
-                lighter += usize::from(merged.pixels[i] > coverage + 5);
+                lighter += usize::from(merged.pixels()[i] > coverage + 5);
             }
         }
     }

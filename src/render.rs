@@ -1,7 +1,7 @@
-//! Rendering: a shaped line of glyphs to a coverage mask, the share of each pixel its ink covers.
+//! Rendering: glyph outlines to pixels, each pixel as opaque as the share of it the ink covers.
 //!
 //! Each glyph's outline is drawn at the type size without hinting, at the exact (fractional)
-//! position shaping gives it: nothing is rounded to the pixel grid before the pixels themselves
+//! position layout gives it: nothing is rounded to the pixel grid before the pixels themselves
 //! (Photoshop's Smooth anti-aliasing).
 
 use skrifa::instance::{LocationRef, Size};
@@ -11,132 +11,65 @@ use skrifa::{GlyphId, MetadataProvider};
 use crate::curves::Path;
 mod raster;
 
-use crate::{Error, Glyph, Instance, Result};
+use crate::{Error, Instance, Result};
 use raster::Area;
 
-/// The largest mask rendered, in pixels: 64 megapixels, a safety limit against absurd sizes.
+/// The largest image rendered, in pixels: 64 megapixels, a safety limit against absurd sizes.
 const MAX_PIXELS: u64 = 64 << 20;
 
-/// The farthest from the origin a mask may reach, in pixels, so its position fits an `i32`.
+/// The farthest from the origin an image may reach, in pixels, so its position fits an `i32`.
 const MAX_REACH: f64 = (1 << 30) as f64;
 
-/// How much of each pixel of a box the ink covers: the box at (`left`, `top`) in pixels, x
-/// rightward and y downward, `width` × `height` pixels, and per pixel row by row from the top, 0
-/// (none) to 255 (all).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mask {
-    /// The box's left edge.
-    pub left: i32,
-    /// The box's top edge.
-    pub top: i32,
-    /// The box's width.
-    pub width: u32,
-    /// The box's height.
-    pub height: u32,
-    /// The coverage, `width × height` values.
-    pub coverage: Vec<u8>,
-}
-
-impl Mask {
-    /// The coverage of the pixel whose top left corner is at (`x`, `y`): 0 outside the box.
-    pub fn at(&self, x: i32, y: i32) -> u8 {
-        let (Ok(col), Ok(row)) = (
-            u32::try_from(i64::from(x) - i64::from(self.left)),
-            u32::try_from(i64::from(y) - i64::from(self.top)),
-        ) else {
-            return 0;
-        };
-        if col >= self.width || row >= self.height {
-            return 0;
-        }
-        let i = u64::from(row) * u64::from(self.width) + u64::from(col);
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| self.coverage.get(i).copied())
-            .unwrap_or(0)
-    }
-}
-
-impl Mask {
-    /// The ink in one color: each pixel `color` (RGB), as opaque as the mask covers it.
-    pub fn filled(&self, color: [u8; 3]) -> Image {
-        let [r, g, b] = color;
-        Image {
-            left: self.left,
-            top: self.top,
-            width: self.width,
-            height: self.height,
-            pixels: self.coverage.iter().flat_map(|&a| [r, g, b, a]).collect(),
-        }
-    }
-}
-
-/// An RGBA image at a position: the box at (`left`, `top`) in pixels, x rightward and y downward,
-/// `width` × `height` pixels, and per pixel row by row from the top, red, green, blue and alpha,
-/// 0 to 255 each. The color isn't multiplied by the alpha ("straight" alpha).
+/// An RGBA image: `width` × `height` pixels and, per pixel row by row from the top, red, green,
+/// blue and alpha, 0 to 255 each. The color isn't multiplied by the alpha ("straight" alpha).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Image {
-    /// The box's left edge.
-    pub left: i32,
-    /// The box's top edge.
-    pub top: i32,
-    /// The box's width.
-    pub width: u32,
-    /// The box's height.
-    pub height: u32,
-    /// The pixels, `4 × width × height` values.
-    pub pixels: Vec<u8>,
+    /// Where the image is on the canvas once placed: 0 until then.
+    pub(crate) left: i32,
+    pub(crate) top: i32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>,
 }
 
-/// Renders `glyphs`, shaped with `instance`, as one line of type `size` pixels high (one em):
-/// the pen starts at `origin`, on the baseline, and moves right by each glyph's advance.
-///
-/// The mask is the smallest box of whole pixels holding the ink; empty, 0 × 0 at (0, 0), when
-/// there is none (spaces only, or no glyphs).
-///
-/// Fails when `size` or `origin` isn't a finite number, `size` isn't positive, the mask would be
-/// over 64 megapixels or reach more than 2³⁰ pixels from (0, 0), or a glyph's outline is damaged.
-pub fn render(
-    instance: &Instance,
-    glyphs: &[Glyph],
-    size: f32,
-    origin: (f32, f32),
-) -> Result<Mask> {
-    if !(size.is_finite() && size > 0.0) {
-        return Err(Error::Invalid(format!(
-            "the type size must be a positive number of pixels, not {size}"
-        )));
-    }
-    if !(origin.0.is_finite() && origin.1.is_finite()) {
-        return Err(Error::Invalid(format!(
-            "the origin must be finite, not {origin:?}"
-        )));
-    }
-    let px = f64::from(size);
-    let mut paths = Vec::new();
-    let mut pen = f64::from(origin.0);
-    for glyph in glyphs {
-        let x = pen + f64::from(glyph.x_offset) * px;
-        let y = f64::from(origin.1) - f64::from(glyph.y_offset) * px;
-        pen += f64::from(glyph.advance) * px;
-        paths.extend(outline(instance, glyph.id, size, (x, y), (1.0, 1.0), 0.0)?);
-    }
-    let Some(b) = pixel_box(&paths)? else {
-        return Ok(Mask {
+impl Image {
+    /// An image of `width` × `height` pixels from `pixels`, RGBA row by row from the top. Fails
+    /// when there aren't `4 × width × height` values.
+    pub fn new(width: u32, height: u32, pixels: Vec<u8>) -> Result<Image> {
+        if usize::try_from(u64::from(width) * u64::from(height) * 4).ok() != Some(pixels.len()) {
+            return Err(Error::Invalid(format!(
+                "{} values for a {width} × {height} image, not 4 per pixel",
+                pixels.len()
+            )));
+        }
+        Ok(Image {
             left: 0,
             top: 0,
-            width: 0,
-            height: 0,
-            coverage: Vec::new(),
-        });
-    };
-    Ok(Mask {
-        left: b.left as i32,
-        top: b.top as i32,
-        width: b.width as u32,
-        height: b.height as u32,
-        coverage: cover(&paths, &b)?,
-    })
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    /// The width, in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// The height, in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// The pixels: RGBA, row by row from the top.
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
+    }
+
+    /// The image's pixels, taken out of it.
+    pub fn into_pixels(self) -> Vec<u8> {
+        self.pixels
+    }
 }
 
 /// Glyph `id`'s outline at `size` pixels to the em, its origin at `at` on the canvas (y down),
@@ -181,15 +114,15 @@ pub(crate) fn ink(paths: &[Path]) -> Option<[f64; 4]> {
     })
 }
 
-/// Paints each group of outlines in its color, the later ones over the earlier:
-/// an image of the smallest box of whole pixels holding the ink, empty without ink.
-/// Fails as [`render`] does on a box too large.
+/// Paints each group of outlines in its color, the later ones over the earlier: an image of the
+/// smallest box of whole pixels holding the ink, empty without ink. Fails when the box reaches
+/// more than 2³⁰ pixels from (0, 0) or is over 64 megapixels.
 pub(crate) fn paint(groups: &[([u8; 3], Vec<Path>)]) -> Result<Image> {
     let all: Vec<Path> = groups.iter().flat_map(|(_, p)| p.iter().cloned()).collect();
     let Some(b) = pixel_box(&all)? else {
         return Ok(Image::default());
     };
-    // Transparent pixels keep the first color, as a mask filled in one color has it.
+    // Transparent pixels take the first color, so that one color fills the whole image.
     let [r, g, bl] = groups.first().map_or([0; 3], |(c, _)| *c);
     let len = b.width * b.height;
     let mut pixels = Vec::new();
@@ -267,7 +200,7 @@ fn pixel_box(paths: &[Path]) -> Result<Option<PixelBox>> {
 fn cover(paths: &[Path], b: &PixelBox) -> Result<Vec<u8>> {
     let Some(mut area) = Area::new(b.width, b.height) else {
         return Err(Error::Invalid(format!(
-            "not enough memory for a {} × {} mask",
+            "not enough memory for a {} × {} image",
             b.width, b.height
         )));
     };

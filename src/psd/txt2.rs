@@ -17,10 +17,12 @@
 mod defaults;
 
 use super::engine_data::{Value as E, dict, real, reals, write_compact};
+use super::fonts::FontList;
 use super::props::{character, paragraph, txt2_dict};
-use super::text::{FontList, PointType, manual_kerns, paragraph_runs, style_runs, written_text};
+use super::runs::{manual_kerns, paragraph_runs, style_runs, written_text};
 use crate::Result;
 use crate::layout::paragraph_style;
+use crate::text::Text;
 
 /// The `Txt2` version written: Photoshop 2026's.
 const VERSION: i64 = 14;
@@ -30,7 +32,7 @@ const NORMAL: &str = "Normal RGB";
 
 /// The `Txt2` block of a document's type layers, in the order of their `TextIndex`, padded with
 /// spaces to a multiple of 4 bytes. `None` without type layers.
-pub(super) fn txt2(texts: &[&PointType]) -> Result<Option<Vec<u8>>> {
+pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
     if texts.is_empty() {
         return Ok(None);
     }
@@ -54,6 +56,9 @@ pub(super) fn txt2(texts: &[&PointType]) -> Result<Option<Vec<u8>>> {
             entry.push(("2", E::Int(i64::from(f.truetype))));
             if f.synthetic != 0 {
                 entry.push(("3", E::Int(f.synthetic)));
+            }
+            if !f.axes.is_empty() {
+                entry.push(("4", E::Array(f.axes.iter().map(|&v| E::Int(v)).collect())));
             }
             if let Some(version) = &f.version {
                 entry.push(("5", E::String(version.clone())));
@@ -132,7 +137,7 @@ pub(super) fn txt2(texts: &[&PointType]) -> Result<Option<Vec<u8>>> {
 /// The text object of `t`, whose frame is number `frame`: the model (the text, and the paragraph,
 /// style and kerning runs over it) and the view (the engine's version and the frame). Its fonts
 /// are added to `fonts`.
-fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
+fn text_object(t: &Text, frame: usize, fonts: &mut FontList) -> Result<E> {
     // Runs count UTF-16 units; a paragraph run per line, as Photoshop writes them.
     let text = written_text(t);
     let run = |properties: E, length: usize| {
@@ -213,7 +218,7 @@ fn text_object(t: &PointType, frame: usize, fonts: &mut FontList) -> Result<E> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::CharStyle;
+    use crate::CharacterStyle;
 
     /// The items of a dictionary.
     fn items(v: E) -> Vec<(&'static str, E)> {
@@ -225,17 +230,14 @@ mod tests {
 
     #[test]
     fn sazbas_normal_style_is_photoshops_default() {
-        let font = crate::Font::from_file(
-            format!(
-                "{}/tests/fonts/NotoSans-Regular.ttf",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            0,
-        )
+        let font = crate::Font::from_file(format!(
+            "{}/tests/fonts/NotoSans-Regular.ttf",
+            env!("CARGO_MANIFEST_DIR")
+        ))
         .unwrap();
-        let normal = CharStyle {
+        let normal = CharacterStyle {
             color: [0, 0, 0],
-            ..CharStyle::new(&font.default_instance(), 12.0)
+            ..CharacterStyle::new(font.default_instance(), 12.0)
         };
         let mut differ = vec![];
         for (ours, defaults) in [

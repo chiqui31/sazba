@@ -89,10 +89,18 @@ const MAX_FONT_BYTES: u64 = 512 << 20;
 const MAX_AXES: u16 = 20;
 
 impl Font {
-    /// Loads face `index` of a font file (0 unless it is a collection).
+    /// Loads a font file: its first face, the only one unless it is a collection.
     ///
     /// Fails when the file can't be read, or as [`Font::from_bytes`] does.
-    pub fn from_file(path: impl AsRef<Path>, index: u32) -> Result<Font> {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Font> {
+        Font::from_collection(path, 0)
+    }
+
+    /// Loads face `index` of a font collection file (see [`Font::faces`]); face 0 of a font that
+    /// isn't a collection.
+    ///
+    /// Fails when the file can't be read, or as [`Font::from_bytes`] does.
+    pub fn from_collection(path: impl AsRef<Path>, index: u32) -> Result<Font> {
         let path = path.as_ref();
         // Checked before the file is read, so a huge file is never read into memory.
         check_size(std::fs::metadata(path)?.len())?;
@@ -100,14 +108,22 @@ impl Font {
         Font::load(data, index, Some(path.to_path_buf()))
     }
 
-    /// Loads face `index` of a font file's bytes (0 unless it is a collection).
+    /// Loads a font file's bytes: its first face, the only one unless it is a collection.
     ///
     /// Fails with the cause when the bytes aren't an OpenType font or are a web font, when the
     /// face doesn't exist, when the font is damaged (truncated, a required table missing or
     /// unreadable) or implausible (over 512 MiB, units per em outside 16 to 16384, more than 20
     /// variation axes), or when a PSD couldn't name it (see [`Font::postscript_name`] and
     /// [`Font::family`]).
-    pub fn from_bytes(data: Vec<u8>, index: u32) -> Result<Font> {
+    pub fn from_bytes(data: Vec<u8>) -> Result<Font> {
+        Font::from_collection_bytes(data, 0)
+    }
+
+    /// Loads face `index` of a font collection file's bytes (see [`Font::faces`]); face 0 of a
+    /// font that isn't a collection.
+    ///
+    /// Fails as [`Font::from_bytes`] does.
+    pub fn from_collection_bytes(data: Vec<u8>, index: u32) -> Result<Font> {
         Font::load(data, index, None)
     }
 

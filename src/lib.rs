@@ -8,6 +8,8 @@ mod font;
 mod layout;
 mod psd;
 mod render;
+mod text;
+mod units;
 
 pub use effects::{
     BlendMode, Contour, ContourPoint, DropShadow, Effect, GlobalLight, GlowTechnique, OuterGlow,
@@ -15,11 +17,13 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharStyle, Glyph, Kerning, Language, ParagraphStyle, Position, Span,
-    ambiguous_return, hard_return, shape, soft_return,
+    Alignment, Caps, CharacterStyle, Kerning, Language, ParagraphStyle, Position, Span,
+    ambiguous_return, hard_return, soft_return,
 };
-pub use psd::{Content, Document, Layer, PointType};
-pub use render::{Image, Mask, render};
+pub use psd::{Canvas, Content, Document, Layer};
+pub use render::Image;
+pub use text::Text;
+pub use units::Unit;
 
 /// All possible errors.
 #[derive(Debug)]

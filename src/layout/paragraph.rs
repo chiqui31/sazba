@@ -2,6 +2,7 @@
 //! panel and its Justification dialog set them.
 
 use super::AUTO_LEADING;
+use crate::units::Units;
 use crate::{Error, Result};
 
 /// Photoshop's range of indents and of the space before and after a paragraph, in points.
@@ -35,24 +36,26 @@ pub enum Alignment {
 }
 
 /// How a paragraph is set: its lines' alignment, indents and spacing.
+///
+/// The indents and the space before and after are in the document's type unit (see
+/// [`Unit`](crate::Unit)), each -1296 to 1296 points.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParagraphStyle {
     /// Where each line sits.
     pub alignment: Alignment,
-    /// How far a paragraph's first line is moved right, in points (left when negative), on top of
-    /// the start indent: -1296 to 1296. Point type moves the first line by it whatever the
-    /// alignment.
+    /// How far a paragraph's first line is moved right (left when negative), on top of the start
+    /// indent. Point type moves the first line by it whatever the alignment.
     pub first_line_indent: f32,
-    /// How far each line is moved right, in points (left when negative): -1296 to 1296. Point
-    /// type moves left-aligned lines only.
+    /// How far each line is moved right (left when negative). Point type moves left-aligned lines
+    /// only.
     pub start_indent: f32,
-    /// How far each line ends before the right edge, in points: -1296 to 1296. Point type moves
-    /// right-aligned lines left by it.
+    /// How far each line ends before the right edge. Point type moves right-aligned lines left by
+    /// it.
     pub end_indent: f32,
-    /// Space added above the paragraph's first line, in points: -1296 to 1296. None is added
-    /// above a document's first paragraph.
+    /// Space added above the paragraph's first line. None is added above a document's first
+    /// paragraph.
     pub space_before: f32,
-    /// Space added below the paragraph's last line, in points: -1296 to 1296.
+    /// Space added below the paragraph's last line.
     pub space_after: f32,
     /// Automatic leading, a fraction of the type size: 0 to 5, 1.2 by default.
     pub auto_leading: f32,
@@ -89,8 +92,8 @@ impl Default for ParagraphStyle {
 
 impl ParagraphStyle {
     /// Checks every setting is in Photoshop's range (see each field), and each spacing's minimum,
-    /// desired and maximum are in that order.
-    pub(crate) fn check(&self) -> Result<()> {
+    /// desired and maximum are in that order, lengths given in `units`.
+    pub(crate) fn check(&self, units: Units) -> Result<()> {
         for (what, v) in [
             ("first line indent", self.first_line_indent),
             ("start indent", self.start_indent),
@@ -98,11 +101,7 @@ impl ParagraphStyle {
             ("space before", self.space_before),
             ("space after", self.space_after),
         ] {
-            if !INDENTS.contains(&v) {
-                return Err(Error::Invalid(format!(
-                    "the {what} must be -1296 to 1296 points, not {v}"
-                )));
-            }
+            units.check(what, v, INDENTS)?;
         }
         if !AUTO_LEADINGS.contains(&self.auto_leading) {
             return Err(Error::Invalid(format!(

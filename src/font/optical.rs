@@ -460,7 +460,7 @@ mod tests {
             "{}/tests/fonts/NotoSans-Regular.ttf",
             env!("CARGO_MANIFEST_DIR")
         );
-        crate::Font::from_file(path, 0).unwrap().default_instance()
+        crate::Font::from_file(path).unwrap().default_instance()
     }
 
     fn glyph(instance: &Instance, c: char) -> u32 {

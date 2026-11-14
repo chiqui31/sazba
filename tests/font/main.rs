@@ -9,15 +9,14 @@ mod instances;
 mod loading;
 mod metrics;
 
-use sazba::Font;
+use sazba::{Font, Instance};
 
 fn path(name: &str) -> String {
     format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
 fn test_font(name: &str) -> Font {
-    Font::from_file(path(name), 0)
-        .unwrap_or_else(|e| panic!("test font {name} can't be loaded: {e}"))
+    Font::from_file(path(name)).unwrap_or_else(|e| panic!("test font {name} can't be loaded: {e}"))
 }
 
 /// Where table `tag`'s record (tag, checksum, offset, length) is in a font file's table directory.
@@ -41,7 +40,7 @@ fn put(data: &mut [u8], at: usize, v: i16) {
 }
 
 fn refusal(data: Vec<u8>) -> String {
-    Font::from_bytes(data, 0).expect_err("refused").to_string()
+    Font::from_bytes(data).expect_err("refused").to_string()
 }
 
 /// The variable test font: Noto Sans, axes `wght` 100–900 and `wdth` 62.5–100.
