@@ -3,7 +3,9 @@
 
 use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
-use sazba::{Alignment, Canvas, CharacterStyle, Document, Layer, ParagraphStyle, Text};
+use sazba::{
+    Alignment, Canvas, CharacterStyle, Direction, Document, Layer, Mojikumi, ParagraphStyle, Text,
+};
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
 fn set(text: &str, styles: Vec<ParagraphStyle>) -> super::Written {
@@ -272,4 +274,59 @@ fn paragraph_styles_outside_photoshops_ranges_are_refused() {
     };
     doc.add(Layer::text(t(vec![base, edge]), (0.0, 50.0)))
         .unwrap();
+}
+
+#[test]
+fn a_mojikumi_set_is_written_as_its_place_among_the_documents_sets() {
+    // Txt2's sets run from Set 4 to Set 1; no set, no key.
+    for (mojikumi, place) in [
+        (Mojikumi::YakumonoZenkaku, Some(0)),
+        (Mojikumi::GyomatsuYakumonoZenkaku, Some(1)),
+        (Mojikumi::GyomatsuYakumonoHankaku, Some(2)),
+        (Mojikumi::YakumonoHankaku, Some(3)),
+        (Mojikumi::None, None),
+    ] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                mojikumi,
+                ..ParagraphStyle::default()
+            }],
+        );
+        let properties = w.model.at("5/0/0/0/0/5");
+        let Engine::Dict(keys) = properties else {
+            panic!("{properties:?}");
+        };
+        let written = keys.iter().find(|(k, _)| k == "28").map(|(_, v)| v);
+        assert_eq!(written, place.map(Engine::Int).as_ref(), "{mojikumi:?}");
+    }
+}
+
+#[test]
+fn a_right_to_left_paragraphs_alignment_is_written_from_its_start() {
+    // Photoshop's alignment numbers are logical: 0 the start, 1 the end.
+    for (direction, alignment, number) in [
+        (Direction::LeftToRight, Alignment::Left, 0),
+        (Direction::LeftToRight, Alignment::Right, 1),
+        (Direction::RightToLeft, Alignment::Left, 1),
+        (Direction::RightToLeft, Alignment::Right, 0),
+        (Direction::RightToLeft, Alignment::Center, 2),
+    ] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                alignment,
+                direction,
+                ..ParagraphStyle::default()
+            }],
+        );
+        let justification = paragraph_property(&w, "Justification", "0");
+        assert_eq!(
+            justification,
+            [Engine::Int(number)],
+            "{direction:?} {alignment:?}"
+        );
+        let rtl = i64::from(direction == Direction::RightToLeft);
+        assert_eq!(w.model.at("5/0/0/0/0/5/33"), &Engine::Int(rtl));
+    }
 }

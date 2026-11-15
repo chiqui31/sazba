@@ -12,6 +12,7 @@ categories = ["rendering", "text-processing", "graphics"]
 [dependencies]
 harfrust = "0.14"
 skrifa = "0.48"
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -6,7 +6,10 @@
 //! wrapper), it has a row for each.
 
 use super::engine_data::{Value as E, dict, real, reals};
-use crate::{Alignment, Caps, CharacterStyle, Kerning, Language, ParagraphStyle, Position};
+use crate::{
+    Alignment, Caps, CharacterStyle, Direction, Kerning, Language, Mojikumi, ParagraphStyle,
+    Position,
+};
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
 pub(super) struct Prop {
@@ -79,8 +82,14 @@ fn reals32(vs: &[f32]) -> E {
 /// one, by mode (0 manual, 1 metrics, 2 optical), and the manual amounts in runs of their own.
 /// EngineData keeps a manual kern on the pair's second character: `kerned` is the manual kerning
 /// of the pair the run's first character ends, `None` when that pair is kerned automatically.
-/// EngineData has no optical kerning: it reads as automatic.
-pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) -> Vec<Prop> {
+/// EngineData has no optical kerning: it reads as automatic. The character alignment's number
+/// depends on whether the type is `vertical`.
+pub(super) fn character(
+    font: i64,
+    style: &CharacterStyle,
+    kerned: Option<i64>,
+    vertical: bool,
+) -> Vec<Prop> {
     let [r, g, b] = style.color.map(|c| f64::from(c) / 255.0);
     let argb = |values: [f64; 4]| reals(&values);
     let paint = |values: [f64; 4]| dict([("Type", E::Int(1)), ("Values", argb(values))]);
@@ -149,15 +158,29 @@ pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) 
         ),
         // The figure style: 2 for proportional oldstyle figures, 0 for the font's own.
         txt2("30", E::Int(if style.oldstyle_figures { 2 } else { 0 })),
-        // In vertical type, 1 upright (Standard Vertical Roman Alignment), 2 turned; written for
-        // horizontal type too, as Photoshop does, so that the orientation can be switched there.
+        // Proportional metrics (`palt`, `vpal`) and kana (`hkna`, `vkna`).
+        txt2("31", E::Bool(style.proportional_metrics)),
+        txt2("32", E::Bool(style.kana)),
+        // In vertical type, 1 upright (Standard Vertical Roman Alignment), 2 turned, 3 Tate-Chu-
+        // Yoko; written for horizontal type too, as Photoshop does, so that the orientation can
+        // be switched there.
         both(
             "BaselineDirection",
             "35",
-            E::Int(if style.standard_vertical_roman { 1 } else { 2 }),
+            E::Int(if style.tate_chu_yoko {
+                3
+            } else if style.standard_vertical_roman {
+                1
+            } else {
+                2
+            }),
         ),
-        both("Tsume", "36", real(0.0)),
-        both("StyleRunAlignment", "37", E::Int(2)),
+        both("Tsume", "36", real32(style.tsume)),
+        both(
+            "StyleRunAlignment",
+            "37",
+            E::Int(style.alignment.number(vertical)),
+        ),
         // EngineData keeps 0 for Japanese and Korean, as Photoshop writes it.
         engine(
             "Language",
@@ -167,6 +190,7 @@ pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) 
             }),
         ),
         txt2("38", E::Int(style.language.number())),
+        txt2("39", E::Int(style.japanese_forms.feature().1)),
         both("NoBreak", "52", E::Bool(false)),
         engine("FillColor", paint([1.0, r, g, b])),
         txt2("53", simple_paint([1.0, r, g, b])),
@@ -190,13 +214,14 @@ pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) 
 /// and spacing value is written: a reader takes a missing one as 0 (no word spacing to justify
 /// with).
 pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
-    // 0 left, 1 right, 2 center.
-    let justification = match style.alignment {
-        Alignment::Left => 0,
-        Alignment::Right => 1,
-        Alignment::Center => 2,
+    // 0 the paragraph's start, 1 its end, 2 center: in a right-to-left paragraph, 0 is right.
+    let rtl = style.direction == Direction::RightToLeft;
+    let justification = match (style.alignment, rtl) {
+        (Alignment::Left, false) | (Alignment::Right, true) => 0,
+        (Alignment::Right, false) | (Alignment::Left, true) => 1,
+        (Alignment::Center, _) => 2,
     };
-    vec![
+    let mut props = vec![
         both("Justification", "0", E::Int(justification)),
         both("FirstLineIndent", "1", real32(style.first_line_indent)),
         both("StartIndent", "2", real32(style.start_indent)),
@@ -219,10 +244,25 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         engine("Burasagari", E::Bool(false)),
         txt2("24", E::Int(0)),
         both("KinsokuOrder", "25", E::Int(0)),
+    ];
+    // The mojikumi set: its place in the document's sets (`Txt2` resources `/3`), none when
+    // missing.
+    let mojikumi = match style.mojikumi {
+        Mojikumi::None => None,
+        Mojikumi::YakumonoZenkaku => Some(0),
+        Mojikumi::GyomatsuYakumonoZenkaku => Some(1),
+        Mojikumi::GyomatsuYakumonoHankaku => Some(2),
+        Mojikumi::YakumonoHankaku => Some(3),
+    };
+    props.extend(mojikumi.map(|set| txt2("28", E::Int(set))));
+    props.extend([
         both("EveryLineComposer", "29", E::Bool(false)),
         // The layout: World-Ready, which shapes every script (Arabic included).
+        // 0 left to right, 1 right to left.
+        txt2("33", E::Int(i64::from(rtl))),
         txt2("35", E::Int(1)),
-    ]
+    ]);
+    props
 }
 
 #[cfg(test)]
@@ -238,7 +278,12 @@ mod tests {
         ))
         .unwrap();
         for props in [
-            character(0, &CharacterStyle::new(font.default_instance(), 12.0), None),
+            character(
+                0,
+                &CharacterStyle::new(font.default_instance(), 12.0),
+                None,
+                false,
+            ),
             paragraph(&ParagraphStyle::default()),
         ] {
             let mut names = std::collections::HashSet::new();

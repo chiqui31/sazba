@@ -1,5 +1,6 @@
 //! Character styles: how a span of text is set, as Photoshop's Character panel sets it.
 
+use super::CharacterAlignment;
 use crate::units::Units;
 use crate::{Error, Instance, Language, Result};
 
@@ -58,10 +59,13 @@ pub enum Kerning {
     Metrics,
     /// Spacing measured from the outlines of the pair's glyphs, in place of the font's pairs. A
     /// pair is measured only when both glyphs have ink, are in the same font at the same size, and
-    /// are set left to right; any other pair is set as its glyphs' advances do.
+    /// are set left to right; any other pair is set as its glyphs' advances do. Lines leave out
+    /// the proportional widths of Chinese, Japanese and Korean (`palt`); upright characters in a
+    /// column keep full-width cells.
     Optical,
     /// A fixed amount, in 1/1000 em of the first character's size, in place of the font's pairs:
-    /// -1000 to 10,000. 0 sets each pair as its glyphs' advances do.
+    /// -1000 to 10,000. 0 sets each pair as its glyphs' advances do. A non-zero amount also sets
+    /// the pair's second character without the font's proportional widths (`palt`, `vpal`).
     Manual(i32),
 }
 
@@ -88,6 +92,52 @@ pub enum Caps {
     /// Every letter a capital, with the font's case-sensitive forms and capital spacing
     /// (`case`, `cpsp`).
     AllCaps,
+}
+
+/// Japanese glyph forms (the OpenType panel's Japanese alternates): one OpenType feature each.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JapaneseForms {
+    /// The font's default forms.
+    #[default]
+    Default,
+    /// Traditional forms (`trad`).
+    Traditional,
+    /// Expert forms (`expt`).
+    Expert,
+    /// JIS X 0208-1978 forms (`jp78`).
+    Jis78,
+    /// JIS X 0208-1983 forms (`jp83`).
+    Jis83,
+    /// Half-width forms (`hwid`).
+    HalfWidth,
+    /// Third-width forms (`twid`).
+    ThirdWidth,
+    /// Quarter-width forms (`qwid`).
+    QuarterWidth,
+    /// Full-width forms (`fwid`).
+    FullWidth,
+    /// Proportional-width forms (`pwid`).
+    ProportionalWidth,
+}
+
+impl JapaneseForms {
+    /// The feature, and Photoshop's number for the forms (`JapaneseAlternateFeature`), 0 for
+    /// the default.
+    pub(crate) fn feature(self) -> (Option<&'static str>, i64) {
+        use JapaneseForms as F;
+        match self {
+            F::Default => (None, 0),
+            F::Traditional => (Some("trad"), 1),
+            F::Expert => (Some("expt"), 2),
+            F::Jis78 => (Some("jp78"), 3),
+            F::Jis83 => (Some("jp83"), 4),
+            F::HalfWidth => (Some("hwid"), 5),
+            F::ThirdWidth => (Some("twid"), 6),
+            F::QuarterWidth => (Some("qwid"), 7),
+            F::FullWidth => (Some("fwid"), 8),
+            F::ProportionalWidth => (Some("pwid"), 9),
+        }
+    }
 }
 
 /// How a span of text is set: font, size, color, spacing and the styles Photoshop synthesizes.
@@ -161,6 +211,28 @@ pub struct CharacterStyle {
     /// scripts stand upright, as East Asian text does; off, they turn 90° clockwise. On by
     /// default. Right-to-left and complex scripts turn either way.
     pub standard_vertical_roman: bool,
+    /// Tate-Chu-Yoko: in vertical type, consecutive characters with it are set across the column
+    /// as on a horizontal line, in one upright block centered on the column, one em of the
+    /// largest size tall (its baseline the em box's top below the block's), its tracking kept
+    /// across it. Baseline shift and character alignment move its characters up within it.
+    /// Left-to-right text only: a span with it can't hold right-to-left or complex scripts
+    /// (Arabic, Hebrew, Indic scripts, Thai…). No effect in horizontal type.
+    pub tate_chu_yoko: bool,
+    /// Proportional metrics: the font's proportional widths for Chinese, Japanese and Korean
+    /// (`palt`; upright in a column, `vpal`) whatever the kerning, except on a line with optical
+    /// kerning, which spaces each pair from its outlines. Metrics kerning applies them anyway.
+    pub proportional_metrics: bool,
+    /// The font's kana designed for horizontal type (`hkna`; upright in a column, its vertical
+    /// kana, `vkna`).
+    pub kana: bool,
+    /// Japanese glyph forms.
+    pub japanese_forms: JapaneseForms,
+    /// Tsume: the share of each character's side bearings removed, 0 to 1, in horizontal type.
+    /// Punctuation a mojikumi set spaces keeps its width (see
+    /// [`ParagraphStyle::mojikumi`](crate::ParagraphStyle::mojikumi)).
+    pub tsume: f32,
+    /// Where the text sits across its line when it is smaller than the line's largest.
+    pub alignment: CharacterAlignment,
 }
 
 impl CharacterStyle {
@@ -199,6 +271,12 @@ impl CharacterStyle {
             underline: false,
             strikethrough: false,
             standard_vertical_roman: true,
+            tate_chu_yoko: false,
+            proportional_metrics: false,
+            kana: false,
+            japanese_forms: JapaneseForms::Default,
+            tsume: 0.0,
+            alignment: CharacterAlignment::Default,
         }
     }
 
@@ -234,6 +312,9 @@ impl CharacterStyle {
         if !SCALES.contains(&self.vertical_scale) {
             return bad("vertical scale", &self.vertical_scale, "0 to 10");
         }
+        if !(0.0..=1.0).contains(&self.tsume) {
+            return bad("tsume", &self.tsume, "0 to 1");
+        }
         Ok(())
     }
 
@@ -246,7 +327,10 @@ impl CharacterStyle {
     /// The OpenType features the shaper is given for this style, as Photoshop turns its settings
     /// into features:
     ///
-    /// * the font's kerning (`kern`) and proportional widths (`palt`) with metrics kerning only;
+    /// * the font's kerning (`kern`) with metrics kerning only, and its proportional widths
+    ///   (`palt`) with metrics kerning, or proportional metrics without optical kerning;
+    /// * horizontal kana (`hkna`) and the Japanese forms (`trad`, `expt`, `jp78`, `jp83`, `hwid`,
+    ///   `twid`, `qwid`, `fwid`, `pwid`) as asked;
     /// * `liga` off without ligatures, `calt` off without contextual alternates, and `clig` off
     ///   without either;
     /// * `dlig` and `hlig`, `swsh` and `cswh`, `salt`, `titl`, `ordn`, `frac`, `onum` and `pnum`,
@@ -255,9 +339,19 @@ impl CharacterStyle {
     ///   spacing (`case`, `cpsp`) for all caps.
     pub(crate) fn features(&self) -> Vec<(&'static str, u32)> {
         let mut features = Vec::new();
-        match self.kerning {
-            Kerning::Metrics => features.push(("palt", 1)),
-            Kerning::Optical | Kerning::Manual(_) => features.push(("kern", 0)),
+        if self.kerning != Kerning::Metrics {
+            features.push(("kern", 0));
+        }
+        // Optical kerning spaces each pair from its outlines, the proportional widths left out.
+        let proportional = self.proportional_metrics && self.kerning != Kerning::Optical;
+        if self.kerning == Kerning::Metrics || proportional {
+            features.push(("palt", 1));
+        }
+        if self.kana {
+            features.push(("hkna", 1));
+        }
+        if let (Some(tag), _) = self.japanese_forms.feature() {
+            features.push((tag, 1));
         }
         if !self.ligatures {
             features.push(("liga", 0));

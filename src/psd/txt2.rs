@@ -187,7 +187,15 @@ fn text_object(t: &Text, frame: usize, fonts: &mut FontList) -> Result<E> {
                 dict([
                     ("0", E::String(String::new())),
                     ("5", E::Int(0)),
-                    ("6", txt2_dict(character(font, style, None))),
+                    (
+                        "6",
+                        txt2_dict(character(
+                            font,
+                            style,
+                            None,
+                            t.orientation == Orientation::Vertical,
+                        )),
+                    ),
                 ]),
                 n,
             ))
@@ -240,7 +248,7 @@ mod tests {
         let mut differ = vec![];
         for (ours, defaults) in [
             (
-                txt2_dict(character(3, &normal, None)),
+                txt2_dict(character(3, &normal, None, false)),
                 defaults::character(3),
             ),
             (

@@ -1,7 +1,7 @@
 //! Paragraph styles: how the lines of a paragraph are placed and spaced, as Photoshop's Paragraph
 //! panel and its Justification dialog set them.
 
-use super::AUTO_LEADING;
+use super::{AUTO_LEADING, Mojikumi};
 use crate::units::Units;
 use crate::{Error, Result};
 
@@ -33,6 +33,19 @@ pub enum Alignment {
     Center,
     /// Each line ends at the origin, moved left by the end indent.
     Right,
+}
+
+/// The direction a paragraph's text runs in (the Paragraph panel's direction buttons). Unicode's
+/// bidi algorithm sets each line from it: right-to-left words read right to left, left-to-right
+/// ones (Latin, digits) left to right within them, and trailing spaces go at the paragraph's end.
+/// The alignment stays as it says: left is left either way. Vertical type ignores it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Direction {
+    /// Left to right.
+    #[default]
+    LeftToRight,
+    /// Right to left, for Arabic and Hebrew.
+    RightToLeft,
 }
 
 /// How a paragraph is set: its lines' alignment, indents and spacing.
@@ -69,11 +82,17 @@ pub struct ParagraphStyle {
     /// 0.5 to 2. Characters other than tabs are widened to the desired scale, their advances with
     /// them.
     pub glyph_scaling: [f32; 3],
+    /// How Japanese punctuation is spaced, and the gap between Japanese and Western characters
+    /// (see [`Mojikumi`]); none by default.
+    pub mojikumi: Mojikumi,
+    /// The direction its text runs in; left to right by default.
+    pub direction: Direction,
 }
 
 impl Default for ParagraphStyle {
     /// Photoshop's defaults: left-aligned, no indents or space, 120 % automatic leading, word
-    /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling.
+    /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi set, left to
+    /// right.
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
@@ -86,6 +105,8 @@ impl Default for ParagraphStyle {
             word_spacing: [0.8, 1.0, 1.33],
             letter_spacing: [0.0, 0.0, 0.0],
             glyph_scaling: [1.0, 1.0, 1.0],
+            mojikumi: Mojikumi::None,
+            direction: Direction::LeftToRight,
         }
     }
 }

@@ -17,8 +17,9 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharacterStyle, Kerning, Language, Orientation, ParagraphStyle, Position,
-    Span, ambiguous_return, hard_return, soft_return,
+    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, JapaneseForms, Kerning,
+    Language, Mojikumi, Orientation, ParagraphStyle, Position, Span, ambiguous_return, hard_return,
+    soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer};
 pub use render::{AntiAlias, Image};

@@ -40,28 +40,57 @@ pub(crate) fn shape<S: AsRef<str>>(
     features: &[(S, u32)],
     language: Language,
 ) -> Result<Vec<Glyph>> {
-    shape_in(instance, text, features, language, false)
+    shape_in(instance, text, features, language, Flow::Guessed, &[])
 }
 
-/// Shapes `text` as [`shape`] does, top to bottom when `down`: the shaper then takes the font's
-/// vertical metrics and forms (`vmtx`, `vert`), each glyph's advance runs down the column, and
-/// its offsets move the cell's top center to the glyph's own origin.
+/// The direction text is shaped in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Flow {
+    /// The direction of its first character's script, left to right without one.
+    Guessed,
+    /// Left to right, or right to left: one bidi run's direction.
+    Across { right_to_left: bool },
+    /// Top to bottom: the shaper takes the font's vertical metrics and forms (`vmtx`, `vert`),
+    /// each glyph's advance runs down the column, and its offsets move the cell's top center to
+    /// the glyph's own origin.
+    Down,
+}
+
+/// Shapes `text` as [`shape`] does, in direction `flow`, the characters in byte ranges `fixed`
+/// without the font's proportional widths (`palt`, `vpal`).
 pub(crate) fn shape_in<S: AsRef<str>>(
     instance: &Instance,
     text: &str,
     features: &[(S, u32)],
     language: Language,
-    down: bool,
+    flow: Flow,
+    fixed: &[std::ops::Range<usize>],
 ) -> Result<Vec<Glyph>> {
-    let features: Vec<harfrust::Feature> = features
+    let down = flow == Flow::Down;
+    let mut features: Vec<harfrust::Feature> = features
         .iter()
         .filter_map(|(tag, value)| Some(harfrust::Feature::new(tag_of(tag.as_ref())?, *value, ..)))
         .collect();
+    for range in fixed {
+        for tag in [b"palt", b"vpal"] {
+            features.push(harfrust::Feature::new(
+                harfrust::Tag::new(tag),
+                0,
+                range.clone(),
+            ));
+        }
+    }
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
     buffer.set_language(language.tag().parse().ok());
-    if down {
-        buffer.set_direction(harfrust::Direction::TopToBottom);
+    match flow {
+        Flow::Guessed => {}
+        Flow::Across { right_to_left } => buffer.set_direction(if right_to_left {
+            harfrust::Direction::RightToLeft
+        } else {
+            harfrust::Direction::LeftToRight
+        }),
+        Flow::Down => buffer.set_direction(harfrust::Direction::TopToBottom),
     }
     buffer.guess_segment_properties();
     let shaper = harfrust::ShaperFont::new(instance.shaper());

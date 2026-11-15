@@ -3,7 +3,7 @@
 
 use crate::curves::Path;
 use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, Line, set_lines};
-use crate::layout::{ambiguous_return, paragraphs, written};
+use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
 use crate::{AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Span};
@@ -93,6 +93,15 @@ impl Text {
         }
         for span in &self.spans {
             span.style.check(units)?;
+            // A Tate-Chu-Yoko block is set left to right.
+            if span.style.tate_chu_yoko {
+                if let Some(c) = span.text.chars().find(|&c| sideways(c)) {
+                    return Err(Error::Invalid(format!(
+                        "Tate-Chu-Yoko takes left-to-right text, not {c:?} (U+{:04X})",
+                        u32::from(c)
+                    )));
+                }
+            }
         }
         let count = paragraphs(&self.spans);
         if self.paragraphs.len() > count {
@@ -300,16 +309,16 @@ fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64, vertical: 
         let (size, shift) = style.placed_size();
         let (size, shift) = (f64::from(size), f64::from(shift));
         let thick = f64::from(m.underline_thickness) * size;
-        let centre = -line.baseline + shift;
+        let center = -line.baseline + shift;
         if style.underline {
-            let x = centre + line.bottom;
+            let x = center + line.bottom;
             lines.push(Path::rectangle(x, x0, x + thick, x1));
         }
         if style.strikethrough {
             lines.push(Path::rectangle(
-                centre - thick / 2.0,
+                center - thick / 2.0,
                 x0,
-                centre + thick / 2.0,
+                center + thick / 2.0,
                 x1,
             ));
         }
@@ -344,7 +353,7 @@ fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64, vertical: 
 mod tests {
     use super::*;
     use crate::layout::shape;
-    use crate::{Font, Instance, Language};
+    use crate::{CharacterAlignment, Font, Instance, Language, Mojikumi};
 
     fn font(name: &str) -> Font {
         let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -710,5 +719,303 @@ mod tests {
         };
         assert_eq!(turned("「あ」"), [false; 3]);
         assert_eq!(turned("あ—＜"), [false, false, true]);
+    }
+
+    /// The length of `text` in `font` at 20 px with kerning 0 (the fonts' full widths), its
+    /// paragraph under mojikumi set `set`.
+    fn spaced(name: &str, text: &str, set: Mojikumi, orientation: Orientation) -> f64 {
+        let style = CharacterStyle {
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font(name), 20.0)
+        };
+        let paragraph = ParagraphStyle {
+            mojikumi: set,
+            ..ParagraphStyle::default()
+        };
+        set_lines(&[Span::new(text, style)], &[paragraph], orientation).unwrap()[0].width
+    }
+
+    #[test]
+    fn mojikumi_sets_space_japanese_punctuation() {
+        use Mojikumi::*;
+        let width =
+            |text, set| spaced("NotoSansJP-Regular.ttf", text, set, Orientation::Horizontal);
+        // Five full-width characters, an em each.
+        assert!(near(width("本「本」本", None), 100.0));
+        assert!(near(width("本「本」本", YakumonoZenkaku), 100.0));
+        // Brackets half an em.
+        assert!(near(width("本「本」本", YakumonoHankaku), 80.0));
+        // A closing mark before an opening one loses its blank half, a full stop before a middle
+        // dot keeps it.
+        assert!(near(width("本」「本", YakumonoZenkaku), 70.0));
+        assert!(near(width("本。・本", YakumonoZenkaku), 80.0));
+        assert!(near(width("本、・本", YakumonoZenkaku), 70.0));
+        // An opening mark starting the line is halved in the Gyomatsu sets, and a closing mark
+        // ending it in Gyomatsu Yakumono Hankaku.
+        assert!(near(width("「本」", GyomatsuYakumonoZenkaku), 50.0));
+        assert!(near(width("「本」", GyomatsuYakumonoHankaku), 40.0));
+        assert!(near(width("「本」", YakumonoZenkaku), 60.0));
+        // Columns too.
+        let column = |text, set| spaced("NotoSansJP-Regular.ttf", text, set, Orientation::Vertical);
+        assert!(near(column("本「本」本", YakumonoHankaku), 80.0));
+        assert!(near(column("「本」", GyomatsuYakumonoHankaku), 40.0));
+    }
+
+    #[test]
+    fn mojikumi_puts_a_quarter_em_between_japanese_and_western_characters() {
+        use Mojikumi::*;
+        let width =
+            |text, set, orientation| spaced("NotoSansJP-Regular.ttf", text, set, orientation);
+        let a = width("a", None, Orientation::Horizontal);
+        assert!(near(
+            width("本a本", None, Orientation::Horizontal),
+            40.0 + a
+        ));
+        assert!(near(
+            width("本a本", YakumonoZenkaku, Orientation::Horizontal),
+            50.0 + a
+        ));
+        // None next to a space, and none in a column.
+        let space = width(" ", None, Orientation::Horizontal);
+        assert!(near(
+            width("本 a 本", YakumonoZenkaku, Orientation::Horizontal),
+            40.0 + a + 2.0 * space
+        ));
+        let upright_a = width("a", None, Orientation::Vertical);
+        assert!(near(
+            width("本a本", YakumonoZenkaku, Orientation::Vertical),
+            40.0 + upright_a
+        ));
+    }
+
+    #[test]
+    fn mojikumi_leaves_other_fonts_alone() {
+        // Noto Sans KR's code pages list Korean: its brackets keep their full width.
+        let width = spaced(
+            "NotoSansKR-Regular.ttf",
+            "本「本」本",
+            Mojikumi::YakumonoHankaku,
+            Orientation::Horizontal,
+        );
+        assert!(near(width, 100.0));
+    }
+
+    #[test]
+    fn tsume_removes_a_share_of_the_side_bearings() {
+        let width = |tsume| {
+            let style = CharacterStyle {
+                tsume,
+                kerning: crate::Kerning::Manual(0),
+                ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
+            };
+            set_lines(&[Span::new("あ", style)], &[], Orientation::Horizontal).unwrap()[0].width
+        };
+        // あ's ink spans 109 to 905 of its 1000 units.
+        assert!(near(width(0.0), 20.0));
+        assert!(near(width(1.0), 796.0 / 1000.0 * 20.0));
+        assert!(near(width(0.5), 20.0 - 204.0 / 2000.0 * 20.0));
+    }
+
+    #[test]
+    fn character_alignment_moves_a_smaller_run_across_its_line() {
+        let shift = |alignment, orientation| {
+            let large = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 40.0);
+            let small = CharacterStyle {
+                size: 20.0,
+                alignment,
+                ..large.clone()
+            };
+            let lines = set_lines(
+                &[Span::new("本", large), Span::new("本", small)],
+                &[],
+                orientation,
+            )
+            .unwrap();
+            let (big, little) = (lines[0].glyphs[0], lines[0].glyphs[1]);
+            match orientation {
+                // How far the small one's baseline is above the line's.
+                Orientation::Horizontal => -little.y,
+                // How far the small one's center is right of the large one's.
+                Orientation::Vertical => (little.x + 10.0) - (big.x + 20.0),
+            }
+        };
+        use CharacterAlignment::*;
+        let (h, v) = (Orientation::Horizontal, Orientation::Vertical);
+        // Noto Sans JP's em box is 0.88 em above the baseline and 0.12 below.
+        assert!(near(shift(Default, h), 0.0));
+        assert!(near(shift(RomanBaseline, h), 0.0));
+        assert!(near(shift(EmBoxTop, h), 0.88 * 20.0));
+        assert!(near(shift(EmBoxCenter, h), 0.38 * 20.0));
+        assert!(near(shift(EmBoxBottom, h), -0.12 * 20.0));
+        // In a column, centered by default; top is right.
+        assert!(near(shift(Default, v), 0.0));
+        assert!(near(shift(EmBoxTop, v), 10.0));
+        assert!(near(shift(EmBoxBottom, v), -10.0));
+        assert!(near(shift(RomanBaseline, v), -0.38 * 20.0));
+        // The ICF box, from the font's BASE table, inside the em box.
+        let (top, bottom) = (shift(IcfTop, h), shift(IcfBottom, h));
+        assert!(top < 0.88 * 20.0 && top > 0.38 * 20.0, "{top}");
+        assert!(bottom > -0.12 * 20.0 && bottom < 0.38 * 20.0, "{bottom}");
+    }
+
+    #[test]
+    fn tate_chu_yoko_sets_a_block_across_the_column() {
+        let upright = CharacterStyle {
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
+        };
+        let block = CharacterStyle {
+            tate_chu_yoko: true,
+            ..upright.clone()
+        };
+        let spans = [
+            Span::new("本", upright.clone()),
+            Span::new("aa", block),
+            Span::new("本", upright),
+        ];
+        let line = &set_lines(&spans, &[], Orientation::Vertical).unwrap()[0];
+        // The block takes one em down the column.
+        assert!(near(line.width, 60.0));
+        let a = 0.563 * 20.0;
+        let (first, second) = (line.glyphs[1], line.glyphs[2]);
+        assert!(!first.turned && !second.turned);
+        // Side by side, centered on the column, on a baseline the em box's top (0.88 em) below
+        // the block's top.
+        assert!(
+            near(first.x, -a) && near(second.x, 0.0),
+            "{first:?} {second:?}"
+        );
+        assert!(near(first.y, 20.0 + 0.88 * 20.0) && near(second.y, first.y));
+        assert!(near(line.glyphs[3].y - line.glyphs[0].y, 40.0));
+        // Tracking stays across the block: its last character's doesn't reach down the column.
+        let mut tracked = spans.clone();
+        tracked[1].style.tracking = 200;
+        let line = &set_lines(&tracked, &[], Orientation::Vertical).unwrap()[0];
+        assert!(near(line.glyphs[2].x - line.glyphs[1].x, a + 4.0));
+        assert!(near(line.width, 60.0));
+    }
+
+    #[test]
+    fn tate_chu_yoko_takes_left_to_right_text_only() {
+        let style = CharacterStyle {
+            tate_chu_yoko: true,
+            ..CharacterStyle::new(&font("NotoSansArabic-Medium.ttf"), 20.0)
+        };
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        let error = Text::new("12سلام", style).in_pixels(units).unwrap_err();
+        assert!(error.to_string().contains("Tate-Chu-Yoko"), "{error}");
+    }
+
+    #[test]
+    fn bidi_sets_each_direction_in_its_order() {
+        use crate::Direction;
+        let latin = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let arabic = CharacterStyle::new(&font("NotoSansArabic-Medium.ttf"), 20.0);
+        // Two Arabic words in one run, in spans of their own.
+        let red = CharacterStyle {
+            color: [255, 0, 0],
+            ..arabic.clone()
+        };
+        let spans = [
+            Span::new("ab ", latin.clone()),
+            Span::new("سلام ", arabic),
+            Span::new("مرحبا", red),
+            Span::new(" cd", latin),
+        ];
+        let starts = |direction| {
+            let paragraph = ParagraphStyle {
+                direction,
+                ..ParagraphStyle::default()
+            };
+            let lines = set_lines(&spans, &[paragraph], Orientation::Horizontal).unwrap();
+            lines[0]
+                .reach
+                .iter()
+                .map(|r| r.unwrap().0)
+                .collect::<Vec<f64>>()
+        };
+        // Left to right: the Latin words at either end, the Arabic phrase read right to left
+        // between them.
+        let s = starts(Direction::LeftToRight);
+        assert!(s[0] < s[2] && s[2] < s[1] && s[1] < s[3], "{s:?}");
+        // Right to left: the last Latin word on the left, the first on the right.
+        let s = starts(Direction::RightToLeft);
+        assert!(s[3] < s[2] && s[2] < s[1] && s[1] < s[0], "{s:?}");
+    }
+
+    #[test]
+    fn digits_in_right_to_left_text_read_left_to_right() {
+        let runs = crate::layout::visual_runs;
+        // "abc", then the Hebrew and its trailing space right to left.
+        assert_eq!(runs("abc אבג", false), [(0..4, false), (4..10, true)]);
+        // In a right-to-left paragraph the Latin word sits left of the Hebrew, its digits left to
+        // right.
+        assert_eq!(runs("אבג 123", true), [(7..10, false), (0..7, true)]);
+        assert_eq!(runs("abc", false), [(0..3, false)]);
+    }
+
+    #[test]
+    fn japanese_options_turn_on_their_features() {
+        let style = CharacterStyle {
+            proportional_metrics: true,
+            kana: true,
+            japanese_forms: crate::JapaneseForms::Traditional,
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
+        };
+        let features = style.features();
+        for tag in ["palt", "hkna", "trad"] {
+            assert!(features.contains(&(tag, 1)), "{tag}");
+        }
+        // Proportional metrics narrow kana as metrics kerning does, with kerning 0 kept.
+        let width = |proportional_metrics| {
+            let style = CharacterStyle {
+                proportional_metrics,
+                ..style.clone()
+            };
+            set_lines(&[Span::new("あい", style)], &[], Orientation::Horizontal).unwrap()[0].width
+        };
+        assert!(near(width(false), 40.0));
+        assert!(width(true) < 39.0, "{}", width(true));
+    }
+
+    #[test]
+    fn a_manual_kern_sets_its_pair_without_proportional_widths() {
+        let metrics = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0);
+        let kerned = |k| CharacterStyle {
+            kerning: crate::Kerning::Manual(k),
+            ..metrics.clone()
+        };
+        let width =
+            |spans: &[Span], orientation| set_lines(spans, &[], orientation).unwrap()[0].width;
+        for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+            let plain = width(&[Span::new("本！本", metrics.clone())], orientation);
+            // −100 after the first 本: the ！ takes its full em, less the kern.
+            let spans = [
+                Span::new("本", kerned(-100)),
+                Span::new("！本", metrics.clone()),
+            ];
+            assert!(near(width(&spans, orientation), 58.0), "{orientation:?}");
+            assert!(plain < 58.0, "{orientation:?} {plain}");
+            // 0 leaves the ！ its proportional width.
+            let spans = [
+                Span::new("本", kerned(0)),
+                Span::new("！本", metrics.clone()),
+            ];
+            assert!(near(width(&spans, orientation), plain), "{orientation:?}");
+        }
+    }
+
+    #[test]
+    fn optical_kerning_leaves_out_proportional_widths_across_lines() {
+        let style = |proportional_metrics| CharacterStyle {
+            kerning: crate::Kerning::Optical,
+            proportional_metrics,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
+        };
+        assert!(!style(true).features().contains(&("palt", 1)));
     }
 }

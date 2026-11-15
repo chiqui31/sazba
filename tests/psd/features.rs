@@ -3,7 +3,7 @@
 
 use super::reader::Engine;
 use super::{noto, one, runs};
-use sazba::{Canvas, CharacterStyle, Document, Language, Layer, Text};
+use sazba::{Canvas, CharacterStyle, Document, JapaneseForms, Kerning, Language, Layer, Text};
 
 #[test]
 fn every_ligature_and_alternate_setting_is_written() {
@@ -154,4 +154,26 @@ fn stylistic_sets_past_ss20_are_refused() {
     assert!(doc.add(Layer::text(t, (0.0, 50.0))).is_err());
     let t = Text::new("a", style((1 << 20) - 1));
     doc.add(Layer::text(t, (0.0, 50.0))).unwrap();
+}
+
+#[test]
+fn the_japanese_options_are_written_in_txt2() {
+    let w = one(
+        "x",
+        CharacterStyle {
+            proportional_metrics: true,
+            kana: true,
+            japanese_forms: JapaneseForms::Jis78,
+            kerning: Kerning::Manual(0),
+            ..CharacterStyle::new(noto(), 20.0)
+        },
+    );
+    let txt2 = w.model.at("6/0/0/0/0/6");
+    assert_eq!(txt2.at("31"), &Engine::Bool(true));
+    assert_eq!(txt2.at("32"), &Engine::Bool(true));
+    assert_eq!(txt2.at("39"), &Engine::Int(3));
+    let plain = one("x", CharacterStyle::new(noto(), 20.0));
+    let txt2 = plain.model.at("6/0/0/0/0/6");
+    assert_eq!(txt2.at("31"), &Engine::Bool(false));
+    assert_eq!(txt2.at("39"), &Engine::Int(0));
 }

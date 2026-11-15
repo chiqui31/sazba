@@ -107,7 +107,12 @@ fn engine_data(t: &Text) -> Result<E> {
     let (runs, lengths): (Vec<E>, Vec<E>) = engine_style_runs(t)
         .into_iter()
         .map(|(span, kerned, n)| {
-            let style = engine_dict(character(font_of[span], &t.spans[span].style, kerned));
+            let style = engine_dict(character(
+                font_of[span],
+                &t.spans[span].style,
+                kerned,
+                t.orientation == Orientation::Vertical,
+            ));
             let sheet = dict([("StyleSheet", dict([("StyleSheetData", style)]))]);
             (sheet, E::Int(n as i64))
         })
@@ -209,7 +214,7 @@ fn engine_data(t: &Text) -> Result<E> {
                 ("Name", E::String("Normal RGB".into())),
                 (
                     "StyleSheetData",
-                    engine_dict(character(default_font, &normal, None)),
+                    engine_dict(character(default_font, &normal, None, false)),
                 ),
             ])]),
         ),

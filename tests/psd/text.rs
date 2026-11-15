@@ -3,7 +3,8 @@
 use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{layer_image, saved, solid};
 use sazba::{
-    AntiAlias, Canvas, CharacterStyle, Document, Font, Instance, Layer, Orientation, Text, Unit,
+    AntiAlias, Canvas, CharacterAlignment, CharacterStyle, Document, Font, Instance, Layer,
+    Orientation, Text, Unit,
 };
 
 fn instance(name: &str) -> Instance {
@@ -137,9 +138,15 @@ fn vertical_type_is_written_as_a_vertical_frame() {
         standard_vertical_roman: false,
         ..upright.clone()
     };
+    let block = CharacterStyle {
+        tate_chu_yoko: true,
+        ..upright.clone()
+    };
     let t = Text {
         orientation: Orientation::Vertical,
-        ..Text::new("ab", upright).then("cd", turned)
+        ..Text::new("ab", upright)
+            .then("cd", turned)
+            .then("12", block)
     };
     let psd = written(vec![Layer::text(t, (200.0, 10.0))]);
     let (tysh, e) = type_of(&psd, 0);
@@ -152,8 +159,8 @@ fn vertical_type_is_written_as_a_vertical_frame() {
     let frame = shapes.at("Children/0");
     assert_eq!(frame.at("Procession"), &Engine::Int(1));
     assert_eq!(frame.at("Lines/WritingDirection"), &Engine::Int(2));
-    // Each run says whether Latin stands upright (1) or turns (2).
-    for (run, direction) in [(0, 1), (1, 2)] {
+    // Each run says whether Latin stands upright (1), turns (2) or is set across (3).
+    for (run, direction) in [(0, 1), (1, 2), (2, 3)] {
         let sheet = format!("EngineDict/StyleRun/RunArray/{run}/StyleSheet/StyleSheetData");
         assert_eq!(
             e.at(&format!("{sheet}/BaselineDirection")),
@@ -163,6 +170,44 @@ fn vertical_type_is_written_as_a_vertical_frame() {
     // Txt2's frame: line orientation 2.
     let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
     assert_eq!(txt2.at("0/8/0/0/0/2/1"), &Engine::Int(2));
+}
+
+#[test]
+fn tsume_and_character_alignment_are_written_in_both_places() {
+    use CharacterAlignment::*;
+    use Orientation::{Horizontal, Vertical};
+    // The Roman baseline and the em box's center trade numbers in vertical type.
+    for (orientation, alignment, number) in [
+        (Horizontal, Default, 2),
+        (Horizontal, RomanBaseline, 2),
+        (Horizontal, EmBoxCenter, 3),
+        (Vertical, Default, 2),
+        (Vertical, EmBoxCenter, 2),
+        (Vertical, RomanBaseline, 3),
+        (Horizontal, EmBoxBottom, 0),
+        (Horizontal, IcfBottom, 1),
+        (Vertical, IcfTop, 4),
+        (Vertical, EmBoxTop, 5),
+    ] {
+        let style = CharacterStyle {
+            tsume: 0.5,
+            alignment,
+            ..CharacterStyle::new(noto(), 32.0)
+        };
+        let t = Text {
+            orientation,
+            ..Text::new("ab", style)
+        };
+        let psd = written(vec![Layer::text(t, (200.0, 10.0))]);
+        let (_, e) = type_of(&psd, 0);
+        let sheet = e.at("EngineDict/StyleRun/RunArray/0/StyleSheet/StyleSheetData");
+        assert_eq!(sheet.at("Tsume"), &Engine::Real(0.5));
+        assert_eq!(sheet.at("StyleRunAlignment"), &Engine::Int(number));
+        let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+        let run = txt2.at("1/1/0/0/6/0/0/0/0/6");
+        assert_eq!(run.at("36"), &Engine::Real(0.5));
+        assert_eq!(run.at("37"), &Engine::Int(number), "{alignment:?}");
+    }
 }
 
 #[test]
