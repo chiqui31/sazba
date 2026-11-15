@@ -2,7 +2,9 @@
 
 use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{layer_image, saved, solid};
-use sazba::{AntiAlias, Canvas, CharacterStyle, Document, Font, Instance, Layer, Text, Unit};
+use sazba::{
+    AntiAlias, Canvas, CharacterStyle, Document, Font, Instance, Layer, Orientation, Text, Unit,
+};
 
 fn instance(name: &str) -> Instance {
     let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
@@ -126,6 +128,41 @@ fn the_text_box_runs_from_the_em_box_top_to_the_bounding_box_bottom() {
     let [layer_top, layer_left, ..] = psd.layers[0].bounds;
     assert_eq!((il + 20.5).floor() as i32, layer_left);
     assert_eq!((it + 70.0).floor() as i32, layer_top);
+}
+
+#[test]
+fn vertical_type_is_written_as_a_vertical_frame() {
+    let upright = CharacterStyle::new(noto(), 32.0);
+    let turned = CharacterStyle {
+        standard_vertical_roman: false,
+        ..upright.clone()
+    };
+    let t = Text {
+        orientation: Orientation::Vertical,
+        ..Text::new("ab", upright).then("cd", turned)
+    };
+    let psd = written(vec![Layer::text(t, (200.0, 10.0))]);
+    let (tysh, e) = type_of(&psd, 0);
+    assert_eq!(
+        tysh.text.get("Ornt"),
+        Some(&Value::Enumerated("Ornt".into(), "Vrtc".into()))
+    );
+    let shapes = e.at("EngineDict/Rendered/Shapes");
+    assert_eq!(shapes.at("WritingDirection"), &Engine::Int(2));
+    let frame = shapes.at("Children/0");
+    assert_eq!(frame.at("Procession"), &Engine::Int(1));
+    assert_eq!(frame.at("Lines/WritingDirection"), &Engine::Int(2));
+    // Each run says whether Latin stands upright (1) or turns (2).
+    for (run, direction) in [(0, 1), (1, 2)] {
+        let sheet = format!("EngineDict/StyleRun/RunArray/{run}/StyleSheet/StyleSheetData");
+        assert_eq!(
+            e.at(&format!("{sheet}/BaselineDirection")),
+            &Engine::Int(direction)
+        );
+    }
+    // Txt2's frame: line orientation 2.
+    let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+    assert_eq!(txt2.at("0/8/0/0/0/2/1"), &Engine::Int(2));
 }
 
 #[test]

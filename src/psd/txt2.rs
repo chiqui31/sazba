@@ -20,9 +20,9 @@ use super::engine_data::{Value as E, dict, real, reals, write_compact};
 use super::fonts::FontList;
 use super::props::{character, paragraph, txt2_dict};
 use super::runs::{manual_kerns, paragraph_runs, style_runs, written_text};
-use crate::Result;
 use crate::layout::paragraph_style;
 use crate::text::Text;
+use crate::{Orientation, Result};
 
 /// The `Txt2` version written: Photoshop 2026's.
 const VERSION: i64 = 14;
@@ -69,21 +69,19 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
             )])
         })
         .collect();
-    // A point frame: no path, the point type's path range and path data.
-    let frame = || {
-        dict([(
-            "0",
-            dict([(
-                "2",
-                dict([
-                    ("6", reals(&[-1.0, -1.0])),
-                    (
-                        "11",
-                        dict([("4", E::Int(-1)), ("18", real(-1.0)), ("22", real(0.025))]),
-                    ),
-                ]),
-            )]),
-        )])
+    // A point frame: its orientation (`/1` 2 for vertical type, absent for horizontal), no
+    // path, the point type's path range and path data.
+    let frame = |t: &Text| {
+        let mut data = Vec::new();
+        if t.orientation == Orientation::Vertical {
+            data.push(("1", E::Int(2)));
+        }
+        data.push(("6", reals(&[-1.0, -1.0])));
+        data.push((
+            "11",
+            dict([("4", E::Int(-1)), ("18", real(-1.0)), ("22", real(0.025))]),
+        ));
+        dict([("0", dict([("2", E::Dict(data))]))])
     };
     // One style sheet, the normal one.
     let sheets = |key: &'static str, properties: E| {
@@ -112,7 +110,7 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
                 ("6", sheets("5", defaults::paragraph())),
                 (
                     "8",
-                    dict([("0", E::Array((0..texts.len()).map(|_| frame()).collect()))]),
+                    dict([("0", E::Array(texts.iter().map(|t| frame(t)).collect()))]),
                 ),
             ]),
         ),
@@ -258,9 +256,10 @@ mod tests {
                 }
             }
         }
-        // Photoshop's own type turns contextual alternates on (keys 20 and 27), and its default
-        // style turns them off. Its own paragraphs allow 8 consecutive hyphenated lines, and its
-        // default style allows none.
-        assert_eq!(differ, ["20", "27", "13"]);
+        // Photoshop's own type turns contextual alternates on (keys 20 and 27) and stands Latin
+        // upright in vertical type (key 35 at 1), and its default style turns them off (35 at
+        // 2). Its own paragraphs allow 8 consecutive hyphenated lines, and its default style
+        // allows none.
+        assert_eq!(differ, ["20", "27", "35", "13"]);
     }
 }

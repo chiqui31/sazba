@@ -149,7 +149,13 @@ pub(super) fn character(font: i64, style: &CharacterStyle, kerned: Option<i64>) 
         ),
         // The figure style: 2 for proportional oldstyle figures, 0 for the font's own.
         txt2("30", E::Int(if style.oldstyle_figures { 2 } else { 0 })),
-        both("BaselineDirection", "35", E::Int(2)),
+        // In vertical type, 1 upright (Standard Vertical Roman Alignment), 2 turned; written for
+        // horizontal type too, as Photoshop does, so that the orientation can be switched there.
+        both(
+            "BaselineDirection",
+            "35",
+            E::Int(if style.standard_vertical_roman { 1 } else { 2 }),
+        ),
         both("Tsume", "36", real(0.0)),
         both("StyleRunAlignment", "37", E::Int(2)),
         // EngineData keeps 0 for Japanese and Korean, as Photoshop writes it.

@@ -203,21 +203,37 @@ impl Image {
     }
 }
 
-/// Glyph `id`'s outline at `size` pixels to the em, its origin at `at` on the canvas (y down),
-/// scaled across and up from the origin by `scale`, and slanted: each point moved right by
-/// `slant` times its height above the baseline. With `hinter`, the font's hints at the glyph's
-/// height on the canvas (`size` times the vertical scale) fit it to the pixels first; the
-/// horizontal scale and the slant come after. `None` for a glyph without one (a space). Fails
-/// when the outline is damaged.
+/// Where and how a glyph is drawn on the canvas (y down).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placement {
+    /// Its origin.
+    pub(crate) at: (f64, f64),
+    /// How much it is scaled across and up from its origin.
+    pub(crate) scale: (f64, f64),
+    /// How far each point moves right, times its height above the baseline.
+    pub(crate) slant: f64,
+    /// Whether it is turned 90° clockwise about its origin: its baseline runs down, its top
+    /// points right.
+    pub(crate) turned: bool,
+}
+
+/// Glyph `id`'s outline at `size` pixels to the em, drawn as `placement` says. With `hinter`,
+/// the font's hints at the glyph's height on the canvas (`size` times the vertical scale) fit it
+/// to the pixels first; the horizontal scale and the slant come after. `None` for a glyph
+/// without one (a space). Fails when the outline is damaged.
 pub(crate) fn outline(
     instance: &Instance,
     id: u32,
     size: f32,
-    at: (f64, f64),
-    scale: (f64, f64),
-    slant: f64,
+    placement: Placement,
     hinter: Option<&HintingInstance>,
 ) -> Result<Option<Path>> {
+    let Placement {
+        at,
+        scale,
+        slant,
+        turned,
+    } = placement;
     let face = instance.font().face()?;
     let outlines = face.outline_glyphs();
     let Some(glyph) = outlines.get(GlyphId::new(id)) else {
@@ -252,7 +268,12 @@ pub(crate) fn outline(
     };
     Ok(Some(path.map(|(px, py)| {
         let up = py * ky;
-        (x + px * kx + up * slant, y - up)
+        let along = px * kx + up * slant;
+        if turned {
+            (x + up, y + along)
+        } else {
+            (x + along, y - up)
+        }
     })))
 }
 

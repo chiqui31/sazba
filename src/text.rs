@@ -2,16 +2,16 @@
 //! styles, set from a point (Photoshop's Point Type) and drawn.
 
 use crate::curves::Path;
-use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, set_lines};
+use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, Line, set_lines};
 use crate::layout::{ambiguous_return, paragraphs, written};
-use crate::render::{Group, ink, outline, paint};
+use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
-use crate::{AntiAlias, CharacterStyle, Error, Image, ParagraphStyle, Result, Span};
+use crate::{AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Span};
 
 /// Text set from a point (Photoshop's Point Type): spans of text, each in its own style, one
 /// after the other on a baseline, starting a new line at every return (see [`hard_return`] and
-/// [`soft_return`]). The point is the first baseline's origin: where the layer is placed (see
-/// [`Document::add`]).
+/// [`soft_return`]). The point is the first baseline's origin, or in vertical type the top of
+/// the first column's center: where the layer is placed (see [`Document::add`]).
 ///
 /// [`hard_return`]: crate::hard_return
 /// [`soft_return`]: crate::soft_return
@@ -26,6 +26,8 @@ pub struct Text {
     pub paragraphs: Vec<ParagraphStyle>,
     /// How the type is fitted to the pixels, Smooth by default.
     pub anti_alias: AntiAlias,
+    /// Lines or columns, horizontal by default.
+    pub orientation: Orientation,
 }
 
 impl Text {
@@ -35,6 +37,7 @@ impl Text {
             spans: vec![Span::new(text, style)],
             paragraphs: Vec::new(),
             anti_alias: AntiAlias::default(),
+            orientation: Orientation::default(),
         }
     }
 
@@ -127,7 +130,8 @@ impl Text {
     /// the first baseline's origin on the canvas, fitted to the pixels as its anti-aliasing
     /// says. Fails when the text can't be shaped or drawn.
     pub(crate) fn set(&self, origin: (f64, f64)) -> Result<Set> {
-        let lines = set_lines(&self.spans, &self.paragraphs)?;
+        let lines = set_lines(&self.spans, &self.paragraphs, self.orientation)?;
+        let vertical = self.orientation == Orientation::Vertical;
         let aa = self.anti_alias;
         let (ox, oy) = origin;
 
@@ -145,16 +149,22 @@ impl Text {
                 } else {
                     0.0
                 };
-                let at = aa.snap((ox + g.x, oy + line.baseline + g.y));
+                let at = aa.snap((ox + g.x, oy + g.y));
                 // Hinted at the glyph's height on the canvas: one hinter per span (one font) and
-                // height.
+                // height. A turned glyph isn't: the font's grid no longer meets the pixels'.
                 let height = g.size * scale.1;
                 let hinter = hinters
                     .entry((g.span, height.to_bits()))
                     .or_insert_with(|| aa.hinter(&st.font, height));
+                let hinter = hinter.as_ref().filter(|_| !g.turned);
                 let size = g.size as f32;
-                let Some(path) = outline(&st.font, g.id, size, at, scale, slant, hinter.as_ref())?
-                else {
+                let placement = Placement {
+                    at,
+                    scale,
+                    slant,
+                    turned: g.turned,
+                };
+                let Some(path) = outline(&st.font, g.id, size, placement, hinter)? else {
                     continue;
                 };
                 let bold = if st.faux_bold {
@@ -197,9 +207,9 @@ impl Text {
                 let Some((x0, x1)) = line.reach[i] else {
                     continue;
                 };
-                let drawn = decorations(&span.style, x0, x1)
+                let drawn = decorations(&span.style, line, x0, x1, vertical)
                     .iter()
-                    .map(|p| p.map(|(x, y)| (x + ox, y + oy + line.baseline)))
+                    .map(|p| p.map(|(x, y)| (x + ox, y + oy)))
                     .collect::<Vec<_>>();
                 if drawn.is_empty() {
                     continue;
@@ -220,17 +230,26 @@ impl Text {
         let image = paint(&groups, aa.bilevel())?;
 
         // The text box: across every line with its spaces, from the first line's highest em box
-        // top to the last line's lowest bounding box bottom, grown to hold the ink.
-        let left = lines.iter().map(|l| l.left).fold(f64::INFINITY, f64::min);
-        let right = lines
+        // top to the last line's lowest bounding box bottom, grown to hold the ink. In vertical
+        // type: down every column, from half the last column's widest em left of its center to
+        // half the first one's right of its own.
+        let start = lines.iter().map(|l| l.left).fold(f64::INFINITY, f64::min);
+        let end = lines
             .iter()
             .map(|l| l.left + l.width)
             .fold(f64::NEG_INFINITY, f64::max);
-        let (top, bottom) = match (lines.first(), lines.last()) {
+        let (first, last) = match (lines.first(), lines.last()) {
+            (Some(first), Some(last)) if vertical => {
+                (-last.baseline + last.top, -first.baseline + first.bottom)
+            }
             (Some(first), Some(last)) => (first.top, last.baseline + last.bottom),
             _ => (0.0, 0.0),
         };
-        let mut text_box = [left, top, right, bottom];
+        let mut text_box = if vertical {
+            [first, start, last, end]
+        } else {
+            [start, first, end, last]
+        };
         if let Some(i) = ink {
             text_box = [
                 text_box[0].min(i[0]),
@@ -262,18 +281,42 @@ pub(crate) struct Set {
     pub(crate) faux_in_variable_font: bool,
 }
 
-/// A span's underline and strikethrough, as rectangles in text space from `x0` to `x1` along the
-/// line, as thick as the font's underline:
+/// A span's underline and strikethrough on `line`, as rectangles in text space from `x0` to `x1`
+/// along it, as thick as the font's underline:
 ///
 /// * the underline centered halfway between the font's underline position and its bounding box's
 ///   bottom (none when the position is below that bottom), at the span's size and baseline
 ///   shift: a superscript or subscript keeps the line's underline, as Photoshop draws it;
 /// * the strikethrough at half the x-height, through the glyphs as drawn: a superscript's
 ///   through the superscript.
-fn decorations(style: &CharacterStyle, x0: f64, x1: f64) -> Vec<Path> {
+///
+/// In a column (`vertical`), the underline runs along its right edge, half its widest em right
+/// of its center, and the strikethrough through its center, both moved right by the span's
+/// shift.
+fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64, vertical: bool) -> Vec<Path> {
     let m = style.font.metrics();
     let mut lines = Vec::new();
+    if vertical {
+        let (size, shift) = style.placed_size();
+        let (size, shift) = (f64::from(size), f64::from(shift));
+        let thick = f64::from(m.underline_thickness) * size;
+        let centre = -line.baseline + shift;
+        if style.underline {
+            let x = centre + line.bottom;
+            lines.push(Path::rectangle(x, x0, x + thick, x1));
+        }
+        if style.strikethrough {
+            lines.push(Path::rectangle(
+                centre - thick / 2.0,
+                x0,
+                centre + thick / 2.0,
+                x1,
+            ));
+        }
+        return lines;
+    }
     let line = |size: f64, y: f64| {
+        let y = y + line.baseline;
         let half = f64::from(m.underline_thickness) * size / 2.0;
         Path::rectangle(x0, y - half, x1, y + half)
     };
@@ -556,5 +599,116 @@ mod tests {
             (bold.width, bold.height),
             (plain.width + 1, plain.height + 1)
         );
+    }
+
+    /// `text` in `font` at 32 px, set in vertical type with kerning 0 (full cells).
+    fn column(name: &str, text: &str, standard_vertical_roman: bool) -> Vec<Line> {
+        let style = CharacterStyle {
+            standard_vertical_roman,
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font(name), 32.0)
+        };
+        set_lines(&[Span::new(text, style)], &[], Orientation::Vertical).unwrap()
+    }
+
+    fn near(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn columns_run_right_to_left_one_leading_apart() {
+        // Each return starts a column 120 % of the size left of the one before.
+        let lines = column("NotoSansJP-Regular.ttf", "あ\rい", true);
+        assert!(lines[0].baseline == 0.0 && near(lines[1].baseline, 38.4));
+        let (a, b) = (lines[0].glyphs[0], lines[1].glyphs[0]);
+        assert!(near(a.x - b.x, 38.4) && a.y == b.y, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn upright_glyphs_are_centered_and_advance_by_their_vertical_metrics() {
+        // Noto Sans JP's kana are one em wide and one em tall: centered on the column, a cell
+        // apart, their baseline 0.88 em below their cell's top.
+        let lines = column("NotoSansJP-Regular.ttf", "あいう", true);
+        let g = &lines[0].glyphs;
+        assert!(g.iter().all(|g| !g.turned && near(g.x, -16.0)), "{g:?}");
+        assert!(
+            near(g[1].y - g[0].y, 32.0) && near(g[0].y, 0.88 * 32.0),
+            "{g:?}"
+        );
+        assert!(near(lines[0].width, 96.0));
+        // Half the em either side of the center.
+        assert_eq!((lines[0].top, lines[0].bottom), (-16.0, 16.0));
+        // Metrics kerning takes the font's proportional vertical metrics (`vpal`): tighter.
+        let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0);
+        let lines = set_lines(&[Span::new("あいう", style)], &[], Orientation::Vertical).unwrap();
+        assert!(lines[0].width < 90.0, "{}", lines[0].width);
+    }
+
+    #[test]
+    fn latin_stands_upright_or_turns_and_right_to_left_text_turns() {
+        let turned = |name, text, roman| {
+            let lines = column(name, text, roman);
+            lines[0].glyphs.iter().map(|g| g.turned).collect::<Vec<_>>()
+        };
+        assert_eq!(turned("NotoSansJP-Regular.ttf", "あA1", true), [false; 3]);
+        assert_eq!(
+            turned("NotoSansJP-Regular.ttf", "あA1", false),
+            [false, true, true]
+        );
+        // Arabic turns, Standard Vertical Roman or not, with the space between its words: the
+        // horizontal line turned, its last word at the top.
+        let lines = column("NotoSansArabic-Medium.ttf", "سلام مرحبا", true);
+        assert!(lines[0].glyphs.iter().all(|g| g.turned));
+        let ids = |text: &str| {
+            let lines = column("NotoSansArabic-Medium.ttf", text, true);
+            lines[0].glyphs.iter().map(|g| g.id).collect::<Vec<_>>()
+        };
+        let (line, marhaba) = (ids("سلام مرحبا"), ids("مرحبا"));
+        assert_eq!(line[..marhaba.len()], marhaba[..]);
+    }
+
+    #[test]
+    fn a_font_without_vertical_metrics_takes_an_em_per_character() {
+        // Noto Sans: each letter one em down, its baseline at the em box's top.
+        let lines = column("NotoSans-Regular.ttf", "AV", true);
+        let g = &lines[0].glyphs;
+        let em_top = f64::from(font("NotoSans-Regular.ttf").metrics().em_box_top) * 32.0;
+        assert!(near(g[0].y, em_top) && near(g[1].y - g[0].y, 32.0), "{g:?}");
+        // Turned, each keeps its horizontal advance.
+        let lines = column("NotoSans-Regular.ttf", "AV", false);
+        assert!(lines[0].width < 2.0 * 0.65 * 32.0, "{}", lines[0].width);
+    }
+
+    #[test]
+    fn a_column_is_drawn_down_from_its_origin() {
+        let style = CharacterStyle {
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        let t = Text {
+            orientation: Orientation::Vertical,
+            ..Text::new("あい", style)
+        };
+        let set = t.set((100.0, 50.0)).unwrap();
+        // The text box: half an em either side of the column, down its two cells.
+        let [l, top, r, b] = set.text_box;
+        assert!(near(l, -16.0) && top == 0.0 && near(r, 16.0) && near(b, 64.0));
+        // The ink is inside it, around the origin.
+        let image = set.image;
+        assert!(image.left > 84 && image.left + (image.width as i32) < 116);
+        assert!(image.top >= 50 && image.top + (image.height as i32) <= 50 + 64);
+    }
+
+    #[test]
+    fn marks_without_a_vertical_form_follow_the_rules_for_fonts_without_them() {
+        // Noto Sans JP's `vert` gives brackets their vertical forms but has none for the em
+        // dash or the full-width less-than sign. Without one, an East Asian font's full-width
+        // marks turn (＜) and its proportional ones stay upright (its em dash, 0.894 em wide).
+        let turned = |text| {
+            let lines = column("NotoSansJP-Regular.ttf", text, true);
+            lines[0].glyphs.iter().map(|g| g.turned).collect::<Vec<_>>()
+        };
+        assert_eq!(turned("「あ」"), [false; 3]);
+        assert_eq!(turned("あ—＜"), [false, false, true]);
     }
 }

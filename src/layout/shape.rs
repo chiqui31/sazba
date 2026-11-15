@@ -17,7 +17,8 @@ pub(crate) struct Glyph {
     /// The byte offset in the text of the first character the glyph draws:
     /// the glyphs of a ligature share it, as do a letter and the marks placed on it.
     pub cluster: usize,
-    /// How far the pen moves after the glyph.
+    /// How far the pen moves after the glyph: across, or down a column when shaped top to
+    /// bottom.
     pub advance: f32,
     /// How far the glyph is drawn from the pen, across.
     pub x_offset: f32,
@@ -39,6 +40,19 @@ pub(crate) fn shape<S: AsRef<str>>(
     features: &[(S, u32)],
     language: Language,
 ) -> Result<Vec<Glyph>> {
+    shape_in(instance, text, features, language, false)
+}
+
+/// Shapes `text` as [`shape`] does, top to bottom when `down`: the shaper then takes the font's
+/// vertical metrics and forms (`vmtx`, `vert`), each glyph's advance runs down the column, and
+/// its offsets move the cell's top center to the glyph's own origin.
+pub(crate) fn shape_in<S: AsRef<str>>(
+    instance: &Instance,
+    text: &str,
+    features: &[(S, u32)],
+    language: Language,
+    down: bool,
+) -> Result<Vec<Glyph>> {
     let features: Vec<harfrust::Feature> = features
         .iter()
         .filter_map(|(tag, value)| Some(harfrust::Feature::new(tag_of(tag.as_ref())?, *value, ..)))
@@ -46,6 +60,9 @@ pub(crate) fn shape<S: AsRef<str>>(
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
     buffer.set_language(language.tag().parse().ok());
+    if down {
+        buffer.set_direction(harfrust::Direction::TopToBottom);
+    }
     buffer.guess_segment_properties();
     let shaper = harfrust::ShaperFont::new(instance.shaper());
     harfrust::shape(
@@ -62,7 +79,11 @@ pub(crate) fn shape<S: AsRef<str>>(
         .map(|(info, position)| Glyph {
             id: info.glyph_id,
             cluster: info.cluster as usize,
-            advance: em(position.x_advance),
+            advance: if down {
+                -em(position.y_advance)
+            } else {
+                em(position.x_advance)
+            },
             x_offset: em(position.x_offset),
             y_offset: em(position.y_offset),
         })

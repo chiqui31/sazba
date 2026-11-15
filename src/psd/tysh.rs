@@ -12,11 +12,12 @@ use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
 use crate::text::{Set, Text};
-use crate::{AntiAlias, CharacterStyle, ParagraphStyle, Result};
+use crate::{AntiAlias, CharacterStyle, Orientation, ParagraphStyle, Result};
 
 /// The `TySh` block: version 1, the transform (a move to the origin), the text descriptor,
 /// the warp descriptor (none), and the warped box (zeros: no warp).
 pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Result<Vec<u8>> {
+    let vertical = t.orientation == Orientation::Vertical;
     let (text_box, ink) = (set.text_box, set.ink);
     let rect = |class: &'static str, [l, top, r, b]: [f64; 4]| {
         D::Descriptor(
@@ -33,7 +34,10 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
             D::Text(written(&t.spans).iter().map(|w| w.c).collect()),
         )
         .with("textGridding", D::Enumerated("textGridding", "None"))
-        .with("Ornt", D::Enumerated("Ornt", "Hrzn"))
+        .with(
+            "Ornt",
+            D::Enumerated("Ornt", if vertical { "Vrtc" } else { "Hrzn" }),
+        )
         .with("AntA", D::Enumerated("Annt", anti_alias(t.anti_alias).0))
         .with("bounds", rect("bounds", text_box))
         .with("boundingBox", rect("boundingBox", ink))
@@ -159,13 +163,17 @@ fn engine_data(t: &Text) -> Result<E> {
         ),
         ("IsJoinable", E::Int(1)),
     ]);
+    // Vertical type: writing direction 2, and procession 1, without which Photoshop sets the
+    // type horizontally.
+    let vertical = t.orientation == Orientation::Vertical;
+    let direction = E::Int(if vertical { 2 } else { 0 });
     let frame = dict([
         ("ShapeType", E::Int(0)),
-        ("Procession", E::Int(0)),
+        ("Procession", E::Int(i64::from(vertical))),
         (
             "Lines",
             dict([
-                ("WritingDirection", E::Int(0)),
+                ("WritingDirection", direction.clone()),
                 ("Children", E::Array(vec![])),
             ]),
         ),
@@ -242,7 +250,7 @@ fn engine_data(t: &Text) -> Result<E> {
                         (
                             "Shapes",
                             dict([
-                                ("WritingDirection", E::Int(0)),
+                                ("WritingDirection", direction),
                                 ("Children", E::Array(vec![frame])),
                             ]),
                         ),

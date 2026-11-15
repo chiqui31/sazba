@@ -157,6 +157,10 @@ pub struct CharacterStyle {
     pub underline: bool,
     /// A line through the text.
     pub strikethrough: bool,
+    /// Standard Vertical Roman Alignment: in vertical type, Latin and the other horizontal
+    /// scripts stand upright, as East Asian text does; off, they turn 90° clockwise. On by
+    /// default. Right-to-left and complex scripts turn either way.
+    pub standard_vertical_roman: bool,
 }
 
 impl CharacterStyle {
@@ -194,6 +198,7 @@ impl CharacterStyle {
             caps: Caps::Normal,
             underline: false,
             strikethrough: false,
+            standard_vertical_roman: true,
         }
     }
 

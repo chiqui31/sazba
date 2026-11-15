@@ -1,5 +1,7 @@
 //! Setting spans on lines: each glyph's place and size in text space (pixels, the origin at the
 //! start of the first baseline, y down), each span's reach along its line, and each line's box.
+//! Vertical type sets columns instead (see [`Orientation`]): the origin is the top of the first
+//! column's center, and columns follow each other right to left.
 //!
 //! * **Runs.** Consecutive spans in the same font with the same shaping features are shaped
 //!   together, so kerning, ligatures and joining carry across a change of color, size or
@@ -25,18 +27,29 @@
 //!   the previous paragraph and the space before its own. An empty line takes the leading of
 //!   the return that ends it.
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
-//!   [`Alignment`]).
+//!   [`Alignment`]); in a column, left is top and right is bottom.
+//! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
+//!   (`vertical.rs`). Upright characters are shaped top to bottom in a font with vertical
+//!   metrics, which give their advances and where each sits in its cell; in a font without, each
+//!   takes one em from the em box's top. Whitespace keeps its horizontal width. Upright text
+//!   takes the font's vertical forms and kerning (`vert`, `vkrn`, `vpal` with metrics kerning),
+//!   without ligatures, contextual alternates or horizontal kerning. Turned glyphs keep their
+//!   horizontal advances, their baseline half the em box from the column's center; a space between
+//!   two turned characters turns with them, so a right-to-left phrase reads down the column as
+//!   its horizontal line does, turned.
 
 mod breaks;
 mod language;
 mod paragraph;
 mod shape;
 mod style;
+mod vertical;
 
 pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
 pub use language::Language;
 pub use paragraph::{Alignment, ParagraphStyle};
+use shape::shape_in;
 pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
     AUTO_LEADING, FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE,
@@ -46,7 +59,17 @@ pub use style::{Caps, CharacterStyle, Kerning, Position, Span};
 use crate::Result;
 use crate::font::Optical;
 
-/// A glyph placed on the line.
+/// Which way text runs: Photoshop's horizontal and vertical type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Orientation {
+    /// Lines left to right, one below the other.
+    #[default]
+    Horizontal,
+    /// Columns top to bottom, one left of the other.
+    Vertical,
+}
+
+/// A glyph placed in text space.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placed {
     /// The span the glyph belongs to.
@@ -60,26 +83,30 @@ pub(crate) struct Placed {
     pub(crate) size: f64,
     /// How much it is widened: the horizontal scale, times the glyph scaling.
     pub(crate) x_scale: f64,
+    /// Whether it is turned 90° clockwise, its baseline running down a column.
+    pub(crate) turned: bool,
 }
 
-/// A line of spans, set. Its glyphs and reaches are in text space, along its own baseline.
+/// A line of spans, set: a column in vertical type. Its glyphs are in text space; its reaches
+/// along the line, from where it starts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Line {
-    /// Where its baseline is, below the first line's.
+    /// Where it is across: its baseline below the first line's, or how far its center is left
+    /// of the first column's.
     pub(crate) baseline: f64,
-    /// Where it starts, right of the origin.
+    /// Where it starts along: right of the origin, or below it.
     pub(crate) left: f64,
     /// The glyphs, in drawing order.
     pub(crate) glyphs: Vec<Placed>,
     /// For each span, where it starts and ends along the line, with the space after its
     /// characters; `None` for a span without glyphs.
     pub(crate) reach: Vec<Option<(f64, f64)>>,
-    /// The width: the advances and the space after each character, without the last one's
+    /// The length: the advances and the space after each character, without the last one's
     /// tracking.
     pub(crate) width: f64,
-    /// The top of the highest em box, above the baseline (negative).
+    /// Across, from the baseline: the top of the highest em box (negative) and the bottom of the
+    /// lowest font bounding box; in a column, half the widest em left and right of its center.
     pub(crate) top: f64,
-    /// The bottom of the lowest font bounding box, below the baseline.
     pub(crate) bottom: f64,
 }
 
@@ -88,15 +115,21 @@ pub(crate) fn paragraph_style(styles: &[ParagraphStyle], i: usize) -> ParagraphS
     styles.get(i).or(styles.last()).cloned().unwrap_or_default()
 }
 
-/// Sets `spans` on as many lines as their returns make, each paragraph in its style from
-/// `styles` (see [`paragraph_style`]). Fails when a run can't be shaped.
-pub(crate) fn set_lines(spans: &[Span], styles: &[ParagraphStyle]) -> Result<Vec<Line>> {
+/// Sets `spans` on as many lines (columns, in vertical type) as their returns make, each
+/// paragraph in its style from `styles` (see [`paragraph_style`]). Fails when a run can't be
+/// shaped.
+pub(crate) fn set_lines(
+    spans: &[Span],
+    styles: &[ParagraphStyle],
+    orientation: Orientation,
+) -> Result<Vec<Line>> {
+    let vertical = orientation == Orientation::Vertical;
     let mut optical = Optical::default();
     let mut lines: Vec<Line> = Vec::new();
     let mut space_after = 0.0;
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
-        let mut line = set_line(&l.spans, l.end, &ps, &mut optical)?;
+        let mut line = set_line(&l.spans, l.end, &ps, &mut optical, vertical)?;
         // The line's leading: the largest of its spans', else its return's.
         let leading = |s: &Span| s.style.leading.unwrap_or(ps.auto_leading * s.style.size);
         let leading = l
@@ -128,7 +161,11 @@ pub(crate) fn set_lines(spans: &[Span], styles: &[ParagraphStyle]) -> Result<Vec
             };
         line.left = left;
         for g in &mut line.glyphs {
-            g.x += left;
+            if vertical {
+                (g.x, g.y) = (g.x - line.baseline, g.y + left);
+            } else {
+                (g.x, g.y) = (g.x + left, g.y + line.baseline);
+            }
         }
         for (a, b) in line.reach.iter_mut().flatten() {
             *a += left;
@@ -159,7 +196,11 @@ struct Cluster {
     /// the character drawn after it comes before it in the text.
     run: usize,
     at: usize,
+    /// The glyphs. Upright in a column, each advance runs down it.
     glyphs: Vec<Glyph>,
+    /// Upright in a column: for each glyph, its width (centered on the column) and how far its
+    /// baseline is below the top of its cell, in em. Empty otherwise.
+    cells: Vec<(f64, f64)>,
     /// The size it is drawn at, in pixels to the em, and how far it is raised.
     size: f64,
     shift: f64,
@@ -182,8 +223,9 @@ fn set_line(
     end: usize,
     ps: &ParagraphStyle,
     optical: &mut Optical,
+    vertical: bool,
 ) -> Result<Line> {
-    let clusters = shape_runs(spans)?;
+    let clusters = shape_runs(spans, vertical)?;
     let (words, letters, glyph_scale) = (
         f64::from(ps.word_spacing[1]),
         f64::from(ps.letter_spacing[1]),
@@ -196,27 +238,52 @@ fn set_line(
     for (k, c) in clusters.iter().enumerate() {
         let st = &spans[c.span].style;
         let (hs, vs) = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
-        // How much the advances are stretched, and how much the glyphs are widened.
+        let upright = !c.cells.is_empty();
+        // How much the advances are stretched, and how much the glyphs are widened. Upright in
+        // a column, neither.
         let (stretch, widen) = match c.kind {
+            _ if upright => (1.0, 1.0),
             Kind::Space => (words * glyph_scale, glyph_scale),
             Kind::Tab => (1.0, 1.0),
             Kind::Other => (glyph_scale, glyph_scale),
         };
         let start = pen;
-        for g in &c.glyphs {
+        for (i, g) in c.glyphs.iter().enumerate() {
+            let (x, y) = match c.cells.get(i) {
+                // Upright: centered on the column, its baseline below the top of its cell; the
+                // shift moves it right.
+                Some(&(width, origin)) => {
+                    (-width * c.size * hs / 2.0 + c.shift, pen + origin * c.size)
+                }
+                // Turned in a column: its baseline half the em box left of the column's center.
+                None if vertical => {
+                    let centre = f64::from(vertical::rotated_baseline(&st.font));
+                    (
+                        (f64::from(g.y_offset) - centre) * c.size * vs + c.shift,
+                        pen + f64::from(g.x_offset) * c.size * hs * widen,
+                    )
+                }
+                None => (
+                    pen + f64::from(g.x_offset) * c.size * hs * widen,
+                    -c.shift - f64::from(g.y_offset) * c.size * vs,
+                ),
+            };
             glyphs.push(Placed {
                 span: c.span,
                 id: g.id,
-                x: pen + f64::from(g.x_offset) * c.size * hs * widen,
-                y: -c.shift - f64::from(g.y_offset) * c.size * vs,
+                x,
+                y,
                 size: c.size,
                 x_scale: hs * widen,
+                turned: vertical && !upright,
             });
-            pen += f64::from(g.advance) * c.size * hs * stretch;
+            let along = if upright { 1.0 } else { hs * stretch };
+            pen += f64::from(g.advance) * c.size * along;
         }
         if st.faux_bold {
             let upem = f64::from(st.font.font().units_per_em());
-            pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * hs;
+            let along = if upright { 1.0 } else { hs };
+            pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * along;
         }
         // After the character: tracking and letter spacing, then the kerning of the pair it
         // starts.
@@ -239,12 +306,20 @@ fn set_line(
     }
 
     // The box: the highest em box top and the lowest bounding box bottom of the spans with text,
-    // each at its size, scale and shift.
+    // each at its size, scale and shift; in a column, half the widest em either side.
     let mut sized: Vec<&Span> = spans.iter().filter(|s| !s.text.is_empty()).collect();
     if sized.is_empty() {
         sized.extend(spans.get(end));
     }
     let (mut top, mut bottom) = (f64::INFINITY, f64::NEG_INFINITY);
+    if vertical {
+        let half = sized
+            .iter()
+            .map(|s| f64::from(s.style.size) / 2.0)
+            .fold(0.0, f64::max);
+        (top, bottom) = (-half, half);
+        sized.clear();
+    }
     for span in sized {
         let st = &span.style;
         let m = st.font.metrics();
@@ -264,8 +339,9 @@ fn set_line(
     })
 }
 
-/// The characters of `spans`, shaped run by run, in drawing order.
-fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
+/// The characters of `spans`, shaped run by run, in drawing order; in a column, each run cut
+/// where characters change between upright and turned (see [`upright_pieces`]).
+fn shape_runs(spans: &[Span], vertical: bool) -> Result<Vec<Cluster>> {
     let mut clusters: Vec<Cluster> = Vec::new();
     let mut first = 0;
     let mut run = 0;
@@ -291,10 +367,17 @@ fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
             starts.push(text.len());
             text.extend(span.text.chars().map(|c| span.style.drawn(c).0));
         }
-        for g in shape(&style.font, &text, &features, style.language)? {
+        let pieces = if vertical {
+            upright_pieces(spans_of_run, &starts, &text, &features)?
+        } else {
+            let glyphs = shape(&style.font, &text, &features, style.language)?;
+            glyphs.into_iter().map(|g| (g, None)).collect()
+        };
+        for (g, cell) in pieces {
             if let Some(c) = clusters.last_mut() {
                 if c.run == run && c.at == g.cluster {
                     c.glyphs.push(g);
+                    c.cells.extend(cell);
                     continue;
                 }
             }
@@ -322,6 +405,7 @@ fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
                 run,
                 at: g.cluster,
                 glyphs: vec![g],
+                cells: cell.into_iter().collect(),
                 size: f64::from(size * scale),
                 shift: f64::from(shift),
                 kind,
@@ -333,8 +417,141 @@ fn shape_runs(spans: &[Span]) -> Result<Vec<Cluster>> {
     Ok(clusters)
 }
 
+/// A glyph, and its cell when upright in a column (see [`Cluster::cells`]).
+type Piece = (Glyph, Option<(f64, f64)>);
+
+/// The glyphs of a run's `text` in a column (each span of `spans` starting at its offset in
+/// `starts`), in drawing order, each upright one with its cell (see [`Cluster::cells`]). The
+/// text is cut where characters change between upright and turned ([`vertical::upright`]), and
+/// each piece shaped apart: turned ones as in horizontal type, upright ones with the font's
+/// vertical forms and kerning, and top to bottom in a font with vertical metrics.
+fn upright_pieces(
+    spans: &[Span],
+    starts: &[usize],
+    text: &str,
+    features: &[(&'static str, u32)],
+) -> Result<Vec<Piece>> {
+    let style = &spans[0].style;
+    let font = &style.font;
+    let span_at = |at: usize| {
+        (0..spans.len())
+            .rev()
+            .find(|&i| starts[i] <= at)
+            .unwrap_or(0)
+    };
+    // Each character's orientation. A space between two turned characters turns with them, so
+    // that a right-to-left phrase stays one piece: the horizontal line, turned.
+    let mut orientations: Vec<(usize, char, bool)> = Vec::new();
+    let mut previous = None;
+    for (at, c) in text.char_indices() {
+        let rotate = !spans[span_at(at)].style.standard_vertical_roman;
+        let up = vertical::upright(c, font, rotate, previous);
+        previous = Some(up);
+        orientations.push((at, c, up));
+    }
+    let blank = |c: char| is_space(c) || c == '\t';
+    for i in 0..orientations.len() {
+        if !blank(orientations[i].1) {
+            continue;
+        }
+        let before = orientations[..i].iter().rev().find(|o| !blank(o.1));
+        let after = orientations[i + 1..].iter().find(|o| !blank(o.1));
+        if let (Some(b), Some(a)) = (before, after) {
+            if !b.2 && !a.2 {
+                orientations[i].2 = false;
+            }
+        }
+    }
+    // The pieces of one orientation.
+    let mut cuts: Vec<(usize, bool)> = Vec::new();
+    for &(at, _, up) in &orientations {
+        if cuts.last().is_none_or(|&(_, last)| last != up) {
+            cuts.push((at, up));
+        }
+    }
+    let down = vertical::has_vertical_metrics(font);
+    let upem = f64::from(font.font().units_per_em());
+    let em_top = f64::from(vertical::em_top(font));
+    let metrics = style.kerning == Kerning::Metrics;
+    let mut upright_features: Vec<(&str, u32)> = features
+        .iter()
+        .copied()
+        .filter(|(tag, _)| *tag != "palt")
+        .collect();
+    upright_features.push(("vert", 1));
+    for tag in ["liga", "clig", "dlig", "calt", "kern", "palt"] {
+        upright_features.push((tag, 0));
+    }
+    upright_features.push(("vkrn", u32::from(metrics)));
+    upright_features.push(("vpal", u32::from(metrics && down)));
+    let mut out = Vec::new();
+    for (k, &(from, up)) in cuts.iter().enumerate() {
+        let to = cuts.get(k + 1).map_or(text.len(), |&(at, _)| at);
+        let piece = &text[from..to];
+        if !up {
+            for mut g in shape(font, piece, features, style.language)? {
+                g.cluster += from;
+                out.push((g, None));
+            }
+            continue;
+        }
+        for mut g in shape_in(font, piece, &upright_features, style.language, down)? {
+            g.cluster += from;
+            let c = text[g.cluster..].chars().next().unwrap_or(' ');
+            let across = horizontal_advance(font, g.id).unwrap_or(1.0);
+            let blank = c == '\t' || is_space(c);
+            let (width, origin) = if down && !(g.advance == 0.0 && across > 0.0 && !blank) {
+                // Top to bottom: the offsets moved the cell's top center to the glyph's origin.
+                if blank {
+                    g.advance = across as f32;
+                }
+                (-2.0 * f64::from(g.x_offset), -f64::from(g.y_offset))
+            } else {
+                // One em per character from the em box's top (a zero vertical advance is missing
+                // data, set the same way); whitespace keeps its width.
+                g.advance = if blank { across as f32 } else { 1.0 };
+                let mut cell = (across, em_top);
+                // A comma or full stop without a vertical form: moved to the cell's top right,
+                // its ink reflected about the cell's center.
+                if vertical::reflects(c) && !vertical::has_vertical_form(font, c) {
+                    if let Some((x0, y0, x1, y1)) = vertical::ink_across(font, g.id) {
+                        let (x0, y0, x1, y1) = (
+                            f64::from(x0) / upem,
+                            f64::from(y0) / upem,
+                            f64::from(x1) / upem,
+                            f64::from(y1) / upem,
+                        );
+                        let centre_up = em_top - 0.5;
+                        cell = (
+                            across - 2.0 * (across - (x0 + x1)),
+                            em_top - (2.0 * centre_up - (y0 + y1)),
+                        );
+                    }
+                }
+                cell
+            };
+            g.x_offset = 0.0;
+            g.y_offset = 0.0;
+            out.push((g, Some((width, origin))));
+        }
+    }
+    Ok(out)
+}
+
+/// The glyph's horizontal advance in em.
+fn horizontal_advance(instance: &crate::Instance, id: u32) -> Option<f64> {
+    use skrifa::MetadataProvider;
+    let face = instance.font().face().ok()?;
+    let location = skrifa::instance::LocationRef::new(instance.coords());
+    let advance = face
+        .glyph_metrics(skrifa::instance::Size::unscaled(), location)
+        .advance_width(skrifa::GlyphId::new(id))?;
+    Some(f64::from(advance) / f64::from(instance.font().units_per_em()))
+}
+
 /// The kerning between cluster `c` and the next one drawn, `next`, in pixels: as the pair's first
-/// character says (see [`Kerning`]). The font's own kerning is the shaper's, so 0 here.
+/// character says (see [`Kerning`]). The font's own kerning is the shaper's, so 0 here. Upright
+/// characters in a column aren't kerned from their outlines: they keep full-width cells.
 fn kerning(spans: &[Span], c: &Cluster, next: &Cluster, optical: &mut Optical) -> f64 {
     let backward = c.run == next.run && next.at < c.at;
     let first = if backward { next } else { c };
@@ -344,6 +561,8 @@ fn kerning(spans: &[Span], c: &Cluster, next: &Cluster, optical: &mut Optical) -
         Kerning::Optical => {
             let font = &spans[c.span].style.font;
             let measured = !backward
+                && c.cells.is_empty()
+                && next.cells.is_empty()
                 && c.kind == Kind::Other
                 && next.kind == Kind::Other
                 && *font == spans[next.span].style.font
