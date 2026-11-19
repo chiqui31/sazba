@@ -1,17 +1,17 @@
 //! Text as a layer holds it: spans in their character styles, paragraphs in their paragraph
-//! styles, set from a point (Photoshop's Point Type) and drawn.
+//! styles, set from a point or in a box (Photoshop's Point Type and Paragraph Type) and drawn.
 
 use crate::curves::Path;
-use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, Line, set_lines};
+use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
 use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
 use crate::{AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Span};
 
-/// Text set from a point (Photoshop's Point Type): spans of text, each in its own style, one
-/// after the other on a baseline, starting a new line at every return (see [`hard_return`] and
-/// [`soft_return`]). The point is the first baseline's origin, or in vertical type the top of
-/// the first column's center: where the layer is placed (see [`Document::add`]).
+/// Text: spans of text, each in its own style, one after the other on a baseline, starting a new
+/// line at every return (see [`hard_return`] and [`soft_return`]), and in a box where a line
+/// would run past it. It is set from a point or in a box (see [`Frame`]): the point, or the
+/// box's top left corner, is where the layer is placed (see [`Document::add`]).
 ///
 /// [`hard_return`]: crate::hard_return
 /// [`soft_return`]: crate::soft_return
@@ -28,6 +28,8 @@ pub struct Text {
     pub anti_alias: AntiAlias,
     /// Lines or columns, horizontal by default.
     pub orientation: Orientation,
+    /// A point or a box, a point by default.
+    pub frame: Frame,
 }
 
 impl Text {
@@ -38,12 +40,19 @@ impl Text {
             paragraphs: Vec::new(),
             anti_alias: AntiAlias::default(),
             orientation: Orientation::default(),
+            frame: Frame::default(),
         }
     }
 
     /// The text with `text` in `style` added at the end.
     pub fn then(mut self, text: impl Into<String>, style: CharacterStyle) -> Text {
         self.spans.push(Span::new(text, style));
+        self
+    }
+
+    /// The text set in a box `width` by `height` pixels (Paragraph Type, see [`Frame::Box`]).
+    pub fn in_box(mut self, width: f32, height: f32) -> Text {
+        self.frame = Frame::Box { width, height };
         self
     }
 
@@ -85,11 +94,19 @@ impl Text {
     }
 
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
-    /// paragraph styles than paragraphs, or a style is out of Photoshop's ranges (see
-    /// [`CharacterStyle`] and [`ParagraphStyle`]).
+    /// paragraph styles than paragraphs, a style is out of Photoshop's ranges (see
+    /// [`CharacterStyle`] and [`ParagraphStyle`]), or its box isn't more than 0 pixels each way.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
+        }
+        if let Frame::Box { width, height } = self.frame {
+            let size = |v: f32| v.is_finite() && v > 0.0;
+            if !(size(width) && size(height)) {
+                return Err(Error::Invalid(format!(
+                    "a text box needs a width and height over 0 pixels, not {width} by {height}"
+                )));
+            }
         }
         for span in &self.spans {
             span.style.check(units)?;
@@ -135,11 +152,12 @@ impl Text {
         Ok(text)
     }
 
-    /// Sets and draws the text, its lengths in pixels (see [`Text::in_pixels`]), from `origin`,
-    /// the first baseline's origin on the canvas, fitted to the pixels as its anti-aliasing
-    /// says. Fails when the text can't be shaped or drawn.
+    /// Sets and draws the text, its lengths in pixels (see [`Text::in_pixels`]), from `origin`
+    /// on the canvas (see [`Frame`]), fitted to the pixels as its anti-aliasing says. Fails when
+    /// the text can't be shaped or drawn.
     pub(crate) fn set(&self, origin: (f64, f64)) -> Result<Set> {
-        let lines = set_lines(&self.spans, &self.paragraphs, self.orientation)?;
+        let (lines, overflow) =
+            set_lines(&self.spans, &self.paragraphs, self.orientation, self.frame)?;
         let vertical = self.orientation == Orientation::Vertical;
         let aa = self.anti_alias;
         let (ox, oy) = origin;
@@ -239,9 +257,9 @@ impl Text {
         let image = paint(&groups, aa.bilevel())?;
 
         // The text box: across every line with its spaces, from the first line's highest em box
-        // top to the last line's lowest bounding box bottom, grown to hold the ink. In vertical
-        // type: down every column, from half the last column's widest em left of its center to
-        // half the first one's right of its own.
+        // top to the last line's lowest bounding box bottom, grown to hold the ink and the box.
+        // In vertical type: down every column, from half the last column's widest em left of its
+        // center to half the first one's right of its own.
         let start = lines.iter().map(|l| l.left).fold(f64::INFINITY, f64::min);
         let end = lines
             .iter()
@@ -259,7 +277,14 @@ impl Text {
         } else {
             [start, first, end, last]
         };
-        if let Some(i) = ink {
+        let frame = match self.frame {
+            Frame::Point => None,
+            Frame::Box { width, height } => Some([0.0, 0.0, f64::from(width), f64::from(height)]),
+        };
+        if lines.is_empty() {
+            text_box = frame.unwrap_or(text_box);
+        }
+        for i in ink.into_iter().chain(frame) {
             text_box = [
                 text_box[0].min(i[0]),
                 text_box[1].min(i[1]),
@@ -270,6 +295,7 @@ impl Text {
         Ok(Set {
             image,
             text_box,
+            overflow,
             ink: ink.unwrap_or(text_box),
             faux_in_variable_font: self.spans.iter().any(|s| s.style.faux_in_variable_font()),
         })
@@ -286,6 +312,8 @@ pub(crate) struct Set {
     pub(crate) text_box: [f64; 4],
     /// The glyphs' ink in text space; the text box without ink.
     pub(crate) ink: [f64; 4],
+    /// Whether lines were hidden for not fitting in the box.
+    pub(crate) overflow: bool,
     /// Whether a span has faux bold or italic in a variable font.
     pub(crate) faux_in_variable_font: bool,
 }
@@ -617,7 +645,7 @@ mod tests {
             kerning: crate::Kerning::Manual(0),
             ..CharacterStyle::new(&font(name), 32.0)
         };
-        set_lines(&[Span::new(text, style)], &[], Orientation::Vertical).unwrap()
+        point_lines(&[Span::new(text, style)], &[], Orientation::Vertical)
     }
 
     fn near(a: f64, b: f64) -> bool {
@@ -649,7 +677,7 @@ mod tests {
         assert_eq!((lines[0].top, lines[0].bottom), (-16.0, 16.0));
         // Metrics kerning takes the font's proportional vertical metrics (`vpal`): tighter.
         let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0);
-        let lines = set_lines(&[Span::new("あいう", style)], &[], Orientation::Vertical).unwrap();
+        let lines = point_lines(&[Span::new("あいう", style)], &[], Orientation::Vertical);
         assert!(lines[0].width < 90.0, "{}", lines[0].width);
     }
 
@@ -732,7 +760,7 @@ mod tests {
             mojikumi: set,
             ..ParagraphStyle::default()
         };
-        set_lines(&[Span::new(text, style)], &[paragraph], orientation).unwrap()[0].width
+        point_lines(&[Span::new(text, style)], &[paragraph], orientation)[0].width
     }
 
     #[test]
@@ -808,7 +836,7 @@ mod tests {
                 kerning: crate::Kerning::Manual(0),
                 ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
             };
-            set_lines(&[Span::new("あ", style)], &[], Orientation::Horizontal).unwrap()[0].width
+            point_lines(&[Span::new("あ", style)], &[], Orientation::Horizontal)[0].width
         };
         // あ's ink spans 109 to 905 of its 1000 units.
         assert!(near(width(0.0), 20.0));
@@ -825,12 +853,11 @@ mod tests {
                 alignment,
                 ..large.clone()
             };
-            let lines = set_lines(
+            let lines = point_lines(
                 &[Span::new("本", large), Span::new("本", small)],
                 &[],
                 orientation,
-            )
-            .unwrap();
+            );
             let (big, little) = (lines[0].glyphs[0], lines[0].glyphs[1]);
             match orientation {
                 // How far the small one's baseline is above the line's.
@@ -873,7 +900,7 @@ mod tests {
             Span::new("aa", block),
             Span::new("本", upright),
         ];
-        let line = &set_lines(&spans, &[], Orientation::Vertical).unwrap()[0];
+        let line = &point_lines(&spans, &[], Orientation::Vertical)[0];
         // The block takes one em down the column.
         assert!(near(line.width, 60.0));
         let a = 0.563 * 20.0;
@@ -890,7 +917,7 @@ mod tests {
         // Tracking stays across the block: its last character's doesn't reach down the column.
         let mut tracked = spans.clone();
         tracked[1].style.tracking = 200;
-        let line = &set_lines(&tracked, &[], Orientation::Vertical).unwrap()[0];
+        let line = &point_lines(&tracked, &[], Orientation::Vertical)[0];
         assert!(near(line.glyphs[2].x - line.glyphs[1].x, a + 4.0));
         assert!(near(line.width, 60.0));
     }
@@ -930,7 +957,7 @@ mod tests {
                 direction,
                 ..ParagraphStyle::default()
             };
-            let lines = set_lines(&spans, &[paragraph], Orientation::Horizontal).unwrap();
+            let lines = point_lines(&spans, &[paragraph], Orientation::Horizontal);
             lines[0]
                 .reach
                 .iter()
@@ -976,7 +1003,7 @@ mod tests {
                 proportional_metrics,
                 ..style.clone()
             };
-            set_lines(&[Span::new("あい", style)], &[], Orientation::Horizontal).unwrap()[0].width
+            point_lines(&[Span::new("あい", style)], &[], Orientation::Horizontal)[0].width
         };
         assert!(near(width(false), 40.0));
         assert!(width(true) < 39.0, "{}", width(true));
@@ -989,8 +1016,7 @@ mod tests {
             kerning: crate::Kerning::Manual(k),
             ..metrics.clone()
         };
-        let width =
-            |spans: &[Span], orientation| set_lines(spans, &[], orientation).unwrap()[0].width;
+        let width = |spans: &[Span], orientation| point_lines(spans, &[], orientation)[0].width;
         for orientation in [Orientation::Horizontal, Orientation::Vertical] {
             let plain = width(&[Span::new("本！本", metrics.clone())], orientation);
             // −100 after the first 本: the ！ takes its full em, less the kern.
@@ -1017,5 +1043,211 @@ mod tests {
             ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
         };
         assert!(!style(true).features().contains(&("palt", 1)));
+    }
+
+    /// `spans` set from a point, each paragraph in its style from `paragraphs`.
+    fn point_lines(
+        spans: &[Span],
+        paragraphs: &[crate::ParagraphStyle],
+        orientation: Orientation,
+    ) -> Vec<Line> {
+        set_lines(spans, paragraphs, orientation, Frame::Point)
+            .unwrap()
+            .0
+    }
+
+    /// `text` in `style`, every paragraph in `paragraph`, set in a box.
+    fn boxed(
+        text: &str,
+        style: &CharacterStyle,
+        paragraph: crate::ParagraphStyle,
+        orientation: Orientation,
+        (width, height): (f32, f32),
+    ) -> (Vec<Line>, bool) {
+        let spans = [Span::new(text, style.clone())];
+        set_lines(
+            &spans,
+            &[paragraph],
+            orientation,
+            Frame::Box { width, height },
+        )
+        .unwrap()
+    }
+
+    /// The width of `text` in `style` on one line.
+    fn natural(text: &str, style: &CharacterStyle) -> f64 {
+        let spans = [Span::new(text, style.clone())];
+        point_lines(&spans, &[], Orientation::Horizontal)[0].width
+    }
+
+    #[test]
+    fn lines_wrap_at_spaces_that_stay_past_the_box() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let width = natural("aaa bbb", &style);
+        let right = crate::ParagraphStyle {
+            alignment: crate::Alignment::Right,
+            ..Default::default()
+        };
+        let room = (width as f32 + 1.0, 200.0);
+        let (lines, overflow) = boxed("aaa bbb ccc", &style, right, Orientation::Horizontal, room);
+        assert!(!overflow);
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [8, 3]);
+        // The space after "bbb" stays on its line, past the box: "bbb" ends at the right edge.
+        assert!(
+            near(lines[0].left + width, f64::from(room.0)),
+            "{}",
+            lines[0].left
+        );
+        assert!(near(
+            lines[1].left + natural("ccc", &style),
+            f64::from(room.0)
+        ));
+    }
+
+    #[test]
+    fn a_word_too_long_for_its_line_breaks_between_characters() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let room = (natural("abc", &style) as f32 + 0.5, 200.0);
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "abcdefgh",
+            &style,
+            default.clone(),
+            Orientation::Horizontal,
+            room,
+        );
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [3, 3, 2]);
+        // A character wider than the line hides it and the text after it.
+        let (lines, overflow) = boxed(
+            "aa\rWide",
+            &style,
+            default,
+            Orientation::Horizontal,
+            (natural("a", &style) as f32 + 0.5, 200.0),
+        );
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!((glyphs, overflow), (vec![1, 1], true));
+    }
+
+    #[test]
+    fn a_line_doesnt_break_after_a_hyphen() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let room = (natural("well-known", &style) as f32 + 1.0, 200.0);
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "a well-known",
+            &style,
+            default,
+            Orientation::Horizontal,
+            room,
+        );
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [2, 10]);
+    }
+
+    #[test]
+    fn chinese_and_japanese_break_between_any_two_characters() {
+        let style = CharacterStyle {
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0)
+        };
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "日本語の文章",
+            &style,
+            default,
+            Orientation::Horizontal,
+            (70.0, 200.0),
+        );
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [3, 3]);
+        // And between one and a Latin letter, either way: "これはABAB" breaks after これは.
+        let latin = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let spans = [Span::new("これは", style.clone()), Span::new("ABAB", latin)];
+        let room = Frame::Box {
+            width: 70.0,
+            height: 200.0,
+        };
+        let (lines, _) = set_lines(&spans, &[], Orientation::Horizontal, room).unwrap();
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [3, 4]);
+    }
+
+    #[test]
+    fn the_first_baseline_is_the_top_of_d_below_the_box_top() {
+        let noto = font("NotoSans-Regular.ttf");
+        let style = CharacterStyle::new(&noto, 40.0);
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "Hd\rx",
+            &style,
+            default,
+            Orientation::Horizontal,
+            (300.0, 300.0),
+        );
+        let d = f64::from(noto.default_instance().metrics().d_height) * 40.0;
+        assert!(near(lines[0].baseline, d), "{}", lines[0].baseline);
+        // The next one a leading lower, as in point type.
+        assert!(near(lines[1].baseline, d + 48.0));
+    }
+
+    #[test]
+    fn lines_below_the_box_are_hidden() {
+        let noto = font("NotoSans-Regular.ttf");
+        let style = CharacterStyle::new(&noto, 20.0);
+        let d = f64::from(noto.default_instance().metrics().d_height) * 20.0;
+        // Baselines at d, d + 24 and d + 48: a box down to the second keeps two.
+        let room = (300.0, (d + 24.0) as f32);
+        let default = crate::ParagraphStyle::default();
+        let (lines, overflow) = boxed("a\rb\rc", &style, default, Orientation::Horizontal, room);
+        assert_eq!((lines.len(), overflow), (2, true));
+        let t = Text::new("a\rb\rc", style).in_box(room.0, room.1);
+        let set = t.set((0.0, 0.0)).unwrap();
+        assert!(set.overflow);
+        // The text box holds the box.
+        assert!(set.text_box[3] >= f64::from(room.1) && set.text_box[0] <= 0.0);
+    }
+
+    #[test]
+    fn columns_wrap_at_the_box_bottom_from_its_right_edge() {
+        let jp = font("NotoSansJP-Regular.ttf");
+        let style = CharacterStyle {
+            kerning: crate::Kerning::Manual(0),
+            ..CharacterStyle::new(&jp, 20.0)
+        };
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "あいうえお",
+            &style,
+            default,
+            Orientation::Vertical,
+            (100.0, 50.0),
+        );
+        let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
+        assert_eq!(glyphs, [2, 2, 1]);
+        // The first column's center: the top of d less half the cap height in from the right.
+        let m = jp.default_instance().metrics();
+        let inset = (f64::from(m.d_height) - f64::from(m.cap_height) / 2.0) * 20.0;
+        assert!(
+            near(-lines[0].baseline, 100.0 - inset),
+            "{}",
+            lines[0].baseline
+        );
+        assert!(near(lines[1].baseline - lines[0].baseline, 24.0));
+    }
+
+    #[test]
+    fn a_box_is_more_than_0_pixels_each_way() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        for (w, h) in [(0.0, 10.0), (10.0, -1.0), (f32::NAN, 10.0)] {
+            let t = Text::new("a", style.clone()).in_box(w, h);
+            assert!(t.in_pixels(units).is_err(), "{w} {h}");
+        }
     }
 }

@@ -73,7 +73,8 @@ pub struct Layer {
     /// What the layer holds.
     pub content: Content,
     /// Where the content sits, in pixels from the canvas's top left corner: an image's top left
-    /// corner, in whole pixels, or text's first baseline origin, anywhere.
+    /// corner, in whole pixels, or text's point or box's top left corner, anywhere (see
+    /// [`Frame`](crate::Frame)).
     pub position: (f32, f32),
     /// The name in the Layers panel. Without one, a type layer is named by its text as Photoshop
     /// names one, with a space for each return, and a raster layer "Layer" and its number from
@@ -320,6 +321,11 @@ impl Document {
                 } else {
                     let index = self.entries.iter().filter(|e| e.text.is_some()).count();
                     let tysh = tysh::tysh(&text, (x, y), index as i32, &set).map_err(in_layer)?;
+                    if set.overflow {
+                        self.warnings.push(Warning::Overflow {
+                            layer: name.clone(),
+                        });
+                    }
                     if set.faux_in_variable_font {
                         self.warnings.push(Warning::FauxStyleInVariableFont {
                             layer: name.clone(),

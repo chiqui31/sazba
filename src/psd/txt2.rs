@@ -22,13 +22,26 @@ use super::props::{character, paragraph, txt2_dict};
 use super::runs::{manual_kerns, paragraph_runs, style_runs, written_text};
 use crate::layout::paragraph_style;
 use crate::text::Text;
-use crate::{Orientation, Result};
+use crate::{Frame, Orientation, Result};
 
 /// The `Txt2` version written: Photoshop 2026's.
 const VERSION: i64 = 14;
 
 /// The name of the default style sheets.
 const NORMAL: &str = "Normal RGB";
+
+/// A closed path through `corners` as `Txt2` writes it: a cubic segment from each corner to the
+/// next, its handles on its ends, 8 numbers each (start, two handles, end).
+fn polygon(corners: &[(f64, f64)]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(corners.len() * 8);
+    for (i, &a) in corners.iter().enumerate() {
+        let b = corners[(i + 1) % corners.len()];
+        for (x, y) in [a, a, b, b] {
+            out.extend([x, y]);
+        }
+    }
+    out
+}
 
 /// The `Txt2` block of a document's type layers, in the order of their `TextIndex`, padded with
 /// spaces to a multiple of 4 bytes. `None` without type layers.
@@ -69,19 +82,41 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
             )])
         })
         .collect();
-    // A point frame: its orientation (`/1` 2 for vertical type, absent for horizontal), no
-    // path, the point type's path range and path data.
+    // A frame: a point's has no path; a box's is marked `/0` 1, and its path is the box from
+    // (0, 0). Then the orientation (`/1` 2 for vertical type, absent for horizontal), the path
+    // range and the path data: -1 for a point, -2 for a box.
     let frame = |t: &Text| {
+        let mut out = Vec::new();
         let mut data = Vec::new();
+        let kind = match t.frame {
+            Frame::Point => -1,
+            Frame::Box { width, height } => {
+                let (w, h) = (f64::from(width), f64::from(height));
+                out.push((
+                    "1",
+                    dict([(
+                        "0",
+                        reals(&polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)])),
+                    )]),
+                ));
+                data.push(("0", E::Int(1)));
+                -2
+            }
+        };
         if t.orientation == Orientation::Vertical {
             data.push(("1", E::Int(2)));
         }
-        data.push(("6", reals(&[-1.0, -1.0])));
+        data.push(("6", reals(&[f64::from(kind), f64::from(kind)])));
         data.push((
             "11",
-            dict([("4", E::Int(-1)), ("18", real(-1.0)), ("22", real(0.025))]),
+            dict([
+                ("4", E::Int(i64::from(kind))),
+                ("18", real(f64::from(kind))),
+                ("22", real(0.025)),
+            ]),
         ));
-        dict([("0", dict([("2", E::Dict(data))]))])
+        out.push(("2", E::Dict(data)));
+        dict([("0", E::Dict(out))])
     };
     // One style sheet, the normal one.
     let sheets = |key: &'static str, properties: E| {
@@ -266,8 +301,8 @@ mod tests {
         }
         // Photoshop's own type turns contextual alternates on (keys 20 and 27) and stands Latin
         // upright in vertical type (key 35 at 1), and its default style turns them off (35 at
-        // 2). Its own paragraphs allow 8 consecutive hyphenated lines, and its default style
-        // allows none.
-        assert_eq!(differ, ["20", "27", "35", "13"]);
+        // 2). Sazba's paragraphs turn hyphenation off (key 9). Photoshop's own paragraphs allow
+        // 8 consecutive hyphenated lines, and its default style allows none.
+        assert_eq!(differ, ["20", "27", "35", "9", "13"]);
     }
 }

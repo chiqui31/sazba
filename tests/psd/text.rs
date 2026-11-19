@@ -4,7 +4,7 @@ use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{layer_image, saved, solid};
 use sazba::{
     AntiAlias, Canvas, CharacterAlignment, CharacterStyle, Document, Font, Instance, Layer,
-    Orientation, Text, Unit,
+    Orientation, Text, Unit, Warning,
 };
 
 fn instance(name: &str) -> Instance {
@@ -424,4 +424,50 @@ fn type_is_merged_with_the_text_gamma() {
         }
     }
     assert!(lighter > 10, "{lighter}");
+}
+
+#[test]
+fn paragraph_type_is_written_with_its_box() {
+    let t = point("Hamburg Bremen Kiel", &noto(), 24.0).in_box(120.0, 30.0);
+    let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
+    doc.add(Layer::text(t, (10.5, 20.0))).unwrap();
+    // Two lines wrap, the third is hidden.
+    assert_eq!(
+        doc.warnings(),
+        [Warning::Overflow {
+            layer: "Hamburg Bremen Kiel".into()
+        }]
+    );
+    let psd = read(&saved(&doc, false).unwrap());
+    let (tysh, e) = type_of(&psd, 0);
+    // The box's top left corner is the origin of text space.
+    assert_eq!(tysh.transform, [1.0, 0.0, 0.0, 1.0, 10.5, 20.0]);
+    let bounds = rect(tysh.text.get("bounds"));
+    assert!(bounds[0] <= 0.0 && bounds[1] <= 0.0 && bounds[2] >= 120.0 && bounds[3] >= 30.0);
+    let frame = e.at("EngineDict/Rendered/Shapes/Children/0");
+    assert_eq!(frame.at("ShapeType"), &Engine::Int(1));
+    assert_eq!(frame.at("Cookie/Photoshop/ShapeType"), &Engine::Int(1));
+    assert_eq!(frame.at("Cookie/Photoshop/Base/ShapeType"), &Engine::Int(1));
+    assert_eq!(
+        frame.at("Cookie/Photoshop/BoxBounds"),
+        &Engine::Array([0.0, 0.0, 120.0, 30.0].map(Engine::Real).to_vec())
+    );
+    // Txt2's frame: a box (`/0` 1), its four sides as the path, path range and data -2.
+    let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+    let frame = txt2.at("0/8/0/0/0");
+    assert_eq!(frame.at("2/0"), &Engine::Int(1));
+    assert_eq!(frame.at("2/6"), &Engine::Array(vec![Engine::Real(-2.0); 2]));
+    assert_eq!(frame.at("2/11/4"), &Engine::Int(-2));
+    let Engine::Array(path) = frame.at("1/0") else {
+        panic!("no path");
+    };
+    let corners: Vec<f64> = path
+        .chunks(8)
+        .flat_map(|segment| segment[..2].to_vec())
+        .map(|v| match v {
+            Engine::Real(v) => v,
+            v => panic!("{v:?}"),
+        })
+        .collect();
+    assert_eq!(corners, [0.0, 0.0, 120.0, 0.0, 120.0, 30.0, 0.0, 30.0]);
 }

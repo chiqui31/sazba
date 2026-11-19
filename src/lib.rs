@@ -17,7 +17,7 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, JapaneseForms, Kerning,
+    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, Frame, JapaneseForms, Kerning,
     Language, Mojikumi, Orientation, ParagraphStyle, Position, Span, ambiguous_return, hard_return,
     soft_return,
 };
@@ -86,6 +86,12 @@ pub enum Warning {
         /// Each character with its byte offset in the layer's text.
         returns: Vec<(usize, char)>,
     },
+    /// Type layer `layer`'s box is too small for its text: the lines that don't fit are hidden
+    /// (Photoshop's overflow), and shown again when the box grows.
+    Overflow {
+        /// The layer's name.
+        layer: String,
+    },
 }
 
 impl std::fmt::Display for Warning {
@@ -108,6 +114,11 @@ impl std::fmt::Display for Warning {
                 }
                 Ok(())
             }
+            Warning::Overflow { layer } => write!(
+                f,
+                "layer {layer:?}: the text box is too small for the text, whose last lines are \
+                 hidden"
+            ),
         }
     }
 }

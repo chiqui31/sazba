@@ -4,7 +4,8 @@
 //! become glyphs through the font's `cmap`, then its `GSUB` substitutions (ligatures, contextual
 //! forms, Arabic joining) and `GPOS` positions (kerning, mark placement) apply. One script and one
 //! direction are used for all of it: the script of its first character that has one, and that
-//! script's direction (left to right when no character has a script).
+//! script's direction (left to right when no character has a script). Chinese, Japanese and
+//! Korean text is shaped without contextual alternates (`calt`), as Photoshop shapes it.
 
 use crate::{Error, Instance, Language, Result, font::tag_of};
 
@@ -56,8 +57,53 @@ pub(crate) enum Flow {
     Down,
 }
 
+/// The byte ranges of `text` in Chinese, Japanese or Korean (see [`east_asian`]): text cut where
+/// its script changes, spaces, digits and punctuation joining the script before them (the one
+/// after them at the start).
+fn east_asian_runs(text: &str) -> Vec<std::ops::Range<usize>> {
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    // The script of the run so far, `None` while it has only neutral characters.
+    let mut current: Option<bool> = None;
+    let mut start = 0;
+    for (at, c) in text.char_indices() {
+        let script = if east_asian(c) {
+            Some(true)
+        } else if c.is_alphabetic() {
+            Some(false)
+        } else {
+            None
+        };
+        match (current, script) {
+            (Some(a), Some(b)) if a != b => {
+                if a {
+                    runs.push(start..at);
+                }
+                start = at;
+                current = script;
+            }
+            (None, Some(_)) => current = script,
+            _ => {}
+        }
+    }
+    if current == Some(true) {
+        runs.push(start..text.len());
+    }
+    runs
+}
+
+/// Whether `c` is Chinese, Japanese or Korean: an ideograph, kana, Hangul, or the punctuation and
+/// full-width forms set with them.
+fn east_asian(c: char) -> bool {
+    super::breaks::chinese_or_japanese(c)
+        || matches!(
+            u32::from(c),
+            0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xAC00..=0xD7FF
+        )
+}
+
 /// Shapes `text` as [`shape`] does, in direction `flow`, the characters in byte ranges `fixed`
-/// without the font's proportional widths (`palt`, `vpal`).
+/// without the font's proportional widths (`palt`, `vpal`), and Chinese, Japanese and Korean
+/// text without contextual alternates (see [`east_asian_runs`]).
 pub(crate) fn shape_in<S: AsRef<str>>(
     instance: &Instance,
     text: &str,
@@ -79,6 +125,13 @@ pub(crate) fn shape_in<S: AsRef<str>>(
                 range.clone(),
             ));
         }
+    }
+    for range in east_asian_runs(text) {
+        features.push(harfrust::Feature::new(
+            harfrust::Tag::new(b"calt"),
+            0,
+            range,
+        ));
     }
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
@@ -288,5 +341,22 @@ mod tests {
             &[("", 0), ("ligature", 0), ("zzzz", 1)],
         );
         assert_eq!(summary(&glyphs), [(260, 0, 602)]);
+    }
+
+    #[test]
+    fn east_asian_text_is_shaped_without_contextual_alternates() {
+        // Noto Sans KR's `calt` sets a space between two syllables 0.28 em wide; Photoshop keeps
+        // the space's own 0.224 em.
+        let glyphs = shaped("NotoSansKR-Regular.ttf", "가 나", &[("calt", 1)]);
+        assert!((glyphs[1].advance - 0.224).abs() < 1e-6, "{glyphs:?}");
+        // Spaces, digits and punctuation join the script before them.
+        fn runs(text: &str) -> Vec<&str> {
+            east_asian_runs(text)
+                .into_iter()
+                .map(|r| &text[r])
+                .collect()
+        }
+        assert_eq!(runs("Hi 가 나. ok 中文 1"), ["가 나. ", "中文 1"]);
+        assert_eq!(runs("… 가a"), ["… 가"]);
     }
 }

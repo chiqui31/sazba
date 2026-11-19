@@ -29,6 +29,52 @@ pub fn ambiguous_return(c: char) -> bool {
     matches!(c, '\u{c}' | '\u{85}' | '\u{1c}'..='\u{1e}')
 }
 
+/// Whether `c` is a breaking space: U+0020, a tab, U+1680, U+2000 to U+200A except the figure
+/// space (U+2007), and U+205F. A line may end after one, and where it does the space stays at its
+/// end. No-break spaces and the ideographic space are not breaking spaces.
+pub(crate) fn breaking_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200a}' | '\u{205f}'
+    )
+}
+
+/// Whether a line may end between `a` and `b`, as Photoshop breaks a line in a box:
+///
+/// * after breaking spaces ([`breaking_space`]);
+/// * before and after an ideographic space (U+3000), which is set as a character;
+/// * after a zero-width space (U+200B);
+/// * between two Chinese or Japanese characters (ideographs, kana and their punctuation), and
+///   between one and a letter or digit. Korean breaks at its spaces.
+///
+/// Never after a hyphen or a dash between words.
+pub(crate) fn may_break(a: char, b: char) -> bool {
+    (breaking_space(a) && !breaking_space(b))
+        || a == '\u{3000}'
+        || (b == '\u{3000}' && !breaking_space(a))
+        || (a == '\u{200b}' && !breaking_space(b))
+        || (chinese_or_japanese(a) && (chinese_or_japanese(b) || b.is_alphanumeric()))
+        || (a.is_alphanumeric() && chinese_or_japanese(b))
+}
+
+/// Whether `c` is a Chinese or Japanese character: an ideograph, kana, or the punctuation and
+/// full-width forms set with them.
+pub(crate) fn chinese_or_japanese(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x2E80..=0x2FDF
+            | 0x3001..=0x303F
+            | 0x3040..=0x30FF
+            | 0x31C0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF01..=0xFF60
+            | 0x20000..=0x3FFFF
+    )
+}
+
 /// A character of spans' text as a PSD writes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Written {

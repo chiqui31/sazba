@@ -210,9 +210,10 @@ pub(super) fn character(
     ]
 }
 
-/// A paragraph's properties: `style`'s, and Photoshop's defaults for the rest. Every hyphenation
-/// and spacing value is written: a reader takes a missing one as 0 (no word spacing to justify
-/// with).
+/// A paragraph's properties: `style`'s, and Photoshop's defaults for the rest, except that
+/// hyphenation is off: lines in a box break at spaces and between characters only. Every
+/// hyphenation and spacing value is written: a reader takes a missing one as 0 (no word spacing
+/// to justify with).
 pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
     // 0 the paragraph's start, 1 its end, 2 center: in a right-to-left paragraph, 0 is right.
     let rtl = style.direction == Direction::RightToLeft;
@@ -230,7 +231,7 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         both("SpaceAfter", "5", real32(style.space_after)),
         both("AutoLeading", "7", real32(style.auto_leading)),
         both("LeadingType", "8", E::Int(0)),
-        both("AutoHyphenate", "9", E::Bool(true)),
+        both("AutoHyphenate", "9", E::Bool(false)),
         both("HyphenatedWordSize", "10", E::Int(6)),
         both("PreHyphen", "11", E::Int(2)),
         both("PostHyphen", "12", E::Int(2)),

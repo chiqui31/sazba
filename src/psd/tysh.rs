@@ -12,10 +12,10 @@ use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
 use crate::text::{Set, Text};
-use crate::{AntiAlias, CharacterStyle, Orientation, ParagraphStyle, Result};
+use crate::{AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result};
 
-/// The `TySh` block: version 1, the transform (a move to the origin), the text descriptor,
-/// the warp descriptor (none), and the warped box (zeros: no warp).
+/// The `TySh` block: version 1, the transform (a move to the point or the box's top left corner),
+/// the text descriptor, the warp descriptor (none), and the warped box (zeros: no warp).
 pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Result<Vec<u8>> {
     let vertical = t.orientation == Orientation::Vertical;
     let (text_box, ink) = (set.text_box, set.ink);
@@ -78,7 +78,8 @@ fn anti_alias(a: AntiAlias) -> (&'static str, i64) {
 }
 
 /// The layer's EngineData: its text, the paragraph and style runs over it, its anti-aliasing,
-/// the point frame, and the resources (fonts and default sheets).
+/// the frame (shape type 0 with its point, or 1 with its box), and the resources (fonts and
+/// default sheets).
 fn engine_data(t: &Text) -> Result<E> {
     // Runs count UTF-16 units.
     let text = written_text(t);
@@ -172,8 +173,18 @@ fn engine_data(t: &Text) -> Result<E> {
     // type horizontally.
     let vertical = t.orientation == Orientation::Vertical;
     let direction = E::Int(if vertical { 2 } else { 0 });
+    let (shape, place) = match t.frame {
+        Frame::Point => (0, ("PointBase", reals(&[0.0, 0.0]))),
+        Frame::Box { width, height } => (
+            1,
+            (
+                "BoxBounds",
+                reals(&[0.0, 0.0, f64::from(width), f64::from(height)]),
+            ),
+        ),
+    };
     let frame = dict([
-        ("ShapeType", E::Int(0)),
+        ("ShapeType", E::Int(shape)),
         ("Procession", E::Int(i64::from(vertical))),
         (
             "Lines",
@@ -187,12 +198,12 @@ fn engine_data(t: &Text) -> Result<E> {
             dict([(
                 "Photoshop",
                 dict([
-                    ("ShapeType", E::Int(0)),
-                    ("PointBase", reals(&[0.0, 0.0])),
+                    ("ShapeType", E::Int(shape)),
+                    place,
                     (
                         "Base",
                         dict([
-                            ("ShapeType", E::Int(0)),
+                            ("ShapeType", E::Int(shape)),
                             ("TransformPoint0", reals(&[1.0, 0.0])),
                             ("TransformPoint1", reals(&[0.0, 1.0])),
                             ("TransformPoint2", reals(&[0.0, 0.0])),

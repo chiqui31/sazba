@@ -1,7 +1,8 @@
-//! Setting spans on lines: each glyph's place and size in text space (pixels, the origin at the
-//! start of the first baseline, y down), each span's reach along its line, and each line's box.
-//! Vertical type sets columns instead (see [`Orientation`]): the origin is the top of the first
-//! column's center, and columns follow each other right to left.
+//! Setting spans on lines: each glyph's place and size in text space (pixels, y down), each span's
+//! reach along its line, and each line's box. The origin is the point of Point Type, where the
+//! first baseline starts, or the top left corner of Paragraph Type's box (see [`Frame`]).
+//! Vertical type sets columns instead (see [`Orientation`]), which follow each other right to
+//! left; there the point is the top of the first column's center.
 //!
 //! * **Runs.** Consecutive spans in the same font with the same shaping features are shaped
 //!   together, so kerning, ligatures and joining carry across a change of color, size or
@@ -28,11 +29,13 @@
 //! * **Scales and shift.** The horizontal scale widens glyphs and advances, the vertical scale
 //!   heightens glyphs from the baseline, and the baseline shift moves a span up. Character
 //!   alignment moves a smaller span across the line (see [`CharacterAlignment`]).
-//! * **Lines.** Text is cut into lines at every return (`breaks.rs`). The first baseline is the
-//!   origin's; each next one is lower by its line's leading, the largest of its characters'
-//!   (see [`CharacterStyle::leading`]). A paragraph's first line is also lower by the space after
-//!   the previous paragraph and the space before its own. An empty line takes the leading of
-//!   the return that ends it.
+//! * **Lines.** Text is cut into lines at every return (`breaks.rs`), and in a box where a line
+//!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box the top of
+//!   `d` below its top (see [`first_baseline`]); each next one is lower by its line's leading,
+//!   the largest of its characters' (see [`CharacterStyle::leading`]). A paragraph's first line
+//!   is also lower by the space after the previous paragraph and the space before its own. An
+//!   empty line takes the leading of the return that ends it. In a box, lines below it are
+//!   hidden.
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
 //!   [`Alignment`]); in a column, left is top and right is bottom.
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
@@ -104,8 +107,7 @@ pub(crate) struct Placed {
 /// along the line, from where it starts.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Line {
-    /// Where it is across: its baseline below the first line's, or how far its center is left
-    /// of the first column's.
+    /// Where it is across: its baseline below the origin, or how far its center is left of it.
     pub(crate) baseline: f64,
     /// Where it starts along: right of the origin, or below it.
     pub(crate) left: f64,
@@ -128,65 +130,321 @@ pub(crate) fn paragraph_style(styles: &[ParagraphStyle], i: usize) -> ParagraphS
     styles.get(i).or(styles.last()).cloned().unwrap_or_default()
 }
 
-/// Sets `spans` on as many lines (columns, in vertical type) as their returns make, each
-/// paragraph in its style from `styles` (see [`paragraph_style`]). Fails when a run can't be
-/// shaped.
+/// What text is set in: a point or a box, Photoshop's Point Type and Paragraph Type.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Frame {
+    /// A point (Point Type): a new line at every return only. The point is the first
+    /// baseline's origin, or in vertical type the top of the first column's center.
+    #[default]
+    Point,
+    /// A box (Paragraph Type), in pixels: lines also wrap where they would run past its sides,
+    /// columns past its bottom. The box's top left corner is where the text is placed. Text that
+    /// doesn't fit in it is hidden, from the first line below its bottom or the first character
+    /// wider than its lines; Photoshop shows it again when the box grows.
+    Box {
+        /// The box's width, in pixels: more than 0.
+        width: f32,
+        /// The box's height, in pixels: more than 0.
+        height: f32,
+    },
+}
+
+/// How far past a box's edge a baseline (a column's edge, in vertical type) may be and its line
+/// still be shown, in pixels.
+const OVERFLOW_SLACK: f64 = 0.5;
+
+/// How far a line may run past its box's room and still fit, in pixels: rounding.
+const FIT_SLACK: f64 = 1e-6;
+
+/// Sets `spans` on lines (columns, in vertical type), each paragraph in its style from `styles`
+/// (see [`paragraph_style`]): a new line at every return, and in a box where a line would run
+/// past it (see [`wrap`]). Also says whether lines were hidden for not fitting in the box.
+/// Fails when a run can't be shaped.
 pub(crate) fn set_lines(
     spans: &[Span],
     styles: &[ParagraphStyle],
     orientation: Orientation,
-) -> Result<Vec<Line>> {
+    frame: Frame,
+) -> Result<(Vec<Line>, bool)> {
     let vertical = orientation == Orientation::Vertical;
     let mut optical = Optical::default();
     let mut lines: Vec<Line> = Vec::new();
     let mut space_after = 0.0;
+    // A box's length along the lines, and across them.
+    let room = match frame {
+        Frame::Point => None,
+        Frame::Box { width, height } => {
+            let (width, height) = (f64::from(width), f64::from(height));
+            Some(if vertical {
+                (height, width)
+            } else {
+                (width, height)
+            })
+        }
+    };
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
-        let mut line = set_line(&l.spans, l.end, &ps, &mut optical, vertical)?;
-        // The line's leading: the largest of its spans', else its return's.
-        let leading = |s: &Span| s.style.leading.unwrap_or(ps.auto_leading * s.style.size);
-        let leading = l
-            .spans
-            .iter()
-            .filter(|s| !s.text.is_empty())
-            .map(leading)
-            .reduce(f32::max)
-            .or(l.spans.get(l.end).map(leading))
-            .unwrap_or(0.0);
-        line.baseline = match lines.last() {
-            Some(previous) => {
-                let space = if l.first {
-                    space_after + ps.space_before
-                } else {
-                    0.0
+        let (pieces, cut_short) = match room {
+            Some((along, _)) => wrap(&l, &ps, &mut optical, vertical, along)?,
+            None => {
+                let (line, _) = set_line(&l.spans, l.end, &ps, &mut optical, vertical)?;
+                let piece = Wrapped {
+                    content: (0.0, line.width),
+                    line,
+                    spans: l.spans.clone(),
+                    first: l.first,
                 };
-                previous.baseline + f64::from(leading) + f64::from(space)
+                (vec![piece], false)
             }
-            None => 0.0,
         };
-        space_after = ps.space_after;
-        let first = if l.first { ps.first_line_indent } else { 0.0 };
-        let left = f64::from(first)
-            + match ps.alignment {
-                Alignment::Left => f64::from(ps.start_indent),
-                Alignment::Center => -line.width / 2.0,
-                Alignment::Right => -line.width - f64::from(ps.end_indent),
+        for piece in pieces {
+            let Wrapped {
+                mut line,
+                spans: line_spans,
+                first,
+                content,
+            } = piece;
+            // The spans that size the line: those with text, else its return's.
+            let mut sized: Vec<&Span> = line_spans.iter().filter(|s| !s.text.is_empty()).collect();
+            if sized.is_empty() {
+                sized.extend(line_spans.get(l.end));
+            }
+            // The line's leading: the largest of its spans'.
+            let leading = sized
+                .iter()
+                .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
+                .fold(0.0, f32::max);
+            line.baseline = match (lines.last(), room) {
+                (Some(previous), _) => {
+                    let space = if first {
+                        space_after + ps.space_before
+                    } else {
+                        0.0
+                    };
+                    previous.baseline + f64::from(leading) + f64::from(space)
+                }
+                (None, None) => 0.0,
+                // The first column's center: the first baseline's offset less half the cap
+                // height inside the box's right edge.
+                (None, Some((_, across))) if vertical => {
+                    let (offset, cap) = first_baseline(&sized);
+                    offset - cap / 2.0 - across
+                }
+                (None, Some(_)) => first_baseline(&sized).0,
             };
-        line.left = left;
-        for g in &mut line.glyphs {
-            if vertical {
-                (g.x, g.y) = (g.x - line.baseline, g.y + left);
-            } else {
-                (g.x, g.y) = (g.x + left, g.y + line.baseline);
+            if let Some((_, across)) = room {
+                let hidden = if vertical {
+                    -line.baseline - line.bottom < -OVERFLOW_SLACK
+                } else {
+                    line.baseline > across + OVERFLOW_SLACK
+                };
+                if hidden {
+                    return Ok((lines, true));
+                }
+            }
+            space_after = ps.space_after;
+            let indent = if first { ps.first_line_indent } else { 0.0 };
+            let (indent, start, end) = (
+                f64::from(indent),
+                f64::from(ps.start_indent),
+                f64::from(ps.end_indent),
+            );
+            let left = match room {
+                // A point: each line aligned on it, then the first line moved by its indent.
+                None => {
+                    indent
+                        + match ps.alignment {
+                            Alignment::Left => start,
+                            Alignment::Center => -line.width / 2.0,
+                            Alignment::Right => -line.width - end,
+                        }
+                }
+                // A box: each line aligned between its indents.
+                Some((along, _)) => {
+                    let (lo, hi) = (start + indent, along - end);
+                    let width = content.1 - content.0;
+                    let at = match ps.alignment {
+                        Alignment::Left => lo,
+                        Alignment::Center => (lo + hi - width) / 2.0,
+                        Alignment::Right => hi - width,
+                    };
+                    at - content.0
+                }
+            };
+            line.left = left;
+            for g in &mut line.glyphs {
+                if vertical {
+                    (g.x, g.y) = (g.x - line.baseline, g.y + left);
+                } else {
+                    (g.x, g.y) = (g.x + left, g.y + line.baseline);
+                }
+            }
+            for (a, b) in line.reach.iter_mut().flatten() {
+                *a += left;
+                *b += left;
+            }
+            lines.push(line);
+        }
+        if cut_short {
+            return Ok((lines, true));
+        }
+    }
+    Ok((lines, false))
+}
+
+/// A box's first baseline below its top, in the default "Ascent" mode, for a first line of
+/// `spans`: the highest top of `d` among them, at its size and baseline shift (the vertical scale
+/// left out), faux bold lowering it by half its stroke. Also the largest cap height, which
+/// places the first column in vertical type.
+fn first_baseline(spans: &[&Span]) -> (f64, f64) {
+    let (mut offset, mut cap) = (0.0_f64, 0.0_f64);
+    for s in spans {
+        let st = &s.style;
+        let m = st.font.metrics();
+        let (size, shift) = st.placed_size();
+        let (size, shift) = (f64::from(size), f64::from(shift));
+        let bold = if st.faux_bold {
+            f64::from(FAUX_BOLD) / 2.0 * size
+        } else {
+            0.0
+        };
+        offset = offset.max(f64::from(m.d_height) * size + shift.max(0.0) + bold);
+        cap = cap.max(f64::from(m.cap_height) * size);
+    }
+    (offset, cap)
+}
+
+/// A line as wrapped in a box: set, with its spans (see [`breaks::LineSpans`]), whether it
+/// starts its paragraph, and where the text that it is aligned by starts and ends along it.
+struct Wrapped {
+    line: Line,
+    spans: Vec<Span>,
+    first: bool,
+    content: (f64, f64),
+}
+
+/// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
+/// `ps` (Photoshop's single-line composer). Each line takes as many characters as fit between
+/// its indents, and ends at the last place it may break before the first one that doesn't fit
+/// (see [`breaks::may_break`]), or before that character when there is none. A character fits
+/// without the space after it. Breaking spaces where a line wraps stay at its end and take no
+/// room. A line whose first character doesn't fit isn't set: it and the text after it don't fit
+/// in the box, which the second value says.
+fn wrap(
+    l: &breaks::LineSpans,
+    ps: &ParagraphStyle,
+    optical: &mut Optical,
+    vertical: bool,
+    along: f64,
+) -> Result<(Vec<Wrapped>, bool)> {
+    let chars: Vec<char> = l.spans.iter().flat_map(|s| s.text.chars()).collect();
+    let mut block = Vec::with_capacity(chars.len());
+    for s in &l.spans {
+        let tcy = vertical && s.style.tate_chu_yoko;
+        block.extend(std::iter::repeat_n(tcy, s.text.chars().count()));
+    }
+    // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block.
+    let breakable = |i: usize| {
+        i > 0
+            && i < chars.len()
+            && breaks::may_break(chars[i - 1], chars[i])
+            && !(block[i - 1] && block[i])
+    };
+    let (whole, measures) = set_line(&l.spans, l.end, ps, optical, vertical)?;
+    let mut whole = Some(whole);
+    let mut out = Vec::new();
+    let mut start = 0;
+    loop {
+        let first = l.first && start == 0;
+        let indent = if first { ps.first_line_indent } else { 0.0 };
+        let room = along - f64::from(ps.start_indent + ps.end_indent + indent);
+        // The longest stretch from `start` that fits, ending where it may break.
+        let mut end = chars.len();
+        let (mut width, mut last) = (0.0, None);
+        let from = measures.partition_point(|m| m.index < start);
+        if let Some(m) = measures.get(from) {
+            let blank = chars
+                .get(m.index)
+                .is_some_and(|&c| breaks::breaking_space(c));
+            if !blank && m.width > room + FIT_SLACK {
+                return Ok((out, true));
             }
         }
-        for (a, b) in line.reach.iter_mut().flatten() {
-            *a += left;
-            *b += left;
+        for m in &measures[from..] {
+            if m.index > start && breakable(m.index) {
+                last = Some(m.index);
+            }
+            let blank = chars
+                .get(m.index)
+                .is_some_and(|&c| breaks::breaking_space(c));
+            if !blank && m.index > start && width + m.width > room + FIT_SLACK {
+                end = last.unwrap_or(m.index);
+                break;
+            }
+            width += m.width + m.after;
         }
-        lines.push(line);
+        // Set as it is, ending at an earlier break while it doesn't fit.
+        loop {
+            let wrapped = end < chars.len();
+            let spans = cut(&l.spans, start..end);
+            let (line, ms) = match whole.take() {
+                Some(line) if start == 0 && !wrapped => (line, measures.clone()),
+                _ => set_line(&spans, l.end, ps, optical, vertical)?,
+            };
+            let content = if wrapped {
+                content(&ms, &chars[start..end])
+            } else {
+                (0.0, line.width)
+            };
+            let earlier = (start + 1..end).rev().find(|&i| breakable(i));
+            match earlier {
+                Some(b) if content.1 - content.0 > room + FIT_SLACK => end = b,
+                _ => {
+                    out.push(Wrapped {
+                        line,
+                        spans,
+                        first,
+                        content,
+                    });
+                    break;
+                }
+            }
+        }
+        if end >= chars.len() {
+            return Ok((out, false));
+        }
+        start = end;
     }
-    Ok(lines)
+}
+
+/// Where the text of a wrapped line starts and ends along it, without the breaking spaces it
+/// ends on: `measures` are its characters' (`chars`).
+fn content(measures: &[Measure], chars: &[char]) -> (f64, f64) {
+    let trailing = chars
+        .iter()
+        .rposition(|&c| !breaks::breaking_space(c))
+        .map_or(0, |i| i + 1);
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for m in measures.iter().filter(|m| m.index < trailing) {
+        lo = lo.min(m.start);
+        hi = hi.max(m.start + m.width);
+    }
+    if lo.is_finite() { (lo, hi) } else { (0.0, 0.0) }
+}
+
+/// `spans` cut to characters `range` of their text, each span kept, empty when it has none.
+fn cut(spans: &[Span], range: std::ops::Range<usize>) -> Vec<Span> {
+    let mut at = 0;
+    spans
+        .iter()
+        .map(|s| {
+            let n = s.text.chars().count();
+            let (from, to) = (range.start.clamp(at, at + n), range.end.clamp(at, at + n));
+            let text: String = s.text.chars().skip(from - at).take(to - from).collect();
+            at += n;
+            Span::new(text, s.style.clone())
+        })
+        .collect()
 }
 
 /// What a character is, for the space set after it.
@@ -210,6 +468,8 @@ struct Cluster {
     block: bool,
     /// The character as typed, if the cluster starts one.
     character: Option<char>,
+    /// Its first character's index in the line's characters.
+    index: usize,
     /// The piece of text it was shaped in, and its offset in the line's text: in a piece set right
     /// to left, the character drawn after it comes before it in the text.
     run: usize,
@@ -234,15 +494,30 @@ fn is_space(c: char) -> bool {
     )
 }
 
+/// A character's room along its line (a Tate-Chu-Yoko block's, for the block), for wrapping.
+#[derive(Clone, Copy, Debug)]
+struct Measure {
+    /// Its first character's index in the line's characters: it holds the characters up to the
+    /// next measure's.
+    index: usize,
+    /// Where it starts along the line, and its length: its advances and the Japanese spacing
+    /// around it.
+    start: f64,
+    width: f64,
+    /// The space after it: tracking, letter spacing and the kerning of the pair it starts.
+    after: f64,
+}
+
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
-/// the size of span `end`. Fails when a run can't be shaped.
+/// the size of span `end`. Also gives each character's room on the line, in the order of the
+/// text. Fails when a run can't be shaped.
 fn set_line(
     spans: &[Span],
     end: usize,
     ps: &ParagraphStyle,
     optical: &mut Optical,
     vertical: bool,
-) -> Result<Line> {
+) -> Result<(Line, Vec<Measure>)> {
     let clusters = shape_runs(spans, vertical, ps.direction == Direction::RightToLeft)?;
     let spacing = japanese::spacing(spans, &clusters, ps.mojikumi, vertical);
     let aligned = aligned(spans, vertical);
@@ -252,6 +527,7 @@ fn set_line(
         f64::from(ps.glyph_scaling[1]),
     );
     let mut glyphs = Vec::new();
+    let mut measures = Vec::with_capacity(clusters.len());
     let mut reach: Vec<Option<(f64, f64)>> = vec![None; spans.len()];
     let mut pen = 0.0;
     let mut last_after = 0.0;
@@ -264,6 +540,7 @@ fn set_line(
         if c.block {
             block_end = k + clusters[k..].iter().take_while(|c| c.block).count();
             last_after = 0.0;
+            let start = pen;
             set_block(
                 spans,
                 &clusters[k..block_end],
@@ -274,6 +551,13 @@ fn set_line(
                 &mut reach,
                 &mut pen,
             );
+            let index = clusters[k..block_end].iter().map(|c| c.index).min();
+            measures.push(Measure {
+                index: index.unwrap_or(c.index),
+                start,
+                width: pen - start,
+                after: 0.0,
+            });
             continue;
         }
         let shift = c.shift + aligned[c.span];
@@ -288,6 +572,7 @@ fn set_line(
             Kind::Other => (glyph_scale, glyph_scale),
         };
         let along = if upright { 1.0 } else { hs * stretch };
+        let before = pen;
         pen += space.before * c.size * along;
         let start = pen;
         for (i, g) in c.glyphs.iter().enumerate() {
@@ -327,6 +612,7 @@ fn set_line(
             pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * along;
         }
         pen += space.after * c.size * along + space.gap;
+        let width = pen - before;
         // After the character: tracking and letter spacing, then the kerning of the pair it
         // starts.
         let tracking = f64::from(st.tracking) / 1000.0 * c.size;
@@ -339,9 +625,16 @@ fn set_line(
             after += kerning(spans, c, next, optical);
         }
         pen += after;
+        measures.push(Measure {
+            index: c.index,
+            start: before,
+            width,
+            after,
+        });
         let r = &mut reach[c.span];
         *r = Some(r.map_or((start, pen), |(a, b)| (a.min(start), b.max(pen))));
     }
+    measures.sort_by_key(|m| m.index);
     let width = pen - last_after;
     for (_, b) in reach.iter_mut().flatten() {
         *b = b.min(width);
@@ -373,7 +666,7 @@ fn set_line(
         top = top.min(-f64::from(m.em_box_top) * height - shift);
         bottom = bottom.max(f64::from(m.bbox_bottom) * height - shift);
     }
-    Ok(Line {
+    let line = Line {
         baseline: 0.0,
         left: 0.0,
         glyphs,
@@ -381,7 +674,8 @@ fn set_line(
         width,
         top: if top.is_finite() { top } else { 0.0 },
         bottom: if bottom.is_finite() { bottom } else { 0.0 },
-    })
+    };
+    Ok((line, measures))
 }
 
 /// Sets `block`, the clusters of a Tate-Chu-Yoko block, at `pen` down a column: across it, as
@@ -490,6 +784,12 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
         text.extend(span.text.chars().map(|c| span.style.drawn(c).0));
     }
     let start_of = |i: usize| starts.get(i).copied().unwrap_or(text.len());
+    // Each character's index, by its offset in the text.
+    let mut index_of = vec![0; text.len() + 1];
+    for (k, (at, _)) in text.char_indices().enumerate() {
+        index_of[at] = k;
+    }
+    index_of[text.len()] = text.chars().count();
     // The second character of each pair kerned by a non-zero manual amount: set without the
     // font's proportional widths, as Photoshop sets it.
     let mut fixed: Vec<std::ops::Range<usize>> = Vec::new();
@@ -631,6 +931,7 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
             span: index,
             block: vertical && span.style.tate_chu_yoko,
             character: typed,
+            index: index_of.get(g.cluster).copied().unwrap_or(0),
             run,
             at: g.cluster,
             glyphs: vec![g],
