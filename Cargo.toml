@@ -11,6 +11,9 @@ categories = ["rendering", "text-processing", "graphics"]
 
 [dependencies]
 harfrust = "0.14"
+# ICU's word dictionaries for Thai, Lao, Khmer and Myanmar line breaks (Unicode License v3).
+icu_provider = { version = "2.1", default-features = false }
+icu_segmenter = { version = "2", default-features = false, features = ["compiled_data"] }
 skrifa = "0.48"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["hardcoded-data", "std"] }
 

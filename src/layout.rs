@@ -326,10 +326,10 @@ struct Wrapped {
 /// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
 /// `ps` (Photoshop's single-line composer). Each line takes as many characters as fit between
 /// its indents, and ends at the last place it may break before the first one that doesn't fit
-/// (see [`breaks::may_break`]), or before that character when there is none. A character fits
-/// without the space after it. Breaking spaces where a line wraps stay at its end and take no
-/// room. A line whose first character doesn't fit isn't set: it and the text after it don't fit
-/// in the box, which the second value says.
+/// (see [`breaks::may_break`] and [`breaks::word_breaks`]), or before that character when there
+/// is none. A character fits without the space after it. Breaking spaces where a line wraps stay
+/// at its end and take no room. A line whose first character doesn't fit isn't set: it and the
+/// text after it don't fit in the box, which the second value says.
 fn wrap(
     l: &breaks::LineSpans,
     ps: &ParagraphStyle,
@@ -343,11 +343,12 @@ fn wrap(
         let tcy = vertical && s.style.tate_chu_yoko;
         block.extend(std::iter::repeat_n(tcy, s.text.chars().count()));
     }
+    let words = breaks::word_breaks(&chars);
     // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block.
     let breakable = |i: usize| {
         i > 0
             && i < chars.len()
-            && breaks::may_break(chars[i - 1], chars[i])
+            && (breaks::may_break(chars[i - 1], chars[i]) || words[i])
             && !(block[i - 1] && block[i])
     };
     let (whole, measures) = set_line(&l.spans, l.end, ps, optical, vertical)?;
@@ -387,14 +388,21 @@ fn wrap(
         loop {
             let wrapped = end < chars.len();
             let spans = cut(&l.spans, start..end);
-            let (line, ms) = match whole.take() {
-                Some(line) if start == 0 && !wrapped => (line, measures.clone()),
-                _ => set_line(&spans, l.end, ps, optical, vertical)?,
-            };
-            let content = if wrapped {
-                content(&ms, &chars[start..end])
-            } else {
-                (0.0, line.width)
+            // The whole line when it fits, else the line set again.
+            let (line, content) = match whole.take() {
+                Some(line) if start == 0 && !wrapped => {
+                    let width = line.width;
+                    (line, (0.0, width))
+                }
+                _ => {
+                    let (line, measures) = set_line(&spans, l.end, ps, optical, vertical)?;
+                    let content = if wrapped {
+                        content(&measures, &chars[start..end])
+                    } else {
+                        (0.0, line.width)
+                    };
+                    (line, content)
+                }
             };
             let earlier = (start + 1..end).rev().find(|&i| breakable(i));
             match earlier {

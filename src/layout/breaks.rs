@@ -57,6 +57,113 @@ pub(crate) fn may_break(a: char, b: char) -> bool {
         || (a.is_alphanumeric() && chinese_or_japanese(b))
 }
 
+/// For each of `chars`, whether a line may break before it inside Thai, Lao, Khmer or Myanmar
+/// text, which leaves no space between its words: between the words of ICU's dictionaries for
+/// these scripts, as Photoshop breaks them.
+pub(crate) fn word_breaks(chars: &[char]) -> Vec<bool> {
+    if !chars.iter().any(|&c| unspaced(c)) {
+        return vec![false; chars.len()];
+    }
+    SEGMENTER.with(|segmenter| match segmenter {
+        Some(segmenter) => breaks_with(segmenter, chars),
+        // Without the data, no word breaks: such text breaks between characters.
+        None => vec![false; chars.len()],
+    })
+}
+
+/// [`word_breaks`] with `segmenter`.
+fn breaks_with(segmenter: &icu_segmenter::WordSegmenter, chars: &[char]) -> Vec<bool> {
+    let segmenter = segmenter.as_borrowed();
+    let mut out = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        if !unspaced(chars[i]) {
+            i += 1;
+            continue;
+        }
+        let run = i + chars[i..].iter().take_while(|&&c| unspaced(c)).count();
+        let text: String = chars[i..run].iter().collect();
+        // The words' boundaries, as byte offsets in the run, to character indices.
+        let mut at = 0;
+        let mut k = i;
+        for boundary in segmenter.segment_str(&text) {
+            while at < boundary && k < run {
+                at += chars[k].len_utf8();
+                k += 1;
+            }
+            if k > i && k < run {
+                out[k] = true;
+            }
+        }
+        i = run;
+    }
+    out
+}
+
+thread_local! {
+    /// ICU's word segmenter with its dictionaries for Thai, Lao, Khmer and Myanmar, made once per
+    /// thread.
+    static SEGMENTER: Option<icu_segmenter::WordSegmenter> =
+        icu_segmenter::WordSegmenter::try_new_dictionary_unstable(&Unspaced, Default::default())
+            .ok();
+}
+
+/// ICU's built-in word data without its Chinese and Japanese dictionary, which keeps that
+/// dictionary out of the binary: lines in a box break between any two of those characters.
+struct Unspaced;
+
+/// Data the segmenter loads from ICU's built-in data, as it is.
+macro_rules! built_in {
+    ($($marker:ident),*) => {$(
+        impl icu_provider::DataProvider<icu_segmenter::provider::$marker> for Unspaced {
+            fn load(
+                &self,
+                request: icu_provider::DataRequest,
+            ) -> Result<
+                icu_provider::DataResponse<icu_segmenter::provider::$marker>,
+                icu_provider::DataError,
+            > {
+                icu_provider::DataProvider::<icu_segmenter::provider::$marker>::load(
+                    &icu_segmenter::provider::Baked,
+                    request,
+                )
+            }
+        }
+    )*};
+}
+
+built_in!(
+    SegmenterBreakWordV1,
+    SegmenterBreakWordOverrideV1,
+    SegmenterBreakGraphemeClusterV1,
+    SegmenterDictionaryExtendedV1
+);
+
+impl icu_provider::DataProvider<icu_segmenter::provider::SegmenterDictionaryAutoV1> for Unspaced {
+    fn load(
+        &self,
+        request: icu_provider::DataRequest,
+    ) -> Result<
+        icu_provider::DataResponse<icu_segmenter::provider::SegmenterDictionaryAutoV1>,
+        icu_provider::DataError,
+    > {
+        use icu_provider::DataMarker;
+        Err(icu_provider::DataErrorKind::IdentifierNotFound.with_req(
+            icu_segmenter::provider::SegmenterDictionaryAutoV1::INFO,
+            request,
+        ))
+    }
+}
+
+/// Whether `c` is Thai, Lao, Khmer or Myanmar, scripts written without spaces between words.
+fn unspaced(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x19E0..=0x19FF | 0xA9E0..=0xA9FF
+            | 0xAA60..=0xAA7F
+    )
+}
+
 /// Whether `c` is a Chinese or Japanese character: an ideograph, kana, or the punctuation and
 /// full-width forms set with them.
 pub(crate) fn chinese_or_japanese(c: char) -> bool {
@@ -224,5 +331,24 @@ mod tests {
     #[test]
     fn a_backslash_and_n_are_text() {
         assert_eq!(text(&spans(&["a\\nb"])), "a\\nb");
+    }
+
+    #[test]
+    fn thai_lao_khmer_and_myanmar_break_between_dictionary_words() {
+        let breaks = |text: &str| -> Vec<usize> {
+            let chars: Vec<char> = text.chars().collect();
+            let words = word_breaks(&chars);
+            (0..chars.len()).filter(|&i| words[i]).collect()
+        };
+        // ทุก สอง สัปดาห์ ("every two weeks").
+        assert_eq!(breaks("ทุกสองสัปดาห์"), [3, 6]);
+        for text in ["ພາສາລາວບໍ່ມີຍະຫວ່າງ", "ភាសាខ្មែរមិនមានដកឃ្លា", "မြန်မာဘာသာစကား"]
+        {
+            assert!(!breaks(text).is_empty(), "{text}");
+        }
+        // Only inside such text: Latin words break at their spaces, and a Thai run between them
+        // doesn't break at its edges.
+        assert!(breaks("plain Latin text").is_empty());
+        assert_eq!(breaks("a ทุกสอง b"), [5]);
     }
 }
