@@ -4,7 +4,8 @@
 use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
 use sazba::{
-    Alignment, Canvas, CharacterStyle, Direction, Document, Layer, Mojikumi, ParagraphStyle, Text,
+    Alignment, Canvas, CharacterStyle, Direction, Document, Hyphenation, HyphenationPatterns,
+    Language, Layer, Mojikumi, ParagraphStyle, Text, Warning,
 };
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
@@ -329,4 +330,58 @@ fn a_right_to_left_paragraphs_alignment_is_written_from_its_start() {
         let rtl = i64::from(direction == Direction::RightToLeft);
         assert_eq!(w.model.at("5/0/0/0/0/5/33"), &Engine::Int(rtl));
     }
+}
+
+#[test]
+fn hyphenation_settings_are_written_in_both_places() {
+    let hyphenation = Hyphenation {
+        enabled: false,
+        words_longer_than: 8,
+        after_first: 3,
+        before_last: 4,
+        limit: 2,
+        zone: 18.0,
+        capitalized: false,
+    };
+    let w = set(
+        "x",
+        vec![ParagraphStyle {
+            hyphenation,
+            ..ParagraphStyle::default()
+        }],
+    );
+    for (name, key, value) in [
+        ("AutoHyphenate", "9", Engine::Bool(false)),
+        ("HyphenatedWordSize", "10", Engine::Int(8)),
+        ("PreHyphen", "11", Engine::Int(3)),
+        ("PostHyphen", "12", Engine::Int(4)),
+        ("ConsecutiveHyphens", "13", Engine::Int(2)),
+        ("Zone", "14", Engine::Real(18.0)),
+    ] {
+        assert_eq!(paragraph_property(&w, name, key), [value], "{name}");
+    }
+    // Hyphenate Capitalized Words is in `Txt2` only.
+    let capitalized = each(w.model.at("5/0"), "0/0/5/15");
+    assert_eq!(capitalized, [&Engine::Bool(false)]);
+}
+
+#[test]
+fn words_in_a_language_without_patterns_arent_hyphenated_with_a_warning() {
+    let style = CharacterStyle {
+        language: Language::French,
+        ..CharacterStyle::new(noto(), 20.0)
+    };
+    let text = Text::new("Une représentation magnifique.", style).in_box(90.0, 200.0);
+    let mut doc = Document::new(Canvas::new(200, 200)).unwrap();
+    doc.add(Layer::text(text.clone(), (0.0, 0.0))).unwrap();
+    assert!(doc.warnings().contains(&Warning::Unhyphenated {
+        layer: "Une représentation magnifique.".into(),
+        language: Language::French,
+    }));
+    // With patterns for French, no warning.
+    let mut doc = Document::new(Canvas::new(200, 200)).unwrap();
+    let patterns = HyphenationPatterns::parse("UTF-8\n1ta\n1ni\n").unwrap();
+    doc.set_hyphenation(Language::French, patterns);
+    doc.add(Layer::text(text, (0.0, 0.0))).unwrap();
+    assert!(doc.warnings().is_empty(), "{:?}", doc.warnings());
 }

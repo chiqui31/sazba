@@ -1,7 +1,7 @@
 //! Paragraph styles: how the lines of a paragraph are placed and spaced, as Photoshop's Paragraph
 //! panel and its Justification dialog set them.
 
-use super::{AUTO_LEADING, Mojikumi};
+use super::{AUTO_LEADING, Hyphenation, Mojikumi};
 use crate::units::Units;
 use crate::{Error, Result};
 
@@ -87,12 +87,15 @@ pub struct ParagraphStyle {
     pub mojikumi: Mojikumi,
     /// The direction its text runs in; left to right by default.
     pub direction: Direction,
+    /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
+    /// default.
+    pub hyphenation: Hyphenation,
 }
 
 impl Default for ParagraphStyle {
     /// Photoshop's defaults: left-aligned, no indents or space, 120 % automatic leading, word
     /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi set, left to
-    /// right.
+    /// right, hyphenated.
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
@@ -107,6 +110,7 @@ impl Default for ParagraphStyle {
             glyph_scaling: [1.0, 1.0, 1.0],
             mojikumi: Mojikumi::None,
             direction: Direction::LeftToRight,
+            hyphenation: Hyphenation::default(),
         }
     }
 }
@@ -146,6 +150,6 @@ impl ParagraphStyle {
                 )));
             }
         }
-        Ok(())
+        self.hyphenation.check()
     }
 }

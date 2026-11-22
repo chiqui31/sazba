@@ -210,13 +210,13 @@ pub(super) fn character(
     ]
 }
 
-/// A paragraph's properties: `style`'s, and Photoshop's defaults for the rest, except that
-/// hyphenation is off: lines in a box break at spaces and between characters only. Every
-/// hyphenation and spacing value is written: a reader takes a missing one as 0 (no word spacing
-/// to justify with).
+/// A paragraph's properties: `style`'s, and Photoshop's defaults for the rest. Every hyphenation
+/// and spacing value is written: a reader takes a missing one as 0 (no word spacing to justify
+/// with).
 pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
     // 0 the paragraph's start, 1 its end, 2 center: in a right-to-left paragraph, 0 is right.
     let rtl = style.direction == Direction::RightToLeft;
+    let h = &style.hyphenation;
     let justification = match (style.alignment, rtl) {
         (Alignment::Left, false) | (Alignment::Right, true) => 0,
         (Alignment::Right, false) | (Alignment::Left, true) => 1,
@@ -231,12 +231,17 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         both("SpaceAfter", "5", real32(style.space_after)),
         both("AutoLeading", "7", real32(style.auto_leading)),
         both("LeadingType", "8", E::Int(0)),
-        both("AutoHyphenate", "9", E::Bool(false)),
-        both("HyphenatedWordSize", "10", E::Int(6)),
-        both("PreHyphen", "11", E::Int(2)),
-        both("PostHyphen", "12", E::Int(2)),
-        both("ConsecutiveHyphens", "13", E::Int(8)),
-        both("Zone", "14", real(36.0)),
+        both("AutoHyphenate", "9", E::Bool(h.enabled)),
+        both(
+            "HyphenatedWordSize",
+            "10",
+            E::Int(i64::from(h.words_longer_than)),
+        ),
+        both("PreHyphen", "11", E::Int(i64::from(h.after_first))),
+        both("PostHyphen", "12", E::Int(i64::from(h.before_last))),
+        both("ConsecutiveHyphens", "13", E::Int(i64::from(h.limit))),
+        both("Zone", "14", real32(h.zone)),
+        txt2("15", E::Bool(h.capitalized)),
         both("WordSpacing", "17", reals32(&style.word_spacing)),
         both("LetterSpacing", "18", reals32(&style.letter_spacing)),
         both("GlyphSpacing", "19", reals32(&style.glyph_scaling)),

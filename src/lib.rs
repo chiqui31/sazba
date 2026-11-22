@@ -17,9 +17,9 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, Frame, JapaneseForms, Kerning,
-    Language, Mojikumi, Orientation, ParagraphStyle, Position, Span, ambiguous_return, hard_return,
-    soft_return,
+    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, Frame, Hyphenation,
+    HyphenationPatterns, JapaneseForms, Kerning, Language, Mojikumi, Orientation, ParagraphStyle,
+    Position, Span, ambiguous_return, hard_return, soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer};
 pub use render::{AntiAlias, Image};
@@ -86,6 +86,15 @@ pub enum Warning {
         /// Each character with its byte offset in the layer's text.
         returns: Vec<(usize, char)>,
     },
+    /// Words of type layer `layer` in `language` would have been hyphenated, but the document
+    /// has no hyphenation patterns for that language (see [`Document::set_hyphenation`]): they
+    /// weren't, and Photoshop, which has them, may break the lines elsewhere.
+    Unhyphenated {
+        /// The layer's name.
+        layer: String,
+        /// The words' language.
+        language: Language,
+    },
     /// Type layer `layer`'s box is too small for its text: the lines that don't fit are hidden
     /// (Photoshop's overflow), and shown again when the box grows.
     Overflow {
@@ -114,6 +123,11 @@ impl std::fmt::Display for Warning {
                 }
                 Ok(())
             }
+            Warning::Unhyphenated { layer, language } => write!(
+                f,
+                "layer {layer:?}: no hyphenation patterns for {language:?}, whose words weren't \
+                 hyphenated (see Document::set_hyphenation)"
+            ),
             Warning::Overflow { layer } => write!(
                 f,
                 "layer {layer:?}: the text box is too small for the text, whose last lines are \

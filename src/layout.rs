@@ -36,6 +36,8 @@
 //!   is also lower by the space after the previous paragraph and the space before its own. An
 //!   empty line takes the leading of the return that ends it. In a box, lines below it are
 //!   hidden.
+//! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
+//!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
 //!   [`Alignment`]); in a column, left is top and right is bottom.
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
@@ -52,6 +54,7 @@
 //!   in one upright block, one em of their largest size tall.
 
 mod breaks;
+mod hyphen;
 mod japanese;
 mod language;
 mod paragraph;
@@ -61,6 +64,8 @@ mod vertical;
 
 pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
+pub(crate) use hyphen::Dictionaries;
+pub use hyphen::{Hyphenation, HyphenationPatterns};
 pub use japanese::{CharacterAlignment, Mojikumi};
 pub use language::Language;
 pub use paragraph::{Alignment, Direction, ParagraphStyle};
@@ -156,19 +161,32 @@ const OVERFLOW_SLACK: f64 = 0.5;
 /// How far a line may run past its box's room and still fit, in pixels: rounding.
 const FIT_SLACK: f64 = 1e-6;
 
+/// Lines set, and what setting them found.
+#[derive(Clone, Debug)]
+pub(crate) struct Setting {
+    /// The lines shown.
+    pub(crate) lines: Vec<Line>,
+    /// Whether lines were hidden for not fitting in the box.
+    pub(crate) overflow: bool,
+    /// The languages of words that would have been hyphenated but have no hyphenation patterns,
+    /// each once.
+    pub(crate) unhyphenated: Vec<Language>,
+}
+
 /// Sets `spans` on lines (columns, in vertical type), each paragraph in its style from `styles`
 /// (see [`paragraph_style`]): a new line at every return, and in a box where a line would run
-/// past it (see [`wrap`]). Also says whether lines were hidden for not fitting in the box.
-/// Fails when a run can't be shaped.
+/// past it (see [`wrap`]), hyphenated with `dictionaries`. Fails when a run can't be shaped.
 pub(crate) fn set_lines(
     spans: &[Span],
     styles: &[ParagraphStyle],
     orientation: Orientation,
     frame: Frame,
-) -> Result<(Vec<Line>, bool)> {
+    dictionaries: &Dictionaries,
+) -> Result<Setting> {
     let vertical = orientation == Orientation::Vertical;
     let mut optical = Optical::default();
     let mut lines: Vec<Line> = Vec::new();
+    let mut unhyphenated = Vec::new();
     let mut space_after = 0.0;
     // A box's length along the lines, and across them.
     let room = match frame {
@@ -185,7 +203,10 @@ pub(crate) fn set_lines(
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
         let (pieces, cut_short) = match room {
-            Some((along, _)) => wrap(&l, &ps, &mut optical, vertical, along)?,
+            Some((along, _)) => {
+                let hyphenation = (dictionaries, &mut unhyphenated);
+                wrap(&l, &ps, &mut optical, vertical, along, hyphenation)?
+            }
             None => {
                 let (line, _) = set_line(&l.spans, l.end, &ps, &mut optical, vertical)?;
                 let piece = Wrapped {
@@ -239,7 +260,11 @@ pub(crate) fn set_lines(
                     line.baseline > across + OVERFLOW_SLACK
                 };
                 if hidden {
-                    return Ok((lines, true));
+                    return Ok(Setting {
+                        lines,
+                        overflow: true,
+                        unhyphenated,
+                    });
                 }
             }
             space_after = ps.space_after;
@@ -286,10 +311,18 @@ pub(crate) fn set_lines(
             lines.push(line);
         }
         if cut_short {
-            return Ok((lines, true));
+            return Ok(Setting {
+                lines,
+                overflow: true,
+                unhyphenated,
+            });
         }
     }
-    Ok((lines, false))
+    Ok(Setting {
+        lines,
+        overflow: false,
+        unhyphenated,
+    })
 }
 
 /// A box's first baseline below its top, in the default "Ascent" mode, for a first line of
@@ -330,64 +363,128 @@ struct Wrapped {
 /// is none. A character fits without the space after it. Breaking spaces where a line wraps stay
 /// at its end and take no room. A line whose first character doesn't fit isn't set: it and the
 /// text after it don't fit in the box, which the second value says.
+///
+/// The word that doesn't fit is hyphenated instead, at the last of its break points that leaves
+/// the line fitting with its hyphen (see `hyphen.rs`), unless:
+///
+/// * the line would end within the hyphenation zone of its edge without that word;
+/// * the lines before it already end with as many hyphens in a row as the paragraph allows.
+///
+/// `hyphenation` holds the patterns of each language, and gathers the languages of words that
+/// would have been hyphenated but have none.
 fn wrap(
     l: &breaks::LineSpans,
     ps: &ParagraphStyle,
     optical: &mut Optical,
     vertical: bool,
     along: f64,
+    hyphenation: (&Dictionaries, &mut Vec<Language>),
 ) -> Result<(Vec<Wrapped>, bool)> {
+    let (dictionaries, unhyphenated) = hyphenation;
     let chars: Vec<char> = l.spans.iter().flat_map(|s| s.text.chars()).collect();
-    let mut block = Vec::with_capacity(chars.len());
-    for s in &l.spans {
-        let tcy = vertical && s.style.tate_chu_yoko;
-        block.extend(std::iter::repeat_n(tcy, s.text.chars().count()));
+    // Each character's span.
+    let mut span_of = Vec::with_capacity(chars.len());
+    for (i, s) in l.spans.iter().enumerate() {
+        span_of.extend(std::iter::repeat_n(i, s.text.chars().count()));
     }
+    let block = |i: usize| vertical && l.spans[span_of[i]].style.tate_chu_yoko;
     let words = breaks::word_breaks(&chars);
     // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block.
     let breakable = |i: usize| {
         i > 0
             && i < chars.len()
             && (breaks::may_break(chars[i - 1], chars[i]) || words[i])
-            && !(block[i - 1] && block[i])
+            && !(block(i - 1) && block(i))
     };
+    let blank = |i: usize| chars.get(i).is_some_and(|&c| breaks::breaking_space(c));
     let (whole, measures) = set_line(&l.spans, l.end, ps, optical, vertical)?;
     let mut whole = Some(whole);
+    let settings = &ps.hyphenation;
     let mut out = Vec::new();
     let mut start = 0;
+    let mut hyphens_in_a_row = 0;
     loop {
         let first = l.first && start == 0;
         let indent = if first { ps.first_line_indent } else { 0.0 };
         let room = along - f64::from(ps.start_indent + ps.end_indent + indent);
-        // The longest stretch from `start` that fits, ending where it may break.
-        let mut end = chars.len();
-        let (mut width, mut last) = (0.0, None);
+        // The longest stretch from `start` that fits, ending where it may break: the character
+        // that doesn't fit, the last break before it, and where the line's text would end there.
         let from = measures.partition_point(|m| m.index < start);
         if let Some(m) = measures.get(from) {
-            let blank = chars
-                .get(m.index)
-                .is_some_and(|&c| breaks::breaking_space(c));
-            if !blank && m.width > room + FIT_SLACK {
+            if !blank(m.index) && m.width > room + FIT_SLACK {
                 return Ok((out, true));
             }
         }
+        let (mut width, mut text_end) = (0.0, 0.0);
+        let (mut over, mut last) = (None, None);
         for m in &measures[from..] {
             if m.index > start && breakable(m.index) {
-                last = Some(m.index);
+                last = Some((m.index, text_end));
             }
-            let blank = chars
-                .get(m.index)
-                .is_some_and(|&c| breaks::breaking_space(c));
-            if !blank && m.index > start && width + m.width > room + FIT_SLACK {
-                end = last.unwrap_or(m.index);
-                break;
+            if !blank(m.index) {
+                if m.index > start && width + m.width > room + FIT_SLACK {
+                    over = Some(m.index);
+                    break;
+                }
+                text_end = width + m.width;
             }
             width += m.width + m.after;
         }
-        // Set as it is, ending at an earlier break while it doesn't fit.
-        loop {
+        // Where the line may end, best first: the overflowing word's hyphenation points, then
+        // the last break, or the overflowing character, then the breaks before.
+        let mut ends: Vec<(usize, bool)> = Vec::new();
+        if let Some(over) = over {
+            let zoned = last.is_some_and(|(_, end)| room - end <= f64::from(settings.zone));
+            let allowed = settings.enabled && !zoned && hyphens_in_a_row < settings.most_in_a_row();
+            // The word the character belongs to, or the one it follows, as a comma does.
+            let at = (start..=over)
+                .rev()
+                .take_while(|&i| !blank(i))
+                .find(|&i| hyphen::in_word(chars[i]));
+            let word = at
+                .and_then(|at| hyphen::word_at(&chars, at))
+                .filter(|_| allowed)
+                .filter(|w| hyphen::hyphenable(&chars, w, settings));
+            if let (Some(word), Some(at)) = (word, at) {
+                let language = l.spans[span_of[at]].style.language;
+                match dictionaries.get(language) {
+                    Some(patterns) => {
+                        let after = last.map_or(start, |(b, _)| b);
+                        let cluster = |p: usize| measures.binary_search_by_key(&p, |m| m.index);
+                        let points = hyphen::points(&chars, &word, settings, patterns);
+                        ends.extend(
+                            points
+                                .into_iter()
+                                .rev()
+                                .filter(|&p| p > after && p <= over && cluster(p).is_ok())
+                                .map(|p| (p, true)),
+                        );
+                    }
+                    None if !unhyphenated.contains(&language) => unhyphenated.push(language),
+                    None => {}
+                }
+            }
+        }
+        let end = match (over, last) {
+            (None, _) => chars.len(),
+            (Some(_), Some((b, _))) => b,
+            (Some(over), None) => over,
+        };
+        ends.push((end, false));
+        ends.extend(
+            (start + 1..end)
+                .rev()
+                .filter(|&i| breakable(i))
+                .map(|i| (i, false)),
+        );
+        // Set as it is: the first end that leaves the line fitting, else the last one.
+        let count = ends.len();
+        for (k, &(end, hyphenated)) in ends.iter().enumerate() {
             let wrapped = end < chars.len();
-            let spans = cut(&l.spans, start..end);
+            let mut spans = cut(&l.spans, start..end);
+            if hyphenated {
+                spans[span_of[end - 1]].text.push('-');
+            }
             // The whole line when it fits, else the line set again.
             let (line, content) = match whole.take() {
                 Some(line) if start == 0 && !wrapped => {
@@ -397,31 +494,33 @@ fn wrap(
                 _ => {
                     let (line, measures) = set_line(&spans, l.end, ps, optical, vertical)?;
                     let content = if wrapped {
-                        content(&measures, &chars[start..end])
+                        let mut text = chars[start..end].to_vec();
+                        if hyphenated {
+                            text.push('-');
+                        }
+                        content(&measures, &text)
                     } else {
                         (0.0, line.width)
                     };
                     (line, content)
                 }
             };
-            let earlier = (start + 1..end).rev().find(|&i| breakable(i));
-            match earlier {
-                Some(b) if content.1 - content.0 > room + FIT_SLACK => end = b,
-                _ => {
-                    out.push(Wrapped {
-                        line,
-                        spans,
-                        first,
-                        content,
-                    });
-                    break;
-                }
+            if content.1 - content.0 > room + FIT_SLACK && k + 1 < count {
+                continue;
             }
+            hyphens_in_a_row = if hyphenated { hyphens_in_a_row + 1 } else { 0 };
+            out.push(Wrapped {
+                line,
+                spans,
+                first,
+                content,
+            });
+            if !wrapped {
+                return Ok((out, false));
+            }
+            start = end;
+            break;
         }
-        if end >= chars.len() {
-            return Ok((out, false));
-        }
-        start = end;
     }
 }
 

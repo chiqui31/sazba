@@ -2,7 +2,7 @@
 //! styles, set from a point or in a box (Photoshop's Point Type and Paragraph Type) and drawn.
 
 use crate::curves::Path;
-use crate::layout::{FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
+use crate::layout::{Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
 use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
@@ -148,16 +148,24 @@ impl Text {
             ] {
                 *v = px(*v);
             }
+            // The zone is in points, whatever the type unit.
+            p.hyphenation.zone *= units.ppi / 72.0;
         }
         Ok(text)
     }
 
     /// Sets and draws the text, its lengths in pixels (see [`Text::in_pixels`]), from `origin`
-    /// on the canvas (see [`Frame`]), fitted to the pixels as its anti-aliasing says. Fails when
-    /// the text can't be shaped or drawn.
-    pub(crate) fn set(&self, origin: (f64, f64)) -> Result<Set> {
-        let (lines, overflow) =
-            set_lines(&self.spans, &self.paragraphs, self.orientation, self.frame)?;
+    /// on the canvas (see [`Frame`]), hyphenated with `dictionaries`, fitted to the pixels as its
+    /// anti-aliasing says. Fails when the text can't be shaped or drawn.
+    pub(crate) fn set(&self, origin: (f64, f64), dictionaries: &Dictionaries) -> Result<Set> {
+        let setting = set_lines(
+            &self.spans,
+            &self.paragraphs,
+            self.orientation,
+            self.frame,
+            dictionaries,
+        )?;
+        let lines = setting.lines;
         let vertical = self.orientation == Orientation::Vertical;
         let aa = self.anti_alias;
         let (ox, oy) = origin;
@@ -295,7 +303,8 @@ impl Text {
         Ok(Set {
             image,
             text_box,
-            overflow,
+            overflow: setting.overflow,
+            unhyphenated: setting.unhyphenated,
             ink: ink.unwrap_or(text_box),
             faux_in_variable_font: self.spans.iter().any(|s| s.style.faux_in_variable_font()),
         })
@@ -314,6 +323,8 @@ pub(crate) struct Set {
     pub(crate) ink: [f64; 4],
     /// Whether lines were hidden for not fitting in the box.
     pub(crate) overflow: bool,
+    /// The languages of words that would have been hyphenated but have no hyphenation patterns.
+    pub(crate) unhyphenated: Vec<crate::Language>,
     /// Whether a span has faux bold or italic in a variable font.
     pub(crate) faux_in_variable_font: bool,
 }
@@ -391,7 +402,7 @@ mod tests {
     /// `text` in `instance` at `size` pixels, drawn from `origin`.
     fn drawn(instance: impl Into<Instance>, text: &str, size: f32, origin: (f64, f64)) -> Image {
         let t = Text::new(text, CharacterStyle::new(instance, size));
-        t.set(origin).unwrap().image
+        t.set(origin, &Dictionaries::default()).unwrap().image
     }
 
     /// `text` in Noto Sans at `size` pixels, drawn from `origin` with anti-aliasing `aa`.
@@ -403,7 +414,7 @@ mod tests {
                 CharacterStyle::new(&font("NotoSans-Regular.ttf"), size),
             )
         };
-        t.set(origin).unwrap().image
+        t.set(origin, &Dictionaries::default()).unwrap().image
     }
 
     /// The alpha of the pixel whose top left corner is at (`x`, `y`): 0 outside the image.
@@ -533,13 +544,19 @@ mod tests {
             "H",
             CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20000.0),
         );
-        let e = t.set((0.0, 0.0)).unwrap_err().to_string();
+        let e = t
+            .set((0.0, 0.0), &Dictionaries::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("64-megapixel"), "{e}");
         let t = Text::new(
             "H",
             CharacterStyle::new(&font("NotoSans-Regular.ttf"), 12.0),
         );
-        let e = t.set((3e9, 0.0)).unwrap_err().to_string();
+        let e = t
+            .set((3e9, 0.0), &Dictionaries::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("too far"), "{e}");
     }
 
@@ -626,7 +643,7 @@ mod tests {
                 anti_alias: AntiAlias::None,
                 ..Text::new("l", style(faux_bold))
             };
-            t.set((10.0, 30.0)).unwrap().image
+            t.set((10.0, 30.0), &Dictionaries::default()).unwrap().image
         };
         // 0.0135 em on each side at 20 px, 0.54 px in all, rounds to one pixel each way, struck
         // right and down: the same top left, a pixel wider and taller.
@@ -726,7 +743,7 @@ mod tests {
             orientation: Orientation::Vertical,
             ..Text::new("あい", style)
         };
-        let set = t.set((100.0, 50.0)).unwrap();
+        let set = t.set((100.0, 50.0), &Dictionaries::default()).unwrap();
         // The text box: half an em either side of the column, down its two cells.
         let [l, top, r, b] = set.text_box;
         assert!(near(l, -16.0) && top == 0.0 && near(r, 16.0) && near(b, 64.0));
@@ -1051,9 +1068,15 @@ mod tests {
         paragraphs: &[crate::ParagraphStyle],
         orientation: Orientation,
     ) -> Vec<Line> {
-        set_lines(spans, paragraphs, orientation, Frame::Point)
-            .unwrap()
-            .0
+        set_lines(
+            spans,
+            paragraphs,
+            orientation,
+            Frame::Point,
+            &Dictionaries::default(),
+        )
+        .unwrap()
+        .lines
     }
 
     /// `text` in `style`, every paragraph in `paragraph`, set in a box.
@@ -1065,13 +1088,10 @@ mod tests {
         (width, height): (f32, f32),
     ) -> (Vec<Line>, bool) {
         let spans = [Span::new(text, style.clone())];
-        set_lines(
-            &spans,
-            &[paragraph],
-            orientation,
-            Frame::Box { width, height },
-        )
-        .unwrap()
+        let frame = Frame::Box { width, height };
+        let dictionaries = Dictionaries::default();
+        let setting = set_lines(&spans, &[paragraph], orientation, frame, &dictionaries).unwrap();
+        (setting.lines, setting.overflow)
     }
 
     /// The width of `text` in `style` on one line.
@@ -1109,7 +1129,14 @@ mod tests {
     fn a_word_too_long_for_its_line_breaks_between_characters() {
         let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
         let room = (natural("abc", &style) as f32 + 0.5, 200.0);
-        let default = crate::ParagraphStyle::default();
+        // Without hyphenation (with it, a word that has break points breaks there first).
+        let default = crate::ParagraphStyle {
+            hyphenation: crate::Hyphenation {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
         let (lines, _) = boxed(
             "abcdefgh",
             &style,
@@ -1170,7 +1197,9 @@ mod tests {
             width: 70.0,
             height: 200.0,
         };
-        let (lines, _) = set_lines(&spans, &[], Orientation::Horizontal, room).unwrap();
+        let dictionaries = Dictionaries::default();
+        let setting = set_lines(&spans, &[], Orientation::Horizontal, room, &dictionaries);
+        let lines = setting.unwrap().lines;
         let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
         assert_eq!(glyphs, [3, 4]);
     }
@@ -1204,7 +1233,7 @@ mod tests {
         let (lines, overflow) = boxed("a\rb\rc", &style, default, Orientation::Horizontal, room);
         assert_eq!((lines.len(), overflow), (2, true));
         let t = Text::new("a\rb\rc", style).in_box(room.0, room.1);
-        let set = t.set((0.0, 0.0)).unwrap();
+        let set = t.set((0.0, 0.0), &Dictionaries::default()).unwrap();
         assert!(set.overflow);
         // The text box holds the box.
         assert!(set.text_box[3] >= f64::from(room.1) && set.text_box[0] <= 0.0);
@@ -1249,5 +1278,126 @@ mod tests {
             let t = Text::new("a", style.clone()).in_box(w, h);
             assert!(t.in_pixels(units).is_err(), "{w} {h}");
         }
+    }
+
+    /// `text` in Noto Sans at 20 px, in `language`, set in a box as wide as `fits` plus half a
+    /// pixel, every paragraph in `paragraph`: each line's glyphs, and whether it ends with a
+    /// hyphen.
+    fn hyphenated(
+        text: &str,
+        fits: &str,
+        paragraph: crate::ParagraphStyle,
+        language: crate::Language,
+    ) -> (Vec<(usize, bool)>, crate::layout::Setting) {
+        let noto = font("NotoSans-Regular.ttf");
+        let style = CharacterStyle {
+            language,
+            ..CharacterStyle::new(&noto, 20.0)
+        };
+        let hyphen = shape(
+            &noto.default_instance(),
+            "-",
+            &[] as &[(&str, u32)],
+            language,
+        )
+        .unwrap()[0]
+            .id;
+        let frame = Frame::Box {
+            width: natural(fits, &style) as f32 + 0.5,
+            height: 500.0,
+        };
+        let spans = [Span::new(text, style)];
+        let dictionaries = Dictionaries::default();
+        let setting = set_lines(
+            &spans,
+            &[paragraph],
+            Orientation::Horizontal,
+            frame,
+            &dictionaries,
+        )
+        .unwrap();
+        let lines = setting
+            .lines
+            .iter()
+            .map(|l| {
+                (
+                    l.glyphs.len(),
+                    l.glyphs.last().is_some_and(|g| g.id == hyphen),
+                )
+            })
+            .collect();
+        (lines, setting)
+    }
+
+    #[test]
+    fn a_word_that_doesnt_fit_is_hyphenated_at_its_last_point_that_fits() {
+        let default = crate::ParagraphStyle::default();
+        let english = crate::Language::EnglishUsa;
+        // hy-phen-ation: "hyphen-" fits.
+        let (lines, _) = hyphenated("hyphenation is", "hyphen-", default.clone(), english);
+        assert_eq!(lines[0], (7, true));
+        // Off, the word breaks between characters.
+        let off = crate::ParagraphStyle {
+            hyphenation: crate::Hyphenation {
+                enabled: false,
+                ..Default::default()
+            },
+            ..default
+        };
+        let (lines, _) = hyphenated("hyphenation is", "hyphen-", off, english);
+        assert_eq!(lines[0], (6, false));
+    }
+
+    #[test]
+    fn a_line_ending_within_the_zone_isnt_hyphenated() {
+        let english = crate::Language::EnglishUsa;
+        let zone = |zone| crate::ParagraphStyle {
+            hyphenation: crate::Hyphenation {
+                zone,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // "aa " leaves some 70 px at the end of the line: within a zone of 100 px, the word goes
+        // to the next line (where it is hyphenated, alone on it).
+        let (lines, _) = hyphenated("aa hyphenation is", "aa hyphen-", zone(36.0), english);
+        assert_eq!(lines[0], (10, true));
+        let (lines, _) = hyphenated("aa hyphenation is", "aa hyphen-", zone(100.0), english);
+        assert_eq!(lines[0], (3, false));
+    }
+
+    #[test]
+    fn at_most_the_limit_of_lines_end_with_a_hyphen_in_a_row() {
+        let english = crate::Language::EnglishUsa;
+        let limit = |limit| crate::ParagraphStyle {
+            hyphenation: crate::Hyphenation {
+                limit,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        // hy-phen-ation, in a box as wide as "phen-": two hyphens in a row, or one.
+        let (lines, _) = hyphenated("hyphenation is", "phen-", limit(8), english);
+        assert_eq!((lines[0].1, lines[1].1), (true, true));
+        let (lines, _) = hyphenated("hyphenation is", "phen-", limit(1), english);
+        assert_eq!((lines[0].1, lines[1].1), (true, false));
+    }
+
+    #[test]
+    fn a_word_followed_by_punctuation_is_hyphenated() {
+        let default = crate::ParagraphStyle::default();
+        let english = crate::Language::EnglishUsa;
+        // The comma is what doesn't fit: the word before it breaks.
+        let (lines, _) = hyphenated("a hyphenation, is", "a hyphenation", default, english);
+        assert_eq!(lines[0], (9, true));
+    }
+
+    #[test]
+    fn a_language_without_patterns_isnt_hyphenated() {
+        let default = crate::ParagraphStyle::default();
+        let french = crate::Language::French;
+        let (lines, setting) = hyphenated("hyphenation is", "hyphen-", default, french);
+        assert_eq!(lines[0], (6, false));
+        assert_eq!(setting.unhyphenated, [french]);
     }
 }

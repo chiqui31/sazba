@@ -26,9 +26,10 @@ mod tysh;
 mod write;
 
 use crate::effects::{self, Effect, GlobalLight, linear_to_srgb, srgb_to_linear};
+use crate::layout::Dictionaries;
 use crate::text::Text;
 use crate::units::{Unit, Units};
-use crate::{Error, Image, Result, Warning};
+use crate::{Error, HyphenationPatterns, Image, Language, Result, Warning};
 use txt2::txt2;
 use write::{Out, rle};
 
@@ -185,6 +186,7 @@ pub struct Document {
     canvas: Canvas,
     entries: Vec<Entry>,
     warnings: Vec<Warning>,
+    dictionaries: Dictionaries,
 }
 
 impl Document {
@@ -217,7 +219,15 @@ impl Document {
             canvas,
             entries: Vec::new(),
             warnings: Vec::new(),
+            dictionaries: Dictionaries::default(),
         })
+    }
+
+    /// Hyphenates `language`'s words in the type layers added from now on with `patterns`.
+    /// US English patterns are built in; words in a language without patterns aren't
+    /// hyphenated, with a warning (see [`Warning::Unhyphenated`]).
+    pub fn set_hyphenation(&mut self, language: Language, patterns: HyphenationPatterns) {
+        self.dictionaries.set(language, patterns);
     }
 
     /// The document's settings.
@@ -314,13 +324,19 @@ impl Document {
             }
             Content::Text(text) => {
                 let text = text.in_pixels(self.canvas.units()).map_err(in_layer)?;
-                let set = text.set((x, y)).map_err(in_layer)?;
+                let set = text.set((x, y), &self.dictionaries).map_err(in_layer)?;
                 check_image(&name, &set.image)?;
                 if rasterize {
                     (set.image, None)
                 } else {
                     let index = self.entries.iter().filter(|e| e.text.is_some()).count();
                     let tysh = tysh::tysh(&text, (x, y), index as i32, &set).map_err(in_layer)?;
+                    for &language in &set.unhyphenated {
+                        self.warnings.push(Warning::Unhyphenated {
+                            layer: name.clone(),
+                            language,
+                        });
+                    }
                     if set.overflow {
                         self.warnings.push(Warning::Overflow {
                             layer: name.clone(),
