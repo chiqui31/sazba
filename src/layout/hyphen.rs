@@ -10,9 +10,10 @@
 //!
 //! * a word is hyphenated when it has more letters than *Words Longer Than*, counting every part
 //!   of a compound joined by hyphens or dashes;
-//! * each part keeps *After First* letters before a break and *Before Last* letters after it;
-//! * words with an apostrophe (contractions) stay whole, and capitalized words do when
-//!   *Hyphenate Capitalized Words* is off;
+//! * each part keeps *After First* letters before a break and *Before Last* letters after it,
+//!   an apostrophe counting as the edge of a part: French elisions break after it (`d'im-`),
+//!   English contractions not before it (`shouldn't`);
+//! * capitalized words stay whole when *Hyphenate Capitalized Words* is off;
 //! * a soft hyphen (U+00AD) is a break point too;
 //! * Arabic, Hebrew, Chinese, Japanese, Korean, Thai, Lao, Khmer and Myanmar are never
 //!   hyphenated.
@@ -112,9 +113,20 @@ impl Hyphenation {
 }
 
 /// Hyphenation patterns for one language: Liang's patterns, as Hunspell's hyphenation library
-/// reads them from a `hyph_xx_XX.dic` file (LibreOffice ships one per language).
+/// reads them from a `hyph_xx_XX.dic` file (LibreOffice ships one per language). A file may hold
+/// two levels, split by `NEXTLEVEL`: compound joints first, then syllables (see
+/// [`HyphenationPatterns::parse`]).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HyphenationPatterns {
+    /// The patterns that find a compound's joints, if any.
+    compound: Option<Level>,
+    /// The patterns that break each part between syllables.
+    syllables: Level,
+}
+
+/// One level of patterns.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Level {
     /// Each pattern's letters, and the digit in each of its gaps (one more than its letters).
     table: HashMap<String, Vec<u8>>,
     /// The longest pattern, in letters.
@@ -142,19 +154,20 @@ impl HyphenationPatterns {
     }
 
     /// Reads patterns from the text of a `hyph_xx_XX.dic` file: its charset line, then one
-    /// pattern per line (`.ach4`, `4b1ly`…). Comments (`%`), the file's own letter minimums (the
-    /// paragraph's settings decide) and the compound level before `NEXTLEVEL` are left out, as
+    /// pattern per line (`.ach4`, `4b1ly`…). With a `NEXTLEVEL` line, the patterns before it
+    /// find a compound's joints and those after it break each part of the compound, as
+    /// Hunspell's library reads them; a third level is left out. Comments (`%` and `#`) and the
+    /// file's settings (its letter minimums: the paragraph's settings decide) are left out, as
     /// is what follows a `/` in a pattern. Fails when the text holds no pattern.
     pub fn parse(text: &str) -> Result<HyphenationPatterns> {
-        let mut patterns = HyphenationPatterns::default();
+        let mut levels = vec![Level::default()];
         for line in text.lines().skip(1) {
-            let line = line.trim();
             let word = line.split_whitespace().next().unwrap_or("");
             if word == "NEXTLEVEL" {
-                patterns = HyphenationPatterns::default();
+                levels.push(Level::default());
                 continue;
             }
-            if word.is_empty() || word.starts_with('%') || keyword(word) {
+            if word.is_empty() || word.starts_with(['%', '#']) || keyword(word) {
                 continue;
             }
             let pattern = word.split('/').next().unwrap_or("");
@@ -176,19 +189,60 @@ impl HyphenationPatterns {
             if letters.is_empty() {
                 continue;
             }
-            patterns.longest = patterns.longest.max(letters.chars().count());
-            patterns.table.insert(letters, digits);
+            if let Some(level) = levels.last_mut() {
+                level.longest = level.longest.max(letters.chars().count());
+                level.table.insert(letters, digits);
+            }
         }
-        if patterns.table.is_empty() {
-            return Err(Error::Invalid(
-                "the hyphenation file holds no pattern".into(),
-            ));
-        }
+        let mut levels = levels.into_iter().filter(|l| !l.table.is_empty());
+        let patterns = match (levels.next(), levels.next()) {
+            (Some(compound), Some(syllables)) => HyphenationPatterns {
+                compound: Some(compound),
+                syllables,
+            },
+            (Some(syllables), None) => HyphenationPatterns {
+                compound: None,
+                syllables,
+            },
+            (None, _) => {
+                return Err(Error::Invalid(
+                    "the hyphenation file holds no pattern".into(),
+                ));
+            }
+        };
         Ok(patterns)
     }
 
     /// For each gap of `word` (lowercase letters), whether it may break there: `word.len() + 1`
-    /// values, the first and last for its ends.
+    /// values, the first and last for its ends. A compound breaks at its joints, and each part
+    /// between them at its syllables.
+    fn gaps(&self, word: &[char]) -> Vec<bool> {
+        let Some(compound) = &self.compound else {
+            return self.syllables.gaps(word);
+        };
+        let joints = compound.gaps(word);
+        let mut out = vec![false; word.len() + 1];
+        let mut from = 0;
+        for k in 1..=word.len() {
+            if k < word.len() && !joints[k] {
+                continue;
+            }
+            let part = self.syllables.gaps(&word[from..k]);
+            for (j, &gap) in part.iter().enumerate().take(k - from).skip(1) {
+                out[from + j] = gap;
+            }
+            if k < word.len() {
+                out[k] = true;
+            }
+            from = k;
+        }
+        out
+    }
+}
+
+impl Level {
+    /// For each gap of `word` (lowercase letters), whether these patterns break it:
+    /// `word.len() + 1` values, the first and last for its ends.
     fn gaps(&self, word: &[char]) -> Vec<bool> {
         let mut marked: Vec<char> = Vec::with_capacity(word.len() + 2);
         marked.push('.');
@@ -212,7 +266,7 @@ impl HyphenationPatterns {
     }
 }
 
-/// Whether `word` is a setting of the file (`LEFTHYPHENMIN`, `COMPOUNDRIGHTHYPHENMIN`…).
+/// Whether `word` is a setting of the file (`LEFTHYPHENMIN`, `NOHYPHEN`…).
 fn keyword(word: &str) -> bool {
     word.len() > 3 && word.chars().all(|c| c.is_ascii_uppercase())
 }
@@ -333,12 +387,11 @@ fn never_hyphenated(c: char) -> bool {
     )
 }
 
-/// Whether `word` of `chars` may be hyphenated under `settings`: in a hyphenated script, without
-/// an apostrophe, longer than *Words Longer Than*, and not capitalized when capitalized words
-/// aren't hyphenated.
+/// Whether `word` of `chars` may be hyphenated under `settings`: in a hyphenated script, longer
+/// than *Words Longer Than*, and not capitalized when capitalized words aren't hyphenated.
 pub(crate) fn hyphenable(chars: &[char], word: &Word, settings: &Hyphenation) -> bool {
     let all = || word.parts.iter().flat_map(|p| &chars[p.clone()]);
-    if !all().all(|&c| !never_hyphenated(c) && !matches!(c, '\'' | '’')) {
+    if all().any(|&c| never_hyphenated(c)) {
         return false;
     }
     let letters = all().filter(|c| c.is_alphabetic()).count();
@@ -349,9 +402,9 @@ pub(crate) fn hyphenable(chars: &[char], word: &Word, settings: &Hyphenation) ->
 
 /// The places `word` of `chars`, a word that may be hyphenated ([`hyphenable`]), may break with a
 /// hyphen under `settings`, as indices of `chars` (the break goes before the character), in
-/// order: the patterns' break points and its soft hyphens', within each part's letter limits. A
-/// point may fall before a mark: a line breaks between shaped characters only, and leaves such a
-/// point out.
+/// order: the patterns' break points and its soft hyphens', within each part's letter limits,
+/// an apostrophe counting as the edge of a part. A point may fall before a mark: a line breaks
+/// between shaped characters only, and leaves such a point out.
 pub(crate) fn points(
     chars: &[char],
     word: &Word,
@@ -360,15 +413,17 @@ pub(crate) fn points(
 ) -> Vec<usize> {
     let mut out = Vec::new();
     for part in &word.parts {
-        // The part's letters and marks, lowercase, and where each sits in `chars`.
+        // The part's letters, marks and apostrophes (as the patterns write them), lowercase, and
+        // where each sits in `chars`.
         let mut lower: Vec<char> = Vec::new();
         let mut at: Vec<usize> = Vec::new();
         for i in part.clone() {
-            let c = chars[i];
-            if matches!(c, SOFT_HYPHEN | '\u{200c}' | '\u{200d}') {
-                continue;
-            }
-            lower.push(c.to_lowercase().next().unwrap_or(c));
+            let c = match chars[i] {
+                SOFT_HYPHEN | '\u{200c}' | '\u{200d}' => continue,
+                '’' => '\'',
+                c => c.to_lowercase().next().unwrap_or(c),
+            };
+            lower.push(c);
             at.push(i);
         }
         let (n, before, after) = (
@@ -385,6 +440,15 @@ pub(crate) fn points(
         for (k, (&i, &gap)) in kept.take(n - after + 1).skip(before) {
             // A soft hyphen right before the letter: break after it.
             let soft = i > part.start && chars[i - 1] == SOFT_HYPHEN;
+            // The letters from the apostrophe before, and to the one after.
+            let from = lower[..k]
+                .iter()
+                .rposition(|&c| c == '\'')
+                .map_or(k, |a| k - a - 1);
+            let to = lower[k..].iter().position(|&c| c == '\'').unwrap_or(n - k);
+            if from < before || to < after {
+                continue;
+            }
             if (k > 0 && gap) || soft {
                 out.push(i);
             }
@@ -453,7 +517,9 @@ mod tests {
         settings.before_last = 5;
         assert_eq!(hyphenated("hyphenation", &settings), ["hyphen", "ation"]);
         // Contractions stay whole.
+        settings = Hyphenation::default();
         assert_eq!(hyphenated("shouldn't've", &settings), ["shouldn't've"]);
+        assert_eq!(hyphenated("o'clock's", &settings), ["o'clock's"]);
         // Scripts that are never hyphenated.
         assert_eq!(hyphenated("مرحباًبالعالم", &settings), ["مرحباًبالعالم"]);
     }
@@ -476,6 +542,22 @@ mod tests {
     }
 
     #[test]
+    fn an_apostrophe_is_the_edge_of_a_part() {
+        // Patterns that break "im-pression" and "should-n't".
+        let patterns = HyphenationPatterns::parse("UTF-8\nm1p\nd1n\n").unwrap();
+        let settings = Hyphenation::default();
+        let at = |text: &str| {
+            let chars: Vec<char> = text.chars().collect();
+            let word = word_at(&chars, 0).unwrap();
+            points(&chars, &word, &settings, &patterns)
+        };
+        // Two letters after the elision's apostrophe: a break.
+        assert_eq!(at("d’impression"), [4]);
+        // One letter before the contraction's: none.
+        assert_eq!(at("shouldn't"), [] as [usize; 0]);
+    }
+
+    #[test]
     fn a_soft_hyphen_is_a_break_point() {
         // "xyz" gets no point from the patterns.
         assert_eq!(
@@ -485,11 +567,27 @@ mod tests {
     }
 
     #[test]
+    fn a_compound_breaks_at_its_joints_then_each_part_at_its_syllables() {
+        // The first level marks "dampf|schiff"; the second breaks "dampf" nowhere and "schiffe"
+        // before its "fe".
+        let patterns =
+            HyphenationPatterns::parse("UTF-8\ndampf1schiff\nNEXTLEVEL\nf1fe\n").unwrap();
+        let word: Vec<char> = "dampfschiffe".chars().collect();
+        let gaps = patterns.gaps(&word);
+        let at: Vec<usize> = (1..word.len()).filter(|&k| gaps[k]).collect();
+        assert_eq!(at, [5, 10]);
+        // Read whole, the second level alone breaks "dampfschiffe" before its "fe" only.
+        let syllables = HyphenationPatterns::parse("UTF-8\nf1fe\n").unwrap();
+        let gaps = syllables.gaps(&word);
+        assert_eq!((1..word.len()).filter(|&k| gaps[k]).count(), 1);
+    }
+
+    #[test]
     fn files_are_read_in_utf_8_or_iso_8859_1_only() {
         let path = std::env::temp_dir().join(format!("sazba-hyph-{}.dic", std::process::id()));
         std::fs::write(&path, b"ISO8859-1\n1n\xe9\n").unwrap();
         let patterns = HyphenationPatterns::from_file(&path).unwrap();
-        assert!(patterns.table.contains_key("né"));
+        assert!(patterns.syllables.table.contains_key("né"));
         std::fs::write(&path, b"KOI8-R\n1na\n").unwrap();
         assert!(HyphenationPatterns::from_file(&path).is_err());
         let _ = std::fs::remove_file(&path);
