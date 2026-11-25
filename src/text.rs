@@ -95,7 +95,8 @@ impl Text {
 
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
     /// paragraph styles than paragraphs, a style is out of Photoshop's ranges (see
-    /// [`CharacterStyle`] and [`ParagraphStyle`]), or its box isn't more than 0 pixels each way.
+    /// [`CharacterStyle`] and [`ParagraphStyle`]), point type is justified, or its box isn't more
+    /// than 0 pixels each way.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
@@ -129,6 +130,12 @@ impl Text {
         }
         for style in &self.paragraphs {
             style.check(units)?;
+            if self.frame == Frame::Point && style.alignment.justified() {
+                return Err(Error::Invalid(format!(
+                    "point type can't be justified ({:?}): set it in a box",
+                    style.alignment
+                )));
+            }
         }
         let px = |v: f32| units.to_pixels(v);
         let mut text = self.clone();
@@ -1399,5 +1406,99 @@ mod tests {
         let (lines, setting) = hyphenated("hyphenation is", "hyphen-", default, french);
         assert_eq!(lines[0], (6, false));
         assert_eq!(setting.unhyphenated, [french]);
+    }
+
+    /// "aaa bbb ccc ddd eee" in Noto Sans at 20 px, aligned `alignment`, in a box as wide as
+    /// "aaa bbb ccc" plus `extra` pixels: the x of each line's glyphs.
+    fn justified(alignment: crate::Alignment, extra: f32) -> Vec<Vec<f64>> {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let paragraph = crate::ParagraphStyle {
+            alignment,
+            ..Default::default()
+        };
+        let room = (natural("aaa bbb ccc", &style) as f32 + extra, 200.0);
+        let (lines, _) = boxed(
+            "aaa bbb ccc ddd eee",
+            &style,
+            paragraph,
+            Orientation::Horizontal,
+            room,
+        );
+        lines
+            .iter()
+            .map(|l| l.glyphs.iter().map(|g| g.x).collect())
+            .collect()
+    }
+
+    #[test]
+    fn a_justified_line_fills_the_box_its_word_spaces_taking_the_slack() {
+        use crate::Alignment::*;
+        let ragged = justified(Left, 10.0);
+        let filled = justified(JustifyLeft, 10.0);
+        assert_eq!(ragged.len(), 2);
+        // "aaa bbb ccc ": its first word stays, the next ones move by half the slack each.
+        let (r, f) = (&ragged[0], &filled[0]);
+        assert!(near(f[0], r[0]) && near(f[4], r[4] + 5.0) && near(f[10], r[10] + 10.0));
+        // The last line as the alignment says: left, centered, or justified.
+        assert_eq!(filled[1], ragged[1]);
+        let centered = justified(JustifyCenter, 10.0);
+        assert!(centered[1][0] > ragged[1][0] + 1.0);
+        let all = justified(JustifyAll, 10.0);
+        assert!(all[1][4] > ragged[1][4] + 1.0);
+    }
+
+    #[test]
+    fn a_justified_line_may_shrink_to_fit() {
+        use crate::Alignment::*;
+        // A pixel short of "aaa bbb ccc": ragged, "ccc" goes to the next line; justified, the
+        // two word spaces give half a pixel each.
+        assert_eq!(justified(Left, -1.0)[0].len(), 8);
+        let natural = justified(Left, 10.0);
+        let shrunk = justified(JustifyLeft, -1.0);
+        assert_eq!(shrunk[0].len(), 12);
+        assert!(near(shrunk[0][10], natural[0][10] - 1.0), "{:?}", shrunk[0]);
+    }
+
+    #[test]
+    fn point_type_cant_be_justified() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        let justified = crate::ParagraphStyle {
+            alignment: crate::Alignment::JustifyLeft,
+            ..Default::default()
+        };
+        let t = Text::new("a b", style).paragraph(justified);
+        assert!(t.in_pixels(units).is_err());
+        assert!(t.in_box(100.0, 100.0).in_pixels(units).is_ok());
+    }
+
+    #[test]
+    fn a_line_ended_by_a_soft_return_is_justified() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let room = (natural("aaa bbb", &style) as f32 + 20.0, 200.0);
+        let lines = |alignment| {
+            let paragraph = crate::ParagraphStyle {
+                alignment,
+                ..Default::default()
+            };
+            let (lines, _) = boxed(
+                "aaa bbb\u{3}ccc ddd",
+                &style,
+                paragraph,
+                Orientation::Horizontal,
+                room,
+            );
+            lines
+        };
+        let (ragged, justified) = (
+            lines(crate::Alignment::Left),
+            lines(crate::Alignment::JustifyLeft),
+        );
+        // "bbb" moves right by the slack; the paragraph's last line stays.
+        assert!(near(justified[0].glyphs[4].x, ragged[0].glyphs[4].x + 20.0));
+        assert_eq!(justified[1].glyphs, ragged[1].glyphs);
     }
 }

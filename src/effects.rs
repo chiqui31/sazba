@@ -109,19 +109,20 @@ pub struct DropShadow {
 }
 
 impl Default for DropShadow {
-    /// Photoshop's defaults: black, Multiply at 75 %, lit by the global light, 5 pixels away and
-    /// 5 pixels wide, no spread or noise, a linear contour, knocked out beneath the layer.
+    /// Photoshop's defaults: black, Multiply at 35 %, lit by the global light (from 90° when it
+    /// isn't), 3 pixels away and 7 pixels wide, no spread or noise, a linear contour, knocked
+    /// out beneath the layer.
     fn default() -> DropShadow {
         DropShadow {
             enabled: true,
             blend: BlendMode::Multiply,
             color: [0, 0, 0],
-            opacity: 0.75,
-            angle: 120.0,
+            opacity: 0.35,
+            angle: 90.0,
             use_global_light: true,
-            distance: 5.0,
+            distance: 3.0,
             spread: 0.0,
-            size: 5.0,
+            size: 7.0,
             contour: Contour::Linear,
             anti_alias: false,
             noise: 0.0,
@@ -169,17 +170,17 @@ pub struct OuterGlow {
 }
 
 impl Default for OuterGlow {
-    /// Photoshop's defaults: pale yellow, Screen at 75 %, Softer, 5 pixels wide, no spread or
-    /// noise, a linear contour over half the range.
+    /// Photoshop's defaults: white, Screen at 35 %, Softer, 7 pixels wide, no spread or noise, a
+    /// linear contour over half the range.
     fn default() -> OuterGlow {
         OuterGlow {
             enabled: true,
             blend: BlendMode::Screen,
-            color: [255, 255, 190],
-            opacity: 0.75,
+            color: [255, 255, 255],
+            opacity: 0.35,
             technique: GlowTechnique::Softer,
             spread: 0.0,
-            size: 5.0,
+            size: 7.0,
             contour: Contour::Linear,
             anti_alias: false,
             range: 0.5,
@@ -192,9 +193,9 @@ impl Default for OuterGlow {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StrokePosition {
     /// All of it outside the shape.
-    #[default]
     Outside,
-    /// All of it inside the shape, over the layer.
+    /// All of it inside the shape, over the layer; Photoshop's default.
+    #[default]
     Inside,
     /// Half outside, half inside.
     Center,
@@ -218,15 +219,15 @@ pub struct Stroke {
 }
 
 impl Default for Stroke {
-    /// Photoshop's defaults: black, Normal at 100 %, 3 pixels outside the shape.
+    /// Photoshop's defaults: black, Normal at 100 %, 1 pixel inside the shape.
     fn default() -> Stroke {
         Stroke {
             enabled: true,
             blend: BlendMode::Normal,
             color: [0, 0, 0],
             opacity: 1.0,
-            size: 3.0,
-            position: StrokePosition::Outside,
+            size: 1.0,
+            position: StrokePosition::Inside,
         }
     }
 }

@@ -2,7 +2,7 @@
 
 use super::reader::read;
 use super::{noto, saved, solid};
-use sazba::{Canvas, CharacterStyle, Document, Effect, Layer, Stroke, Text};
+use sazba::{Canvas, CharacterStyle, Document, Effect, Layer, Stroke, StrokePosition, Text};
 
 /// A black canvas under white type at 80 % with `effects`, the type's layer second, kept or
 /// rasterized.
@@ -68,6 +68,7 @@ fn rasterized_effects_are_drawn_into_the_layer_with_its_opacity() {
         Effect::Stroke(Stroke {
             color: [40, 120, 220],
             size: 2.0,
+            position: StrokePosition::Outside,
             ..Stroke::default()
         }),
         // A disabled 20-pixel stroke: not drawn (the box below grows by 2 pixels), and dropped.

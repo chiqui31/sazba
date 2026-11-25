@@ -214,13 +214,19 @@ pub(super) fn character(
 /// and spacing value is written: a reader takes a missing one as 0 (no word spacing to justify
 /// with).
 pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
-    // 0 the paragraph's start, 1 its end, 2 center: in a right-to-left paragraph, 0 is right.
+    // 0 the paragraph's start, 1 its end, 2 center, then justified with the last line at the
+    // start (3), at the end (4), centered (5), or justified (6): in a right-to-left paragraph,
+    // the start is right.
     let rtl = style.direction == Direction::RightToLeft;
     let h = &style.hyphenation;
     let justification = match (style.alignment, rtl) {
         (Alignment::Left, false) | (Alignment::Right, true) => 0,
         (Alignment::Right, false) | (Alignment::Left, true) => 1,
         (Alignment::Center, _) => 2,
+        (Alignment::JustifyLeft, false) | (Alignment::JustifyRight, true) => 3,
+        (Alignment::JustifyRight, false) | (Alignment::JustifyLeft, true) => 4,
+        (Alignment::JustifyCenter, _) => 5,
+        (Alignment::JustifyAll, _) => 6,
     };
     let mut props = vec![
         both("Justification", "0", E::Int(justification)),

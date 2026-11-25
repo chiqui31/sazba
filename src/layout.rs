@@ -38,6 +38,8 @@
 //!   hidden.
 //! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
 //!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
+//! * **Justification.** In a box, a justified line is set again at the spacing that fills it
+//!   (`justify.rs`).
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
 //!   [`Alignment`]); in a column, left is top and right is bottom.
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
@@ -56,6 +58,7 @@
 mod breaks;
 mod hyphen;
 mod japanese;
+mod justify;
 mod language;
 mod paragraph;
 mod shape;
@@ -79,6 +82,7 @@ pub(crate) use vertical::sideways;
 
 use crate::Result;
 use crate::font::Optical;
+use justify::{Fill, Flex};
 
 /// Which way text runs: Photoshop's horizontal and vertical type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -278,20 +282,20 @@ pub(crate) fn set_lines(
                 // A point: each line aligned on it, then the first line moved by its indent.
                 None => {
                     indent
-                        + match ps.alignment {
-                            Alignment::Left => start,
+                        + match ps.alignment.unjustified() {
                             Alignment::Center => -line.width / 2.0,
                             Alignment::Right => -line.width - end,
+                            _ => start,
                         }
                 }
                 // A box: each line aligned between its indents.
                 Some((along, _)) => {
                     let (lo, hi) = (start + indent, along - end);
                     let width = content.1 - content.0;
-                    let at = match ps.alignment {
-                        Alignment::Left => lo,
+                    let at = match ps.alignment.unjustified() {
                         Alignment::Center => (lo + hi - width) / 2.0,
                         Alignment::Right => hi - width,
+                        _ => lo,
                     };
                     at - content.0
                 }
@@ -367,8 +371,14 @@ struct Wrapped {
 /// The word that doesn't fit is hyphenated instead, at the last of its break points that leaves
 /// the line fitting with its hyphen (see `hyphen.rs`), unless:
 ///
-/// * the line would end within the hyphenation zone of its edge without that word;
+/// * the line isn't justified and would end within the hyphenation zone of its edge without
+///   that word;
 /// * the lines before it already end with as many hyphens in a row as the paragraph allows.
+///
+/// A justified line fits when it fits shrunk to the minimum of every spacing, and is then set to
+/// the box's width (see `justify.rs`); one that only fits so is weighed against the line one
+/// break shorter, stretched, and the cheaper is kept. The paragraph's last line, justified with
+/// [`Alignment::JustifyAll`] only, doesn't shrink; a line ended by a soft return is justified.
 ///
 /// `hyphenation` holds the patterns of each language, and gathers the languages of words that
 /// would have been hyphenated but have none.
@@ -398,8 +408,22 @@ fn wrap(
     };
     let blank = |i: usize| chars.get(i).is_some_and(|&c| breaks::breaking_space(c));
     let (whole, measures) = set_line(&l.spans, l.end, ps, optical, vertical)?;
+    // The flex of the text of characters `from..to` without the spaces it ends on.
+    let flex_of = |from: usize, to: usize| {
+        let end = (from..to)
+            .rev()
+            .find(|&i| !blank(i))
+            .map_or(from, |i| i + 1);
+        let first = measures.partition_point(|m| m.index < from);
+        let last = measures.partition_point(|m| m.index < end);
+        Flex::of(&measures[first..last])
+    };
     let mut whole = Some(whole);
     let settings = &ps.hyphenation;
+    let justified = ps.alignment.justified();
+    // The paragraph's last line is justified with Justify All only; a line before a soft return
+    // is justified.
+    let end_justified = ps.alignment == Alignment::JustifyAll || !l.last;
     let mut out = Vec::new();
     let mut start = 0;
     let mut hyphens_in_a_row = 0;
@@ -408,33 +432,51 @@ fn wrap(
         let indent = if first { ps.first_line_indent } else { 0.0 };
         let room = along - f64::from(ps.start_indent + ps.end_indent + indent);
         // The longest stretch from `start` that fits, ending where it may break: the character
-        // that doesn't fit, the last break before it, and where the line's text would end there.
+        // that doesn't fit, the last two breaks before it, and where the line's text would end
+        // at each. Justified, what the line may shrink counts.
         let from = measures.partition_point(|m| m.index < start);
         if let Some(m) = measures.get(from) {
             if !blank(m.index) && m.width > room + FIT_SLACK {
                 return Ok((out, true));
             }
         }
-        let (mut width, mut text_end) = (0.0, 0.0);
-        let (mut over, mut last) = (None, None);
+        let (mut width, mut text_end, mut flex) = (0.0, 0.0, Flex::default());
+        let (mut over, mut last, mut previous) = (None, None, None);
+        // The same where the line would stop fitting without shrinking, for a last line.
+        let mut unshrunk = None;
         for m in &measures[from..] {
             if m.index > start && breakable(m.index) {
+                previous = last;
                 last = Some((m.index, text_end));
             }
-            if !blank(m.index) {
-                if m.index > start && width + m.width > room + FIT_SLACK {
+            if !blank(m.index) && m.index > start {
+                let mut with = flex;
+                with.push(m);
+                let give = if justified { with.shrink(ps) } else { 0.0 };
+                if width + m.width > room + FIT_SLACK && unshrunk.is_none() {
+                    unshrunk = Some((m.index, last, previous));
+                }
+                if width + m.width - give > room + FIT_SLACK {
                     over = Some(m.index);
                     break;
                 }
+            }
+            if !blank(m.index) {
                 text_end = width + m.width;
             }
+            flex.push(m);
             width += m.width + m.after;
+        }
+        // The rest of the text fits only shrunk: the paragraph's last line doesn't shrink.
+        if let (None, Some(at), true, false) = (over, unshrunk, justified, end_justified) {
+            (over, last, previous) = (Some(at.0), at.1, at.2);
         }
         // Where the line may end, best first: the overflowing word's hyphenation points, then
         // the last break, or the overflowing character, then the breaks before.
         let mut ends: Vec<(usize, bool)> = Vec::new();
         if let Some(over) = over {
-            let zoned = last.is_some_and(|(_, end)| room - end <= f64::from(settings.zone));
+            let zoned =
+                !justified && last.is_some_and(|(_, end)| room - end <= f64::from(settings.zone));
             let allowed = settings.enabled && !zoned && hyphens_in_a_row < settings.most_in_a_row();
             // The word the character belongs to, or the one it follows, as a comma does.
             let at = (start..=over)
@@ -470,50 +512,78 @@ fn wrap(
             (Some(_), Some((b, _))) => b,
             (Some(over), None) => over,
         };
+        // Justified, a line that only fits shrunk against the one a break shorter, stretched.
+        if let (true, Some(_), Some((b, at_b)), Some((b0, at_b0))) =
+            (justified, over, last, previous)
+        {
+            let fill = |to: usize, text: f64| Fill::new(flex_of(start, to), room - text, ps);
+            if at_b > room && fill(b0, at_b0).cost(ps) < fill(b, at_b).cost(ps) {
+                ends.push((b0, false));
+            }
+        }
         ends.push((end, false));
         ends.extend(
             (start + 1..end)
                 .rev()
-                .filter(|&i| breakable(i))
-                .map(|i| (i, false)),
+                .filter(|&i| breakable(i) && !ends.contains(&(i, false)))
+                .map(|i| (i, false))
+                .collect::<Vec<_>>(),
         );
         // Set as it is: the first end that leaves the line fitting, else the last one.
         let count = ends.len();
         for (k, &(end, hyphenated)) in ends.iter().enumerate() {
             let wrapped = end < chars.len();
+            let justify = justified && (wrapped || end_justified);
             let mut spans = cut(&l.spans, start..end);
             if hyphenated {
                 spans[span_of[end - 1]].text.push('-');
             }
-            // The whole line when it fits, else the line set again.
-            let (line, content) = match whole.take() {
-                Some(line) if start == 0 && !wrapped => {
+            let mut text = chars[start..end].to_vec();
+            if hyphenated {
+                text.push('-');
+            }
+            // The whole line when it is the last and fits as it is, else the line set again.
+            let (mut line, mut extent, mut line_flex) = match whole.take() {
+                Some(line) if start == 0 && !wrapped && !justify => {
                     let width = line.width;
-                    (line, (0.0, width))
+                    (line, (0.0, width), Flex::default())
                 }
                 _ => {
                     let (line, measures) = set_line(&spans, l.end, ps, optical, vertical)?;
-                    let content = if wrapped {
-                        let mut text = chars[start..end].to_vec();
-                        if hyphenated {
-                            text.push('-');
-                        }
+                    let extent = if wrapped || justify {
                         content(&measures, &text)
                     } else {
                         (0.0, line.width)
                     };
-                    (line, content)
+                    (line, extent, text_flex(&measures, &text))
                 }
             };
-            if content.1 - content.0 > room + FIT_SLACK && k + 1 < count {
+            let give = if justify { line_flex.shrink(ps) } else { 0.0 };
+            if extent.1 - extent.0 - give > room + FIT_SLACK && k + 1 < count {
                 continue;
+            }
+            // Justified: set again at the spacing that fills the box, then once more for what
+            // shaping changed.
+            if justify {
+                let mut fill = Fill::new(line_flex, room - (extent.1 - extent.0), ps);
+                for _ in 0..2 {
+                    let style = fill.style(ps);
+                    let (set, measures) = set_line(&spans, l.end, &style, optical, vertical)?;
+                    (line, extent) = (set, content(&measures, &text));
+                    let rest = room - (extent.1 - extent.0);
+                    if rest.abs() < 0.01 {
+                        break;
+                    }
+                    line_flex = text_flex(&measures, &text);
+                    fill = Fill::new(line_flex, rest, &style);
+                }
             }
             hyphens_in_a_row = if hyphenated { hyphens_in_a_row + 1 } else { 0 };
             out.push(Wrapped {
                 line,
                 spans,
                 first,
-                content,
+                content: extent,
             });
             if !wrapped {
                 return Ok((out, false));
@@ -537,6 +607,16 @@ fn content(measures: &[Measure], chars: &[char]) -> (f64, f64) {
         hi = hi.max(m.start + m.width);
     }
     if lo.is_finite() { (lo, hi) } else { (0.0, 0.0) }
+}
+
+/// The flex of a line's text (`chars`, its characters as `measures` measure them), without the
+/// breaking spaces it ends on.
+fn text_flex(measures: &[Measure], chars: &[char]) -> Flex {
+    let kept = chars
+        .iter()
+        .rposition(|&c| !breaks::breaking_space(c))
+        .map_or(0, |i| i + 1);
+    Flex::of(&measures[..measures.partition_point(|m| m.index < kept)])
 }
 
 /// `spans` cut to characters `range` of their text, each span kept, empty when it has none.
@@ -613,6 +693,12 @@ struct Measure {
     width: f64,
     /// The space after it: tracking, letter spacing and the kerning of the pair it starts.
     after: f64,
+    /// What it is, and its advances: what word spacing (a space's) or glyph scaling (another
+    /// character's) widens.
+    kind: Kind,
+    advance: f64,
+    /// The unit of letter spacing after it: its font's space, at its size; 0 after a tab.
+    unit: f64,
 }
 
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
@@ -664,6 +750,9 @@ fn set_line(
                 start,
                 width: pen - start,
                 after: 0.0,
+                kind: Kind::Other,
+                advance: 0.0,
+                unit: 0.0,
             });
             continue;
         }
@@ -682,6 +771,7 @@ fn set_line(
         let before = pen;
         pen += space.before * c.size * along;
         let start = pen;
+        let mut advance = 0.0;
         for (i, g) in c.glyphs.iter().enumerate() {
             let (x, y) = match c.cells.get(i) {
                 // Upright: centered on the column, its baseline below the top of its cell; the
@@ -712,6 +802,7 @@ fn set_line(
                 turned: vertical && !upright,
             });
             pen += f64::from(g.advance) * c.size * along;
+            advance += f64::from(g.advance) * c.size * along;
         }
         if st.faux_bold {
             let upem = f64::from(st.font.font().units_per_em());
@@ -725,9 +816,11 @@ fn set_line(
         let tracking = f64::from(st.tracking) / 1000.0 * c.size;
         last_after = tracking;
         let mut after = tracking;
-        if c.kind != Kind::Tab && letters != 0.0 {
-            after += letters * f64::from(st.font.space_advance()) * c.size;
-        }
+        let unit = match c.kind {
+            Kind::Tab => 0.0,
+            _ => f64::from(st.font.space_advance()) * c.size,
+        };
+        after += letters * unit;
         if let Some(next) = clusters.get(k + 1) {
             after += kerning(spans, c, next, optical);
         }
@@ -737,6 +830,9 @@ fn set_line(
             start: before,
             width,
             after,
+            kind: if upright { Kind::Other } else { c.kind },
+            advance: if upright { 0.0 } else { advance },
+            unit,
         });
         let r = &mut reach[c.span];
         *r = Some(r.map_or((start, pen), |(a, b)| (a.min(start), b.max(pen))));

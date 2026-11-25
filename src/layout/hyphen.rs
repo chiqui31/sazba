@@ -312,9 +312,11 @@ pub(crate) struct Word {
     pub(crate) parts: Vec<std::ops::Range<usize>>,
 }
 
-/// Whether `c` belongs to a word: a letter, a mark, a soft hyphen, an apostrophe or a joiner.
+/// Whether `c` belongs to a word that may be hyphenated: a letter of a hyphenated script, a mark,
+/// a soft hyphen, an apostrophe or a joiner. Such a word stops where Chinese or Japanese starts,
+/// as in "これはPhotoshopの".
 pub(crate) fn in_word(c: char) -> bool {
-    c.is_alphabetic()
+    (c.is_alphabetic() && !never_hyphenated(c))
         || is_mark(c)
         || matches!(c, SOFT_HYPHEN | '\'' | '’' | '\u{200c}' | '\u{200d}')
 }
@@ -520,8 +522,12 @@ mod tests {
         settings = Hyphenation::default();
         assert_eq!(hyphenated("shouldn't've", &settings), ["shouldn't've"]);
         assert_eq!(hyphenated("o'clock's", &settings), ["o'clock's"]);
-        // Scripts that are never hyphenated.
-        assert_eq!(hyphenated("مرحباًبالعالم", &settings), ["مرحباًبالعالم"]);
+        // Scripts that are never hyphenated, and a word that stops where Japanese starts.
+        let chars: Vec<char> = "مرحباًبالعالم".chars().collect();
+        assert_eq!(word_at(&chars, 0), None);
+        let chars: Vec<char> = "これはPhotoshopの".chars().collect();
+        let parts = word_at(&chars, 5).unwrap().parts;
+        assert_eq!((parts.len(), parts[0].start, parts[0].end), (1, 3, 12));
     }
 
     #[test]

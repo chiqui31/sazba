@@ -22,7 +22,9 @@ const GLYPH_SCALINGS: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 
 /// Where each line of a paragraph sits (the Paragraph panel's alignment buttons). Point type
 /// aligns each line on its origin, trailing spaces included, then moves a paragraph's first line
-/// right by the first-line indent.
+/// right by the first-line indent; it can't be justified. In a box, each line sits between the
+/// indents, and a justified line fills them (see [`ParagraphStyle::word_spacing`]): every line
+/// but the paragraph's last, which is aligned as the alignment says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Alignment {
@@ -33,6 +35,37 @@ pub enum Alignment {
     Center,
     /// Each line ends at the origin, moved left by the end indent.
     Right,
+    /// Justified, the last line on the left.
+    JustifyLeft,
+    /// Justified, the last line centered.
+    JustifyCenter,
+    /// Justified, the last line on the right.
+    JustifyRight,
+    /// Justified, the last line too.
+    JustifyAll,
+}
+
+impl Alignment {
+    /// Whether lines are justified.
+    pub(crate) fn justified(self) -> bool {
+        matches!(
+            self,
+            Alignment::JustifyLeft
+                | Alignment::JustifyCenter
+                | Alignment::JustifyRight
+                | Alignment::JustifyAll
+        )
+    }
+
+    /// Where a line that isn't justified sits: left, center or right.
+    pub(crate) fn unjustified(self) -> Alignment {
+        match self {
+            Alignment::JustifyLeft | Alignment::JustifyAll => Alignment::Left,
+            Alignment::JustifyCenter => Alignment::Center,
+            Alignment::JustifyRight => Alignment::Right,
+            other => other,
+        }
+    }
 }
 
 /// The direction a paragraph's text runs in (the Paragraph panel's direction buttons). Unicode's
@@ -73,14 +106,19 @@ pub struct ParagraphStyle {
     /// Automatic leading, a fraction of the type size: 0 to 5, 1.2 by default.
     pub auto_leading: f32,
     /// Word spacing, a fraction of the font's space: minimum, desired and maximum, each from 0
-    /// to 10. Word spaces are set at the desired width, times the desired glyph scaling.
+    /// to 10. Word spaces are set at the desired width, times the desired glyph scaling; a
+    /// justified line (see [`Alignment`]) moves them between the minimum and the maximum first,
+    /// and past them when its other spacings can't take the rest.
     pub word_spacing: [f32; 3],
     /// Letter spacing, a fraction of the font's space: minimum, desired and maximum, each from
-    /// -1 to 5. The desired spacing is added after each character, as tracking is.
+    /// -1 to 5. The desired spacing is added after each character, as tracking is; a justified
+    /// line moves it within its range once word spaces are at their limit, with glyph scaling.
     pub letter_spacing: [f32; 3],
     /// Glyph scaling, a fraction of the glyphs' width: minimum, desired and maximum, each from
     /// 0.5 to 2. Characters other than tabs are widened to the desired scale, their advances with
-    /// them.
+    /// them; a justified line moves it within its range once word spaces are at their limit, with
+    /// letter spacing, and on past its maximum, up to twice its room, when it still has to
+    /// stretch.
     pub glyph_scaling: [f32; 3],
     /// How Japanese punctuation is spaced, and the gap between Japanese and Western characters
     /// (see [`Mojikumi`]); none by default.

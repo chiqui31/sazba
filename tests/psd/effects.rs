@@ -42,9 +42,10 @@ fn pixel(doc: &Document, x: usize, y: usize) -> [u8; 4] {
     [p[i], p[i + 1], p[i + 2], p[i + 3]]
 }
 
-/// A drop shadow with no blur, `distance` pixels away, lit from `angle`.
+/// A black Multiply drop shadow at 75 % with no blur, `distance` pixels away, lit from `angle`.
 fn hard_shadow(angle: f32, distance: f32) -> DropShadow {
     DropShadow {
+        opacity: 0.75,
         angle,
         use_global_light: false,
         distance,
@@ -83,6 +84,37 @@ fn a_drop_shadow_falls_away_from_the_light() {
     let fading = [66, 70, 74].map(|y| red(&soft, 50, y));
     assert!(fading[0] < fading[1] && fading[1] < fading[2], "{fading:?}");
     assert_eq!(red(&soft, 50, 80), 255);
+}
+
+#[test]
+fn a_drop_shadow_keeps_its_shape_however_far_it_falls() {
+    // A black square 20 pixels a side at (10, 40) on a white 1000 × 100 canvas, its shadow
+    // blurred by 20 pixels and lit from the left.
+    let merged = |distance: Option<f32>| {
+        let mut doc = Document::new(Canvas::new(1000, 100)).unwrap();
+        doc.add(Layer::image(solid(1000, 100, [255; 4]), (0.0, 0.0)))
+            .unwrap();
+        let shadow = distance.map(|d| {
+            Effect::DropShadow(DropShadow {
+                size: 20.0,
+                ..hard_shadow(180.0, d)
+            })
+        });
+        doc.add(Layer {
+            effects: shadow.into_iter().collect(),
+            ..Layer::image(solid(20, 20, [0, 0, 0, 255]), (10.0, 40.0))
+        })
+        .unwrap();
+        doc.composite().unwrap().into_pixels()
+    };
+    // Its row through the square's middle, from 20 pixels before its left edge.
+    let row = |p: &[u8], from: usize| -> Vec<u8> {
+        (from..from + 60).map(|x| p[(50 * 1000 + x) * 4]).collect()
+    };
+    let (near, far) = (merged(Some(100.0)), merged(Some(800.0)));
+    assert_eq!(row(&far, 10 + 800 - 20), row(&near, 10 + 100 - 20));
+    // Thrown 30,000 pixels off the canvas, it leaves the canvas as it was without it.
+    assert!(merged(Some(30_000.0)) == merged(None));
 }
 
 #[test]
@@ -140,6 +172,7 @@ fn of_two_strokes_the_first_listed_is_on_top() {
         Effect::Stroke(Stroke {
             color,
             size,
+            position: StrokePosition::Outside,
             ..Stroke::default()
         })
     };
@@ -198,6 +231,7 @@ fn a_knocked_out_shadow_stays_out_of_the_strokes_blending() {
                 size: 4.0,
                 color: [255, 255, 255],
                 blend: BlendMode::Overlay,
+                position: StrokePosition::Outside,
                 ..Stroke::default()
             }),
             Effect::DropShadow(DropShadow {
@@ -280,7 +314,7 @@ fn effects_are_written_as_the_layer_style_dialog_sets_them() {
         shadow.get("Md  "),
         Some(&Value::Enumerated("BlnM".into(), "multiply".into()))
     );
-    assert_eq!(number(shadow, "Opct"), 75.0);
+    assert_eq!(number(shadow, "Opct"), 35.0);
     // Photoshop's angles are -180° to 180°.
     assert_eq!(number(shadow, "lagl"), -160.0);
     assert_eq!(number(shadow, "Ckmt"), 25.0);
@@ -307,7 +341,7 @@ fn effects_are_written_as_the_layer_style_dialog_sets_them() {
         Some(&Value::Enumerated("BlnM".into(), "screen".into()))
     );
     assert_eq!(number(glow, "Inpr"), 50.0);
-    assert_eq!(number(child(glow, "Clr "), "Bl  "), 190.0);
+    assert_eq!(number(child(glow, "Clr "), "Bl  "), 255.0);
 
     // Two strokes: a list, in order.
     let Some(Value::List(strokes)) = fx.get("frameFXMulti") else {
@@ -323,7 +357,7 @@ fn effects_are_written_as_the_layer_style_dialog_sets_them() {
     assert_eq!(
         styles,
         [
-            &Value::Enumerated("FStl".into(), "OutF".into()),
+            &Value::Enumerated("FStl".into(), "InsF".into()),
             &Value::Enumerated("FStl".into(), "CtrF".into())
         ]
     );
@@ -343,6 +377,8 @@ fn effects_work_on_type() {
     doc.add(Layer {
         effects: vec![Effect::Stroke(Stroke {
             color: [255, 0, 0],
+            size: 3.0,
+            position: StrokePosition::Outside,
             ..Stroke::default()
         })],
         ..Layer::text(text, (20.0, 80.0))

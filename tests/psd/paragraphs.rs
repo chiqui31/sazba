@@ -312,15 +312,21 @@ fn a_right_to_left_paragraphs_alignment_is_written_from_its_start() {
         (Direction::RightToLeft, Alignment::Left, 1),
         (Direction::RightToLeft, Alignment::Right, 0),
         (Direction::RightToLeft, Alignment::Center, 2),
+        // Justified: the last line at the start, the end, centered, or justified.
+        (Direction::LeftToRight, Alignment::JustifyLeft, 3),
+        (Direction::LeftToRight, Alignment::JustifyRight, 4),
+        (Direction::RightToLeft, Alignment::JustifyLeft, 4),
+        (Direction::RightToLeft, Alignment::JustifyRight, 3),
+        (Direction::RightToLeft, Alignment::JustifyCenter, 5),
+        (Direction::LeftToRight, Alignment::JustifyAll, 6),
     ] {
-        let w = set(
-            "x",
-            vec![ParagraphStyle {
-                alignment,
-                direction,
-                ..ParagraphStyle::default()
-            }],
-        );
+        let style = ParagraphStyle {
+            alignment,
+            direction,
+            ..ParagraphStyle::default()
+        };
+        let t = Text::new("x", CharacterStyle::new(noto(), 20.0)).in_box(100.0, 100.0);
+        let w = written(t.paragraph(style));
         let justification = paragraph_property(&w, "Justification", "0");
         assert_eq!(
             justification,

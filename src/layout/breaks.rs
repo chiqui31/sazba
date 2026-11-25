@@ -219,13 +219,14 @@ pub(crate) fn written(spans: &[Span]) -> Vec<Written> {
 /// A line of spans: the spans cut to the line's text, returns left out, so that each keeps its
 /// index; the span of the return that ends the line (the last span for the last line), whose
 /// style an empty line takes; and the paragraph the line is in, counted from 0, and whether it is
-/// that paragraph's first line.
+/// that paragraph's first line and its last.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LineSpans {
     pub(crate) spans: Vec<Span>,
     pub(crate) end: usize,
     pub(crate) paragraph: usize,
     pub(crate) first: bool,
+    pub(crate) last: bool,
 }
 
 /// The lines of `spans`, cut at every return. Text ending with a return ends with an empty line.
@@ -246,6 +247,7 @@ pub(crate) fn lines(spans: &[Span]) -> Vec<LineSpans> {
                 end: w.span,
                 paragraph,
                 first,
+                last: w.c == '\r',
             });
             first = w.c == '\r';
             paragraph += usize::from(first);
@@ -258,6 +260,7 @@ pub(crate) fn lines(spans: &[Span]) -> Vec<LineSpans> {
         end: spans.len().saturating_sub(1),
         paragraph,
         first,
+        last: true,
     });
     lines
 }
@@ -323,8 +326,19 @@ mod tests {
         );
         let ends: Vec<usize> = lines.iter().map(|l| l.end).collect();
         assert_eq!(ends, [0, 1, 2, 2]);
-        let paragraphs: Vec<(usize, bool)> = lines.iter().map(|l| (l.paragraph, l.first)).collect();
-        assert_eq!(paragraphs, [(0, true), (1, true), (1, false), (2, true)]);
+        let paragraphs: Vec<(usize, bool, bool)> = lines
+            .iter()
+            .map(|l| (l.paragraph, l.first, l.last))
+            .collect();
+        assert_eq!(
+            paragraphs,
+            [
+                (0, true, true),
+                (1, true, false),
+                (1, false, true),
+                (2, true, true)
+            ]
+        );
         assert_eq!(super::paragraphs(&s), 3);
     }
 
