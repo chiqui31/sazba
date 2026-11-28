@@ -52,10 +52,30 @@ impl Flex {
         }
     }
 
+    /// Whether the line has word spaces.
+    pub(super) fn has_spaces(&self) -> bool {
+        self.spaces > 0.0
+    }
+
     /// How much the line may shrink in pixels, every spacing at its minimum.
     pub(super) fn shrink(&self, ps: &ParagraphStyle) -> f64 {
         let rooms = Rooms::new(*self, ps, false);
         rooms.words + rooms.letters + rooms.glyphs
+    }
+
+    /// How much the line's word spaces may shrink and stretch in pixels, to the word spacing's
+    /// minimum and maximum.
+    pub(super) fn word_rooms(&self, ps: &ParagraphStyle) -> (f64, f64) {
+        let shrink = Rooms::new(*self, ps, false).words;
+        (shrink, Rooms::new(*self, ps, true).words)
+    }
+
+    /// How much the line may shrink in pixels at most: twice what it may within every range, its
+    /// word spaces keeping a fifth of their width.
+    pub(super) fn shrink_twice(&self, ps: &ParagraphStyle) -> f64 {
+        let rooms = Rooms::new(*self, ps, false);
+        let most = self.spaces * (1.0 - LEAST_SPACE) + rooms.letters + rooms.glyphs;
+        (2.0 * self.shrink(ps)).min(most)
     }
 }
 

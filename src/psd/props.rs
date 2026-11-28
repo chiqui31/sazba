@@ -7,8 +7,8 @@
 
 use super::engine_data::{Value as E, dict, real, reals};
 use crate::{
-    Alignment, Caps, CharacterStyle, Direction, Kerning, Language, Mojikumi, ParagraphStyle,
-    Position,
+    Alignment, Caps, CharacterStyle, Composer, Direction, Kerning, Language, Mojikumi,
+    ParagraphStyle, Position,
 };
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
@@ -268,7 +268,11 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
     };
     props.extend(mojikumi.map(|set| txt2("28", E::Int(set))));
     props.extend([
-        both("EveryLineComposer", "29", E::Bool(false)),
+        both(
+            "EveryLineComposer",
+            "29",
+            E::Bool(style.composer == Composer::EveryLine),
+        ),
         // The layout: World-Ready, which shapes every script (Arabic included).
         // 0 left to right, 1 right to left.
         txt2("33", E::Int(i64::from(rtl))),

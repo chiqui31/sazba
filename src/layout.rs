@@ -56,9 +56,11 @@
 //!   in one upright block, one em of their largest size tall.
 
 mod breaks;
+mod compose;
 mod hyphen;
 mod japanese;
 mod justify;
+mod kashida;
 mod language;
 mod paragraph;
 mod shape;
@@ -71,7 +73,7 @@ pub(crate) use hyphen::Dictionaries;
 pub use hyphen::{Hyphenation, HyphenationPatterns};
 pub use japanese::{CharacterAlignment, Mojikumi};
 pub use language::Language;
-pub use paragraph::{Alignment, Direction, ParagraphStyle};
+pub use paragraph::{Alignment, Composer, Direction, ParagraphStyle};
 use shape::shape_in;
 pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
@@ -80,9 +82,12 @@ pub(crate) use style::{
 pub use style::{Caps, CharacterStyle, JapaneseForms, Kerning, Position, Span};
 pub(crate) use vertical::sideways;
 
+use std::collections::HashMap;
+
 use crate::Result;
 use crate::font::Optical;
 use justify::{Fill, Flex};
+use kashida::Lengthen;
 
 /// Which way text runs: Photoshop's horizontal and vertical type.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,6 +137,8 @@ pub(crate) struct Line {
     /// lowest font bounding box; in a column, half the widest em left and right of its center.
     pub(crate) top: f64,
     pub(crate) bottom: f64,
+    /// The length of its kashidas, in pixels.
+    pub(crate) kashidas: f64,
 }
 
 /// The style of paragraph `i`: its own in `styles`, else the last one there, else the default.
@@ -212,7 +219,14 @@ pub(crate) fn set_lines(
                 wrap(&l, &ps, &mut optical, vertical, along, hyphenation)?
             }
             None => {
-                let (line, _) = set_line(&l.spans, l.end, &ps, &mut optical, vertical)?;
+                let (line, _) = set_line(
+                    &l.spans,
+                    l.end,
+                    &ps,
+                    Lengthen::default(),
+                    &mut optical,
+                    vertical,
+                )?;
                 let piece = Wrapped {
                     content: (0.0, line.width),
                     line,
@@ -361,10 +375,14 @@ struct Wrapped {
 }
 
 /// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
-/// `ps` (Photoshop's single-line composer). Each line takes as many characters as fit between
-/// its indents, and ends at the last place it may break before the first one that doesn't fit
-/// (see [`breaks::may_break`] and [`breaks::word_breaks`]), or before that character when there
-/// is none. A character fits without the space after it. Breaking spaces where a line wraps stay
+/// `ps`, as its composer breaks them. The every-line composer chooses every break at once (see
+/// `compose.rs`), and leaves a paragraph with a character wider than a line to the single-line
+/// composer.
+///
+/// The single-line composer takes as many characters on each line as fit between its indents,
+/// and ends it at the last place it may break before the first one that doesn't fit (see
+/// [`breaks::may_break`] and [`breaks::word_breaks`]), or before that character when there is
+/// none. A character fits without the space after it. Breaking spaces where a line wraps stay
 /// at its end and take no room. A line whose first character doesn't fit isn't set: it and the
 /// text after it don't fit in the box, which the second value says.
 ///
@@ -407,7 +425,35 @@ fn wrap(
             && !(block(i - 1) && block(i))
     };
     let blank = |i: usize| chars.get(i).is_some_and(|&c| breaks::breaking_space(c));
-    let (whole, measures) = set_line(&l.spans, l.end, ps, optical, vertical)?;
+    // A justified paragraph's lines hold their kashidas, one tatweel each.
+    let lengthen = match ps.alignment.justified() {
+        true => Lengthen::RESERVED,
+        false => Lengthen::default(),
+    };
+    let (whole, measures) = set_line(&l.spans, l.end, ps, lengthen, optical, vertical)?;
+    let mut setter = Setter {
+        l,
+        ps,
+        vertical,
+        along,
+        chars: &chars,
+        span_of: &span_of,
+        whole: Some(whole),
+        end_justified: ps.alignment == Alignment::JustifyAll || !l.last,
+    };
+    if ps.composer == Composer::EveryLine {
+        let hyphenation = (dictionaries, &mut *unhyphenated);
+        let composed = every_line(&setter, &measures, &breakable, optical, hyphenation)?;
+        if let Some(ends) = composed {
+            let mut out = Vec::new();
+            let mut start = 0;
+            for (end, hyphenated) in ends {
+                out.extend(setter.set(start, end, hyphenated, true, optical)?);
+                start = end;
+            }
+            return Ok((out, false));
+        }
+    }
     // The flex of the text of characters `from..to` without the spaces it ends on.
     let flex_of = |from: usize, to: usize| {
         let end = (from..to)
@@ -418,19 +464,13 @@ fn wrap(
         let last = measures.partition_point(|m| m.index < end);
         Flex::of(&measures[first..last])
     };
-    let mut whole = Some(whole);
     let settings = &ps.hyphenation;
     let justified = ps.alignment.justified();
-    // The paragraph's last line is justified with Justify All only; a line before a soft return
-    // is justified.
-    let end_justified = ps.alignment == Alignment::JustifyAll || !l.last;
     let mut out = Vec::new();
     let mut start = 0;
     let mut hyphens_in_a_row = 0;
     loop {
-        let first = l.first && start == 0;
-        let indent = if first { ps.first_line_indent } else { 0.0 };
-        let room = along - f64::from(ps.start_indent + ps.end_indent + indent);
+        let room = setter.room(start);
         // The longest stretch from `start` that fits, ending where it may break: the character
         // that doesn't fit, the last two breaks before it, and where the line's text would end
         // at each. Justified, what the line may shrink counts.
@@ -468,7 +508,7 @@ fn wrap(
             width += m.width + m.after;
         }
         // The rest of the text fits only shrunk: the paragraph's last line doesn't shrink.
-        if let (None, Some(at), true, false) = (over, unshrunk, justified, end_justified) {
+        if let (None, Some(at), true, false) = (over, unshrunk, justified, setter.end_justified) {
             (over, last, previous) = (Some(at.0), at.1, at.2);
         }
         // Where the line may end, best first: the overflowing word's hyphenation points, then
@@ -532,66 +572,237 @@ fn wrap(
         // Set as it is: the first end that leaves the line fitting, else the last one.
         let count = ends.len();
         for (k, &(end, hyphenated)) in ends.iter().enumerate() {
-            let wrapped = end < chars.len();
-            let justify = justified && (wrapped || end_justified);
-            let mut spans = cut(&l.spans, start..end);
-            if hyphenated {
-                spans[span_of[end - 1]].text.push('-');
-            }
-            let mut text = chars[start..end].to_vec();
-            if hyphenated {
-                text.push('-');
-            }
-            // The whole line when it is the last and fits as it is, else the line set again.
-            let (mut line, mut extent, mut line_flex) = match whole.take() {
-                Some(line) if start == 0 && !wrapped && !justify => {
-                    let width = line.width;
-                    (line, (0.0, width), Flex::default())
-                }
-                _ => {
-                    let (line, measures) = set_line(&spans, l.end, ps, optical, vertical)?;
-                    let extent = if wrapped || justify {
-                        content(&measures, &text)
-                    } else {
-                        (0.0, line.width)
-                    };
-                    (line, extent, text_flex(&measures, &text))
-                }
-            };
-            let give = if justify { line_flex.shrink(ps) } else { 0.0 };
-            if extent.1 - extent.0 - give > room + FIT_SLACK && k + 1 < count {
+            let Some(wrapped) = setter.set(start, end, hyphenated, k + 1 == count, optical)? else {
                 continue;
-            }
-            // Justified: set again at the spacing that fills the box, then once more for what
-            // shaping changed.
-            if justify {
-                let mut fill = Fill::new(line_flex, room - (extent.1 - extent.0), ps);
-                for _ in 0..2 {
-                    let style = fill.style(ps);
-                    let (set, measures) = set_line(&spans, l.end, &style, optical, vertical)?;
-                    (line, extent) = (set, content(&measures, &text));
-                    let rest = room - (extent.1 - extent.0);
-                    if rest.abs() < 0.01 {
-                        break;
-                    }
-                    line_flex = text_flex(&measures, &text);
-                    fill = Fill::new(line_flex, rest, &style);
-                }
-            }
+            };
+            out.push(wrapped);
             hyphens_in_a_row = if hyphenated { hyphens_in_a_row + 1 } else { 0 };
-            out.push(Wrapped {
-                line,
-                spans,
-                first,
-                content: extent,
-            });
-            if !wrapped {
+            if end == chars.len() {
                 return Ok((out, false));
             }
             start = end;
             break;
         }
     }
+}
+
+/// What sets the lines of a paragraph wrapped in a box: the paragraph (`l`, its characters, and
+/// each one's span), its style, the box's length along its lines, the paragraph set on one line
+/// until a line takes it whole, and whether its last line is justified.
+struct Setter<'a> {
+    l: &'a breaks::LineSpans,
+    ps: &'a ParagraphStyle,
+    vertical: bool,
+    along: f64,
+    chars: &'a [char],
+    span_of: &'a [usize],
+    whole: Option<Line>,
+    end_justified: bool,
+}
+
+impl Setter<'_> {
+    /// The room of the line that starts at character `start`, between its indents.
+    fn room(&self, start: usize) -> f64 {
+        let ps = self.ps;
+        let indent = if self.l.first && start == 0 {
+            ps.first_line_indent
+        } else {
+            0.0
+        };
+        self.along - f64::from(ps.start_indent + ps.end_indent + indent)
+    }
+
+    /// The line of characters `start..end`, ending with a hyphen or not; justified, or wrapped by
+    /// the every-line composer past its room, it is set again at the spacing that fills its
+    /// room, then once more for what shaping changed. Justified, it runs past its room when it
+    /// does with a tatweel per Arabic-script word part (see `kashida.rs`). `None` when it runs
+    /// past its room, unless `anyway`.
+    fn set(
+        &mut self,
+        start: usize,
+        end: usize,
+        hyphenated: bool,
+        anyway: bool,
+        optical: &mut Optical,
+    ) -> Result<Option<Wrapped>> {
+        let (l, ps, vertical) = (self.l, self.ps, self.vertical);
+        let room = self.room(start);
+        let wrapped = end < self.chars.len();
+        let justify = ps.alignment.justified() && (wrapped || self.end_justified);
+        let every_line = ps.composer == Composer::EveryLine;
+        let mut spans = cut(&l.spans, start..end);
+        let mut text = self.chars[start..end].to_vec();
+        if hyphenated {
+            spans[self.span_of[end - 1]].text.push('-');
+            text.push('-');
+        }
+        let reserved = match justify {
+            true => Lengthen::RESERVED,
+            false => Lengthen::default(),
+        };
+        // The whole line when it is the last and fits as it is, else the line set again: in a
+        // justified paragraph the whole line holds kashidas, which an unjustified line doesn't.
+        let (mut line, mut extent, mut flex) = match self.whole.take() {
+            Some(line) if start == 0 && !wrapped && !ps.alignment.justified() => {
+                let width = line.width;
+                (line, (0.0, width), Flex::default())
+            }
+            _ => {
+                let (line, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
+                let extent = if wrapped || justify {
+                    content(&measures, &text)
+                } else {
+                    (0.0, line.width)
+                };
+                (line, extent, text_flex(&measures, &text))
+            }
+        };
+        let give = match (justify, ps.composer) {
+            (false, _) => 0.0,
+            (true, Composer::SingleLine) => flex.shrink(ps),
+            (true, Composer::EveryLine) => flex.shrink_twice(ps),
+        };
+        if extent.1 - extent.0 - give > room + FIT_SLACK && !anyway {
+            return Ok(None);
+        }
+        let squeeze = every_line && wrapped && extent.1 - extent.0 > room + FIT_SLACK;
+        if justify || squeeze {
+            // Set with the kashidas it draws, a tatweel per word. The slack goes to them first,
+            // up to their longest, then to the word spaces; in a line without word spaces whose
+            // words take kashidas, to the gaps after letters that join no letter after them, or
+            // nowhere. A line that shrinks shrinks its spacings.
+            let mut lengthen = reserved;
+            if justify {
+                lengthen = Lengthen::DRAWN;
+                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                (line, extent, flex) =
+                    (set, content(&measures, &text), text_flex(&measures, &text));
+            }
+            let mut slack = room - (extent.1 - extent.0);
+            if line.kashidas > 0.0 && slack > 0.0 {
+                let extra = slack.min(line.kashidas * (kashida::MOST_TATWEELS - 1.0));
+                lengthen.tatweels += extra / line.kashidas;
+                slack -= extra;
+            }
+            if line.kashidas > 0.0 && !flex.has_spaces() && slack >= 0.0 {
+                let gaps = kashida::gaps(&text).len();
+                if gaps > 0 && slack > 0.0 {
+                    lengthen.gaps = slack / gaps as f64;
+                }
+                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                (line, extent) = (set, content(&measures, &text));
+            } else {
+                let mut fill = Fill::new(flex, slack, ps);
+                for _ in 0..2 {
+                    let style = fill.style(ps);
+                    let (set, measures) =
+                        set_line(&spans, l.end, &style, lengthen, optical, vertical)?;
+                    (line, extent) = (set, content(&measures, &text));
+                    let rest = room - (extent.1 - extent.0);
+                    if rest.abs() < 0.01 {
+                        break;
+                    }
+                    flex = text_flex(&measures, &text);
+                    fill = Fill::new(flex, rest, &style);
+                }
+            }
+        }
+        Ok(Some(Wrapped {
+            line,
+            spans,
+            first: l.first && start == 0,
+            content: extent,
+        }))
+    }
+}
+
+/// The every-line composer's breaks of the paragraph `setter` sets, whose characters `measures`
+/// measure on one line, where `breakable` says a line may end (see `compose.rs`): where each
+/// line ends and whether with a hyphen, `None` when a character is wider than a line.
+/// `hyphenation` holds the patterns of each language, and gathers the languages without patterns
+/// of words that a line wraps before, which might have been hyphenated.
+fn every_line(
+    setter: &Setter,
+    measures: &[Measure],
+    breakable: &dyn Fn(usize) -> bool,
+    optical: &mut Optical,
+    hyphenation: (&Dictionaries, &mut Vec<Language>),
+) -> Result<Option<Vec<(usize, bool)>>> {
+    let (dictionaries, unhyphenated) = hyphenation;
+    let (l, ps, chars) = (setter.l, setter.ps, setter.chars);
+    let settings = &ps.hyphenation;
+    let blank: Vec<bool> = chars.iter().map(|&c| breaks::breaking_space(c)).collect();
+    let cluster = |p: usize| measures.binary_search_by_key(&p, |m| m.index).is_ok();
+    // The hyphenation points of every word, each hyphen as wide as in the span of the character
+    // before it; the words without patterns, by where they start.
+    let mut hyphens = HashMap::new();
+    let mut widths: HashMap<usize, f64> = HashMap::new();
+    let mut unpatterned = HashMap::new();
+    let mut i = 0;
+    while settings.enabled && i < chars.len() {
+        let Some(word) = hyphen::word_at(chars, i) else {
+            i += 1;
+            continue;
+        };
+        let end = word.parts.last().map_or(i + 1, |p| p.end);
+        if hyphen::hyphenable(chars, &word, settings) {
+            let language = l.spans[setter.span_of[i]].style.language;
+            match dictionaries.get(language) {
+                Some(patterns) => {
+                    let last_word = l.last && !chars[end..].iter().any(|&c| hyphen::in_word(c));
+                    for p in hyphen::points(chars, &word, settings, patterns) {
+                        if !cluster(p) {
+                            continue;
+                        }
+                        let span = setter.span_of[p - 1];
+                        let width = match widths.get(&span) {
+                            Some(&width) => width,
+                            None => {
+                                let dash = Span::new("-", l.spans[span].style.clone());
+                                let (line, _) = set_line(
+                                    &[dash],
+                                    0,
+                                    ps,
+                                    Lengthen::default(),
+                                    optical,
+                                    setter.vertical,
+                                )?;
+                                widths.insert(span, line.width);
+                                line.width
+                            }
+                        };
+                        hyphens.insert(p, compose::Hyphen { width, last_word });
+                    }
+                }
+                None => {
+                    unpatterned.insert(i, language);
+                }
+            }
+        }
+        i = end;
+    }
+    let breaks: Vec<bool> = (0..chars.len()).map(breakable).collect();
+    let paragraph = compose::Paragraph {
+        measures,
+        blank: &blank,
+        breaks: &breaks,
+        hyphens: &hyphens,
+        rooms: (setter.room(0), setter.room(1)),
+        justified: ps.alignment.justified(),
+        end_justified: setter.end_justified,
+        most_hyphens: settings.most_in_a_row(),
+    };
+    let ends = paragraph.compose(ps);
+    // A word without patterns that a line wraps before might have been hyphenated.
+    for &(end, _) in ends.iter().flatten() {
+        let first = (end..chars.len()).find(|&i| !blank[i]);
+        if let Some(&language) = first.and_then(|i| unpatterned.get(&i)) {
+            if !unhyphenated.contains(&language) {
+                unhyphenated.push(language);
+            }
+        }
+    }
+    Ok(ends)
 }
 
 /// Where the text of a wrapped line starts and ends along it, without the breaking spaces it
@@ -702,16 +913,56 @@ struct Measure {
 }
 
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
-/// the size of span `end`. Also gives each character's room on the line, in the order of the
-/// text. Fails when a run can't be shaped.
+/// the size of span `end`. Its Arabic-script words are lengthened as `lengthen` says (see
+/// `kashida.rs`). Also gives each character's room on the line, in the order of the text. Fails
+/// when a run can't be shaped.
 fn set_line(
     spans: &[Span],
     end: usize,
     ps: &ParagraphStyle,
+    lengthen: Lengthen,
     optical: &mut Optical,
     vertical: bool,
 ) -> Result<(Line, Vec<Measure>)> {
     let clusters = shape_runs(spans, vertical, ps.direction == Direction::RightToLeft)?;
+    // The characters, each with its span.
+    let typed: Vec<(char, usize)> = match lengthen == Lengthen::default() || vertical {
+        true => Vec::new(),
+        false => (spans.iter().enumerate())
+            .flat_map(|(i, s)| s.text.chars().map(move |c| (c, i)))
+            .collect(),
+    };
+    let (chars, span_of): (Vec<char>, Vec<usize>) = typed.into_iter().unzip();
+    // Whether the font draws the letter at `b` of word part `part` as it is after a tatweel: the
+    // same glyphs, or none of its own (in a ligature).
+    let mut same = |part: std::ops::Range<usize>, b: usize| {
+        let style = &spans[span_of[b]].style;
+        let features = style.features();
+        let text: String = chars[part.clone()].iter().collect();
+        let at: usize = chars[part.start..b].iter().map(|c| c.len_utf8()).sum();
+        let mut lengthened = text.clone();
+        lengthened.insert(at, '\u{640}');
+        let glyphs = |text: &str, at: usize| {
+            shape(&style.font, text, &features, style.language)
+                .map(|g| g.into_iter().filter(|g| g.cluster == at).map(|g| g.id))
+                .map(Iterator::collect::<Vec<u32>>)
+        };
+        let tatweel = '\u{640}'.len_utf8();
+        match (glyphs(&text, at), glyphs(&lengthened, at + tatweel)) {
+            (Ok(before), Ok(after)) => before.is_empty() || before == after,
+            _ => false,
+        }
+    };
+    // The letters a kashida follows, and those a gap opens after, by index.
+    let points = match lengthen.tatweels > 0.0 {
+        true => kashida::points(&chars, lengthen.parts, &mut same),
+        false => Vec::new(),
+    };
+    let gaps = match lengthen.gaps > 0.0 {
+        true => kashida::gaps(&chars),
+        false => Vec::new(),
+    };
+    let mut kashidas = 0.0;
     let spacing = japanese::spacing(spans, &clusters, ps.mojikumi, vertical);
     let aligned = aligned(spans, vertical);
     let (words, letters, glyph_scale) = (
@@ -769,6 +1020,32 @@ fn set_line(
         };
         let along = if upright { 1.0 } else { hs * stretch };
         let before = pen;
+        // A kashida, tatweels end to end as long as it is, the last one overlapping the one
+        // before, or a gap: left of the letter it follows (the letters run right to left).
+        if points.binary_search(&c.index).is_ok() {
+            if let Some((id, advance)) = st.font.tatweel() {
+                let step = f64::from(advance) * c.size * along;
+                let length = step * lengthen.tatweels;
+                let mut at = 0.0;
+                while step > 0.0 && at < length - FIT_SLACK {
+                    glyphs.push(Placed {
+                        span: c.span,
+                        id,
+                        x: pen + at.min(length - step),
+                        y: -shift,
+                        size: c.size,
+                        x_scale: hs * widen,
+                        turned: false,
+                    });
+                    at += step;
+                }
+                pen += length;
+                kashidas += length;
+            }
+        }
+        if gaps.binary_search(&c.index).is_ok() {
+            pen += lengthen.gaps;
+        }
         pen += space.before * c.size * along;
         let start = pen;
         let mut advance = 0.0;
@@ -877,6 +1154,7 @@ fn set_line(
         width,
         top: if top.is_finite() { top } else { 0.0 },
         bottom: if bottom.is_finite() { bottom } else { 0.0 },
+        kashidas,
     };
     Ok((line, measures))
 }

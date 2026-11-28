@@ -1501,4 +1501,90 @@ mod tests {
         assert!(near(justified[0].glyphs[4].x, ragged[0].glyphs[4].x + 20.0));
         assert_eq!(justified[1].glyphs, ragged[1].glyphs);
     }
+
+    /// Arabic `text`, right to left in `alignment`, in a box `extra` pixels wider than `first`
+    /// on one line, its font's tatweel glyph, and the tatweel's length, in pixels.
+    fn arabic(
+        text: &str,
+        first: &str,
+        alignment: crate::Alignment,
+        extra: f64,
+    ) -> (Vec<Line>, u32, f64) {
+        let font = Instance::from(&font("NotoSansArabic-Medium.ttf"));
+        let style = CharacterStyle::new(&font, 20.0);
+        let paragraph = crate::ParagraphStyle {
+            alignment,
+            direction: crate::Direction::RightToLeft,
+            ..Default::default()
+        };
+        let spans = [Span::new(first, style.clone())];
+        let natural = point_lines(
+            &spans,
+            std::slice::from_ref(&paragraph),
+            Orientation::Horizontal,
+        )[0]
+        .width;
+        let room = ((natural + extra) as f32, 200.0);
+        let (lines, _) = boxed(text, &style, paragraph, Orientation::Horizontal, room);
+        let (tatweel, advance) = font.tatweel().unwrap();
+        (lines, tatweel, f64::from(advance) * 20.0)
+    }
+
+    /// How many tatweels `line` draws.
+    fn tatweels(line: &Line, tatweel: u32) -> usize {
+        line.glyphs.iter().filter(|g| g.id == tatweel).count()
+    }
+
+    #[test]
+    fn a_justified_arabic_line_lengthens_its_words_before_its_word_spaces() {
+        use crate::Alignment::*;
+        // Two words, a kashida each, 60 pixels of room to spare: each kashida two tatweels
+        // long, the word space the rest.
+        let (lines, tatweel, length) = arabic("كتب جميل\u{3}قلم", "كتب جميل", JustifyRight, 60.0);
+        assert_eq!(tatweels(&lines[0], tatweel), 4);
+        assert!(near(lines[0].kashidas, 4.0 * length));
+        // Ragged, and on the paragraph's last line, none.
+        let (ragged, _, _) = arabic("كتب جميل\u{3}قلم", "كتب جميل", Right, 60.0);
+        assert_eq!(tatweels(&ragged[0], tatweel), 0);
+        assert_eq!(tatweels(&lines[1], tatweel), 0);
+        // 3 pixels to spare past the tatweels it holds back: the kashidas take them, each
+        // drawn with a second tatweel that overlaps the first.
+        let extra = 2.0 * length + 3.0;
+        let (lines, _, _) = arabic("كتب جميل\u{3}قلم", "كتب جميل", JustifyRight, extra);
+        assert!(near(lines[0].kashidas, 2.0 * length + 3.0));
+        assert_eq!(tatweels(&lines[0], tatweel), 4);
+    }
+
+    #[test]
+    fn a_justified_arabic_line_holds_a_tatweel_back_per_word() {
+        // Three words with a kashida each and two word spaces, which may shrink by 2 pixels in
+        // all: the line holds a tatweel back per word, less those 2 pixels.
+        let text = "كتب جميل قلب\u{3}قلم";
+        let (_, _, length) = arabic(text, "كتب", crate::Alignment::Right, 0.0);
+        let first = |extra| {
+            let (lines, _, _) = arabic(text, "كتب جميل قلب", crate::Alignment::JustifyRight, extra);
+            lines.len()
+        };
+        assert_eq!(first(3.0 * length - 1.0), 2);
+        assert_eq!(first(2.0 * length), 3);
+    }
+
+    #[test]
+    fn a_word_alone_on_a_justified_line_keeps_its_letters_joined() {
+        use crate::Alignment::JustifyRight;
+        // A kashida and no letter that joins nothing after it: the kashida two tatweels long,
+        // the line short of its room.
+        let (lines, tatweel, length) = arabic("كتب\u{3}قلم", "كتب", JustifyRight, 60.0);
+        assert_eq!(tatweels(&lines[0], tatweel), 2);
+        let (ragged, _, _) = arabic("كتب\u{3}قلم", "كتب", crate::Alignment::Right, 60.0);
+        assert!(near(lines[0].width, ragged[0].width + 2.0 * length));
+        // Its alefs open gaps after them, which fill the room.
+        let (lines, _, _) = arabic("الكتابة\u{3}قلم", "الكتابة", JustifyRight, 60.0);
+        let (ragged, _, _) = arabic("الكتابة\u{3}قلم", "الكتابة", crate::Alignment::Right, 60.0);
+        assert!(
+            near(lines[0].width, ragged[0].width + 60.0),
+            "{}",
+            lines[0].width
+        );
+    }
 }

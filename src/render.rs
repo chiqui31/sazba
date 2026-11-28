@@ -17,7 +17,7 @@ use crate::{Error, Instance, Result};
 use raster::{Area, Centers};
 
 /// How much [`AntiAlias::Strong`] grows outlines on every side, in pixels, whatever the size:
-/// our calibration of Photoshop's Strong weight.
+/// measured against Photoshop's Strong weight.
 const STRONG_GROWTH: f64 = 0.145;
 
 /// The stem width [`AntiAlias::Sharp`]'s darkening assumes, in em: a regular weight's.

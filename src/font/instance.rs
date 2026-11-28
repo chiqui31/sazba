@@ -221,6 +221,17 @@ impl Instance {
             .unwrap_or(0.0);
         advance / f32::from(self.font.units_per_em())
     }
+
+    /// The font's tatweel (U+0640, the Arabic stroke that lengthens a join): its glyph and its
+    /// advance, in em; `None` when it has none.
+    pub(crate) fn tatweel(&self) -> Option<(u32, f32)> {
+        let face = self.font.face().ok()?;
+        let id = face.charmap().map('\u{640}')?;
+        let advance = face
+            .glyph_metrics(Size::unscaled(), LocationRef::new(&self.coords))
+            .advance_width(id)?;
+        Some((id.to_u32(), advance / f32::from(self.font.units_per_em())))
+    }
 }
 
 impl std::fmt::Debug for Instance {

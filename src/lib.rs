@@ -17,7 +17,7 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Caps, CharacterAlignment, CharacterStyle, Direction, Frame, Hyphenation,
+    Alignment, Caps, CharacterAlignment, CharacterStyle, Composer, Direction, Frame, Hyphenation,
     HyphenationPatterns, JapaneseForms, Kerning, Language, Mojikumi, Orientation, ParagraphStyle,
     Position, Span, ambiguous_return, hard_return, soft_return,
 };

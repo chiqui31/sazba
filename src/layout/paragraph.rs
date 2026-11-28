@@ -25,6 +25,13 @@ const GLYPH_SCALINGS: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 /// right by the first-line indent; it can't be justified. In a box, each line sits between the
 /// indents, and a justified line fills them (see [`ParagraphStyle::word_spacing`]): every line
 /// but the paragraph's last, which is aligned as the alignment says.
+///
+/// A justified line lengthens its Arabic-script words first, with kashidas: in each word, one of
+/// its joins drawn longer with the font's tatweel (U+0640), from one tatweel to two, as Photoshop
+/// lengthens them. Each kashida's first tatweel counts when the line's words are fitted, so a
+/// justified Arabic line takes fewer words than a ragged one. A word alone on its line that takes
+/// a kashida opens the gaps after its letters that join no letter after them, or stays short of
+/// the room when it has none; one without a kashida is letter spaced.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Alignment {
@@ -66,6 +73,17 @@ impl Alignment {
             other => other,
         }
     }
+}
+
+/// How a paragraph's lines are broken in a box (the Paragraph panel's menu).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Composer {
+    /// Each line takes as many words as fit, one line after the other.
+    #[default]
+    SingleLine,
+    /// The breaks of the whole paragraph are weighed together, for evenly spaced lines and few
+    /// hyphens.
+    EveryLine,
 }
 
 /// The direction a paragraph's text runs in (the Paragraph panel's direction buttons). Unicode's
@@ -128,6 +146,8 @@ pub struct ParagraphStyle {
     /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
     /// default.
     pub hyphenation: Hyphenation,
+    /// How its lines are broken in a box; the single-line composer by default.
+    pub composer: Composer,
 }
 
 impl Default for ParagraphStyle {
@@ -149,6 +169,7 @@ impl Default for ParagraphStyle {
             mojikumi: Mojikumi::None,
             direction: Direction::LeftToRight,
             hyphenation: Hyphenation::default(),
+            composer: Composer::SingleLine,
         }
     }
 }
