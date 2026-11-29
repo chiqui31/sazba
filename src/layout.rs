@@ -187,6 +187,9 @@ pub(crate) struct Setting {
 /// Sets `spans` on lines (columns, in vertical type), each paragraph in its style from `styles`
 /// (see [`paragraph_style`]): a new line at every return, and in a box where a line would run
 /// past it (see [`wrap`]), hyphenated with `dictionaries`. Fails when a run can't be shaped.
+///
+/// The every-line composer weighs only the lines a box shows: a paragraph whose lines run past
+/// the box's bottom is broken again for as many lines as it shows, until they all show.
 pub(crate) fn set_lines(
     spans: &[Span],
     styles: &[ParagraphStyle],
@@ -213,122 +216,65 @@ pub(crate) fn set_lines(
     };
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
-        let (pieces, cut_short) = match room {
-            Some((along, _)) => {
-                let hyphenation = (dictionaries, &mut unhyphenated);
-                wrap(&l, &ps, &mut optical, vertical, along, hyphenation)?
-            }
-            None => {
-                let (line, _) = set_line(
-                    &l.spans,
-                    l.end,
-                    &ps,
-                    Lengthen::default(),
-                    &mut optical,
-                    vertical,
-                )?;
-                let piece = Wrapped {
-                    content: (0.0, line.width),
-                    line,
-                    spans: l.spans.clone(),
-                    first: l.first,
-                };
-                (vec![piece], false)
-            }
-        };
-        for piece in pieces {
-            let Wrapped {
-                mut line,
-                spans: line_spans,
-                first,
-                content,
-            } = piece;
-            // The spans that size the line: those with text, else its return's.
-            let mut sized: Vec<&Span> = line_spans.iter().filter(|s| !s.text.is_empty()).collect();
-            if sized.is_empty() {
-                sized.extend(line_spans.get(l.end));
-            }
-            // The line's leading: the largest of its spans'.
-            let leading = sized
-                .iter()
-                .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
-                .fold(0.0, f32::max);
-            line.baseline = match (lines.last(), room) {
-                (Some(previous), _) => {
-                    let space = if first {
-                        space_after + ps.space_before
-                    } else {
-                        0.0
-                    };
-                    previous.baseline + f64::from(leading) + f64::from(space)
-                }
-                (None, None) => 0.0,
-                // The first column's center: the first baseline's offset less half the cap
-                // height inside the box's right edge.
-                (None, Some((_, across))) if vertical => {
-                    let (offset, cap) = first_baseline(&sized);
-                    offset - cap / 2.0 - across
-                }
-                (None, Some(_)) => first_baseline(&sized).0,
-            };
-            if let Some((_, across)) = room {
-                let hidden = if vertical {
-                    -line.baseline - line.bottom < -OVERFLOW_SLACK
-                } else {
-                    line.baseline > across + OVERFLOW_SLACK
-                };
-                if hidden {
-                    return Ok(Setting {
-                        lines,
-                        overflow: true,
-                        unhyphenated,
-                    });
-                }
-            }
-            space_after = ps.space_after;
-            let indent = if first { ps.first_line_indent } else { 0.0 };
-            let (indent, start, end) = (
-                f64::from(indent),
-                f64::from(ps.start_indent),
-                f64::from(ps.end_indent),
-            );
-            let left = match room {
-                // A point: each line aligned on it, then the first line moved by its indent.
-                None => {
-                    indent
-                        + match ps.alignment.unjustified() {
-                            Alignment::Center => -line.width / 2.0,
-                            Alignment::Right => -line.width - end,
-                            _ => start,
-                        }
-                }
-                // A box: each line aligned between its indents.
+        // The every-line composer breaks a paragraph whose box hides some of its lines again,
+        // for the lines shown.
+        let mut most_lines = None;
+        let (placed, overflow, languages) = loop {
+            // The languages without patterns of the lines this pass breaks.
+            let mut languages = Vec::new();
+            let (pieces, cut_short) = match room {
                 Some((along, _)) => {
-                    let (lo, hi) = (start + indent, along - end);
-                    let width = content.1 - content.0;
-                    let at = match ps.alignment.unjustified() {
-                        Alignment::Center => (lo + hi - width) / 2.0,
-                        Alignment::Right => hi - width,
-                        _ => lo,
+                    let hyphenation = (dictionaries, &mut languages);
+                    wrap(
+                        &l,
+                        &ps,
+                        &mut optical,
+                        vertical,
+                        along,
+                        most_lines,
+                        hyphenation,
+                    )?
+                }
+                None => {
+                    let (line, _) = set_line(
+                        &l.spans,
+                        l.end,
+                        &ps,
+                        Lengthen::default(),
+                        &mut optical,
+                        vertical,
+                    )?;
+                    let piece = Wrapped {
+                        content: (0.0, line.width),
+                        line,
+                        spans: l.spans.clone(),
+                        first: l.first,
                     };
-                    at - content.0
+                    (vec![piece], false)
                 }
             };
-            line.left = left;
-            for g in &mut line.glyphs {
-                if vertical {
-                    (g.x, g.y) = (g.x - line.baseline, g.y + left);
-                } else {
-                    (g.x, g.y) = (g.x + left, g.y + line.baseline);
-                }
+            let above = (lines.last().map(|line| line.baseline), space_after);
+            let (placed, hidden) = place(pieces, &l, &ps, room, vertical, above);
+            let shown = placed.len();
+            let again = hidden
+                && shown > 0
+                && ps.composer == Composer::EveryLine
+                && most_lines.is_none_or(|most| shown < most);
+            if !again {
+                break (placed, hidden || cut_short, languages);
             }
-            for (a, b) in line.reach.iter_mut().flatten() {
-                *a += left;
-                *b += left;
+            most_lines = Some(shown);
+        };
+        for language in languages {
+            if !unhyphenated.contains(&language) {
+                unhyphenated.push(language);
             }
-            lines.push(line);
         }
-        if cut_short {
+        if !placed.is_empty() {
+            space_after = ps.space_after;
+        }
+        lines.extend(placed);
+        if overflow {
             return Ok(Setting {
                 lines,
                 overflow: true,
@@ -341,6 +287,110 @@ pub(crate) fn set_lines(
         overflow: false,
         unhyphenated,
     })
+}
+
+/// Places the lines `pieces` that `l`, a line ended by a return, wraps into, in paragraph style
+/// `ps`, in `room` (the box's length along the lines and across them, or `None` for a point),
+/// below the baseline `above` gives, with the space after the paragraph above it. Stops before
+/// the first line past the box's edge, which the second value says.
+fn place(
+    pieces: Vec<Wrapped>,
+    l: &breaks::LineSpans,
+    ps: &ParagraphStyle,
+    room: Option<(f64, f64)>,
+    vertical: bool,
+    (mut previous, space_after): (Option<f64>, f32),
+) -> (Vec<Line>, bool) {
+    let mut out = Vec::new();
+    for piece in pieces {
+        let Wrapped {
+            mut line,
+            spans: line_spans,
+            first,
+            content,
+        } = piece;
+        // The spans that size the line: those with text, else its return's.
+        let mut sized: Vec<&Span> = line_spans.iter().filter(|s| !s.text.is_empty()).collect();
+        if sized.is_empty() {
+            sized.extend(line_spans.get(l.end));
+        }
+        // The line's leading: the largest of its spans'.
+        let leading = sized
+            .iter()
+            .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
+            .fold(0.0, f32::max);
+        line.baseline = match (previous, room) {
+            (Some(previous), _) => {
+                let space = if first {
+                    space_after + ps.space_before
+                } else {
+                    0.0
+                };
+                previous + f64::from(leading) + f64::from(space)
+            }
+            (None, None) => 0.0,
+            // The first column's center: the first baseline's offset less half the cap
+            // height inside the box's right edge.
+            (None, Some((_, across))) if vertical => {
+                let (offset, cap) = first_baseline(&sized);
+                offset - cap / 2.0 - across
+            }
+            (None, Some(_)) => first_baseline(&sized).0,
+        };
+        if let Some((_, across)) = room {
+            let hidden = if vertical {
+                -line.baseline - line.bottom < -OVERFLOW_SLACK
+            } else {
+                line.baseline > across + OVERFLOW_SLACK
+            };
+            if hidden {
+                return (out, true);
+            }
+        }
+        let indent = if first { ps.first_line_indent } else { 0.0 };
+        let (indent, start, end) = (
+            f64::from(indent),
+            f64::from(ps.start_indent),
+            f64::from(ps.end_indent),
+        );
+        let left = match room {
+            // A point: each line aligned on it, then the first line moved by its indent.
+            None => {
+                indent
+                    + match ps.alignment.unjustified() {
+                        Alignment::Center => -line.width / 2.0,
+                        Alignment::Right => -line.width - end,
+                        _ => start,
+                    }
+            }
+            // A box: each line aligned between its indents.
+            Some((along, _)) => {
+                let (lo, hi) = (start + indent, along - end);
+                let width = content.1 - content.0;
+                let at = match ps.alignment.unjustified() {
+                    Alignment::Center => (lo + hi - width) / 2.0,
+                    Alignment::Right => hi - width,
+                    _ => lo,
+                };
+                at - content.0
+            }
+        };
+        line.left = left;
+        for g in &mut line.glyphs {
+            if vertical {
+                (g.x, g.y) = (g.x - line.baseline, g.y + left);
+            } else {
+                (g.x, g.y) = (g.x + left, g.y + line.baseline);
+            }
+        }
+        for (a, b) in line.reach.iter_mut().flatten() {
+            *a += left;
+            *b += left;
+        }
+        previous = Some(line.baseline);
+        out.push(line);
+    }
+    (out, false)
 }
 
 /// A box's first baseline below its top, in the default "Ascent" mode, for a first line of
@@ -375,16 +425,17 @@ struct Wrapped {
 }
 
 /// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
-/// `ps`, as its composer breaks them. The every-line composer chooses every break at once (see
-/// `compose.rs`), and leaves a paragraph with a character wider than a line to the single-line
-/// composer.
+/// `ps`, as its composer breaks them. The every-line composer chooses every break at once, for
+/// at most `most_lines` lines, and may squeeze a ragged line or set the paragraph at 98 % (see
+/// `compose.rs`); it leaves a paragraph with a character wider than a line to the single-line
+/// composer. The second value says whether text is left that doesn't fit.
 ///
 /// The single-line composer takes as many characters on each line as fit between its indents,
 /// and ends it at the last place it may break before the first one that doesn't fit (see
 /// [`breaks::may_break`] and [`breaks::word_breaks`]), or before that character when there is
-/// none. A character fits without the space after it. Breaking spaces where a line wraps stay
-/// at its end and take no room. A line whose first character doesn't fit isn't set: it and the
-/// text after it don't fit in the box, which the second value says.
+/// none: a ragged line never runs past its edge. A character fits without the space after it.
+/// Breaking spaces where a line wraps stay at its end and take no room. A line whose first
+/// character doesn't fit isn't set: it and the text after it don't fit in the box.
 ///
 /// The word that doesn't fit is hyphenated instead, at the last of its break points that leaves
 /// the line fitting with its hyphen (see `hyphen.rs`), unless:
@@ -406,6 +457,7 @@ fn wrap(
     optical: &mut Optical,
     vertical: bool,
     along: f64,
+    most_lines: Option<usize>,
     hyphenation: (&Dictionaries, &mut Vec<Language>),
 ) -> Result<(Vec<Wrapped>, bool)> {
     let (dictionaries, unhyphenated) = hyphenation;
@@ -443,15 +495,33 @@ fn wrap(
     };
     if ps.composer == Composer::EveryLine {
         let hyphenation = (dictionaries, &mut *unhyphenated);
-        let composed = every_line(&setter, &measures, &breakable, optical, hyphenation)?;
-        if let Some(ends) = composed {
+        let lines = (&measures[..], most_lines);
+        let composed = every_line(&setter, lines, &breakable, optical, hyphenation)?;
+        if let Some(composed) = composed {
+            // A paragraph set narrowed is set with its glyph scaling scaled down.
+            let narrowed;
+            let mut narrowed_setter;
+            let setter = if composed.narrowed {
+                narrowed = ParagraphStyle {
+                    glyph_scaling: ps.glyph_scaling.map(|g| g * compose::NARROWED as f32),
+                    ..ps.clone()
+                };
+                narrowed_setter = Setter {
+                    ps: &narrowed,
+                    whole: None,
+                    ..setter
+                };
+                &mut narrowed_setter
+            } else {
+                &mut setter
+            };
             let mut out = Vec::new();
             let mut start = 0;
-            for (end, hyphenated) in ends {
+            for (end, hyphenated) in composed.ends {
                 out.extend(setter.set(start, end, hyphenated, true, optical)?);
                 start = end;
             }
-            return Ok((out, false));
+            return Ok((out, start < chars.len()));
         }
     }
     // The flex of the text of characters `from..to` without the spaces it ends on.
@@ -612,9 +682,9 @@ impl Setter<'_> {
         self.along - f64::from(ps.start_indent + ps.end_indent + indent)
     }
 
-    /// The line of characters `start..end`, ending with a hyphen or not; justified, or wrapped by
-    /// the every-line composer past its room, it is set again at the spacing that fills its
-    /// room, then once more for what shaping changed. Justified, it runs past its room when it
+    /// The line of characters `start..end`, ending with a hyphen or not; justified, or run past
+    /// its room by the every-line composer, it is set again at the spacing that fills its room,
+    /// then once more for what shaping changed. Justified, it runs past its room when it
     /// does with a tatweel per Arabic-script word part (see `kashida.rs`). `None` when it runs
     /// past its room, unless `anyway`.
     fn set(
@@ -643,7 +713,12 @@ impl Setter<'_> {
         // The whole line when it is the last and fits as it is, else the line set again: in a
         // justified paragraph the whole line holds kashidas, which an unjustified line doesn't.
         let (mut line, mut extent, mut flex) = match self.whole.take() {
-            Some(line) if start == 0 && !wrapped && !ps.alignment.justified() => {
+            Some(line)
+                if start == 0
+                    && !wrapped
+                    && !ps.alignment.justified()
+                    && line.width <= room + FIT_SLACK =>
+            {
                 let width = line.width;
                 (line, (0.0, width), Flex::default())
             }
@@ -665,7 +740,7 @@ impl Setter<'_> {
         if extent.1 - extent.0 - give > room + FIT_SLACK && !anyway {
             return Ok(None);
         }
-        let squeeze = every_line && wrapped && extent.1 - extent.0 > room + FIT_SLACK;
+        let squeeze = every_line && extent.1 - extent.0 > room + FIT_SLACK;
         if justify || squeeze {
             // Set with the kashidas it draws, a tatweel per word. The slack goes to them first,
             // up to their longest, then to the word spaces; in a line without word spaces whose
@@ -716,28 +791,29 @@ impl Setter<'_> {
     }
 }
 
-/// The every-line composer's breaks of the paragraph `setter` sets, whose characters `measures`
-/// measure on one line, where `breakable` says a line may end (see `compose.rs`): where each
-/// line ends and whether with a hyphen, `None` when a character is wider than a line.
+/// The every-line composer's lines of the paragraph `setter` sets, whose characters `measures`
+/// measure on one line, in at most `most_lines` lines, where `breakable` says a line may end (see
+/// `compose.rs`): where each line ends and whether with a hyphen, and whether the paragraph is
+/// narrowed; `None` when a character is wider than a line.
 /// `hyphenation` holds the patterns of each language, and gathers the languages without patterns
-/// of words that a line wraps before, which might have been hyphenated.
+/// of words that a line wraps before or cuts, which might have been hyphenated.
 fn every_line(
     setter: &Setter,
-    measures: &[Measure],
+    (measures, most_lines): (&[Measure], Option<usize>),
     breakable: &dyn Fn(usize) -> bool,
     optical: &mut Optical,
     hyphenation: (&Dictionaries, &mut Vec<Language>),
-) -> Result<Option<Vec<(usize, bool)>>> {
+) -> Result<Option<compose::Composed>> {
     let (dictionaries, unhyphenated) = hyphenation;
     let (l, ps, chars) = (setter.l, setter.ps, setter.chars);
     let settings = &ps.hyphenation;
     let blank: Vec<bool> = chars.iter().map(|&c| breaks::breaking_space(c)).collect();
     let cluster = |p: usize| measures.binary_search_by_key(&p, |m| m.index).is_ok();
     // The hyphenation points of every word, each hyphen as wide as in the span of the character
-    // before it; the words without patterns, by where they start.
+    // before it; the words without patterns, with their languages.
     let mut hyphens = HashMap::new();
     let mut widths: HashMap<usize, f64> = HashMap::new();
-    let mut unpatterned = HashMap::new();
+    let mut unpatterned = Vec::new();
     let mut i = 0;
     while settings.enabled && i < chars.len() {
         let Some(word) = hyphen::word_at(chars, i) else {
@@ -774,9 +850,7 @@ fn every_line(
                         hyphens.insert(p, compose::Hyphen { width, last_word });
                     }
                 }
-                None => {
-                    unpatterned.insert(i, language);
-                }
+                None => unpatterned.push((i..end, language)),
             }
         }
         i = end;
@@ -791,18 +865,23 @@ fn every_line(
         justified: ps.alignment.justified(),
         end_justified: setter.end_justified,
         most_hyphens: settings.most_in_a_row(),
+        most_lines,
+        narrowable: !setter.vertical,
     };
-    let ends = paragraph.compose(ps);
-    // A word without patterns that a line wraps before might have been hyphenated.
-    for &(end, _) in ends.iter().flatten() {
-        let first = (end..chars.len()).find(|&i| !blank[i]);
-        if let Some(&language) = first.and_then(|i| unpatterned.get(&i)) {
+    let composed = paragraph.compose(ps);
+    // A word without patterns that a line wraps before or cuts might have been hyphenated.
+    for &(end, _) in composed.iter().flat_map(|c| &c.ends) {
+        let first = (end..chars.len()).find(|&i| !blank[i]).unwrap_or(end);
+        let word = unpatterned
+            .iter()
+            .find(|(w, _)| (w.start < end && end < w.end) || w.start == first);
+        if let Some(&(_, language)) = word {
             if !unhyphenated.contains(&language) {
                 unhyphenated.push(language);
             }
         }
     }
-    Ok(ends)
+    Ok(composed)
 }
 
 /// Where the text of a wrapped line starts and ends along it, without the breaking spaces it

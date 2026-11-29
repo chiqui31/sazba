@@ -1363,6 +1363,7 @@ mod tests {
                 zone,
                 ..Default::default()
             },
+            composer: crate::Composer::SingleLine,
             ..Default::default()
         };
         // "aa " leaves some 70 px at the end of the line: within a zone of 100 px, the word goes
@@ -1409,11 +1410,13 @@ mod tests {
     }
 
     /// "aaa bbb ccc ddd eee" in Noto Sans at 20 px, aligned `alignment`, in a box as wide as
-    /// "aaa bbb ccc" plus `extra` pixels: the x of each line's glyphs.
+    /// "aaa bbb ccc" plus `extra` pixels, set by the single-line composer: the x of each line's
+    /// glyphs.
     fn justified(alignment: crate::Alignment, extra: f32) -> Vec<Vec<f64>> {
         let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
         let paragraph = crate::ParagraphStyle {
             alignment,
+            composer: crate::Composer::SingleLine,
             ..Default::default()
         };
         let room = (natural("aaa bbb ccc", &style) as f32 + extra, 200.0);
@@ -1428,6 +1431,79 @@ mod tests {
             .iter()
             .map(|l| l.glyphs.iter().map(|g| g.x).collect())
             .collect()
+    }
+
+    #[test]
+    fn a_box_that_hides_lines_is_composed_for_the_lines_it_shows() {
+        // In a box as wide as "aaa bbb ccc", 200 pixels tall or one line tall.
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let text = "aaa bbb ccc dddddd eeeeee f";
+        let width = natural("aaa bbb ccc", &style) as f32 + 0.5;
+        let default = crate::ParagraphStyle::default;
+        let tall = boxed(
+            text,
+            &style,
+            default(),
+            Orientation::Horizontal,
+            (width, 200.0),
+        );
+        let short = boxed(
+            text,
+            &style,
+            default(),
+            Orientation::Horizontal,
+            (width, 30.0),
+        );
+        let glyphs = |lines: &[Line]| lines.iter().map(|l| l.glyphs.len()).collect::<Vec<_>>();
+        // Shown whole, the first line leaves "ccc" to the next one, to spare the lines after it;
+        // shown alone, it takes "ccc" too.
+        assert_eq!(glyphs(&tall.0), [8, 11, 8]);
+        assert_eq!((glyphs(&short.0), short.1), (vec![12], true));
+    }
+
+    #[test]
+    fn a_ragged_line_past_its_squeeze_narrows_its_paragraph() {
+        // "nnnn nnnn nnnn" at 40 pixels: 9 gaps inside its words, 4 % of a 10.4-pixel space
+        // each, may squeeze 3.74 pixels, within 2 % of the line (6.35 pixels).
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let natural = natural("nnnn nnnn nnnn", &style) as f32;
+        let set = |over: f32| {
+            let ps = crate::ParagraphStyle::default();
+            let size = (natural - over, 400.0);
+            boxed(
+                "nnnn nnnn nnnn nn",
+                &style,
+                ps,
+                Orientation::Horizontal,
+                size,
+            )
+            .0
+        };
+        let scales = |lines: &[Line]| {
+            let scales = lines
+                .iter()
+                .flat_map(|l| l.glyphs.iter().map(|g| g.x_scale));
+            scales
+                .map(|x| (x * 1000.0).round() / 1000.0)
+                .collect::<Vec<_>>()
+        };
+        // 3.5 pixels over: squeezed, its word spaces shrunk.
+        let squeezed = set(3.5);
+        assert_eq!(squeezed.len(), 2);
+        assert!(scales(&squeezed).iter().all(|&x| x == 1.0));
+        // 3.75 pixels over: the whole paragraph at 98 %, the last line too.
+        let narrowed = set(3.75);
+        assert_eq!(narrowed.len(), 2);
+        assert!(scales(&narrowed).iter().all(|&x| x == 0.98));
+        // 6.5 pixels over, past 2 %: the line breaks before its last word.
+        assert!(set(6.5)[0].glyphs.len() < squeezed[0].glyphs.len());
+        // A paragraph of one line is squeezed up to 2 %, never narrowed.
+        let ps = crate::ParagraphStyle::default();
+        let size = (natural - 6.0, 400.0);
+        let (alone, _) = boxed("nnnn nnnn nnnn", &style, ps, Orientation::Horizontal, size);
+        assert_eq!(alone.len(), 1);
+        assert!(scales(&alone).iter().all(|&x| x == 1.0));
+        assert!((alone[0].width - f64::from(natural - 6.0)).abs() < 0.01);
     }
 
     #[test]

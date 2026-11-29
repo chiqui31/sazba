@@ -21,14 +21,18 @@ const LEAST_SPACE: f64 = 0.2;
 
 /// How much a line's spacing scales, from its desired values: the sum of its word spaces' widths,
 /// of the letter spacing units of the gaps between its characters, and of its other characters'
-/// advances, in pixels.
+/// advances, in pixels; also the sum of the units of the gaps inside its words, between two
+/// characters as shaped (a ligature is one) that are neither spaces nor tabs.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Flex {
     spaces: f64,
     gaps: f64,
     glyphs: f64,
-    /// The letter spacing unit of the last character, for the gap a next one would make.
+    inner: f64,
+    /// The letter spacing unit of the last character, for the gap a next one would make, and
+    /// whether it is neither a space nor a tab.
     unit: f64,
+    letter: bool,
 }
 
 impl Flex {
@@ -44,12 +48,21 @@ impl Flex {
     /// Adds `m`, the character after the others.
     pub(super) fn push(&mut self, m: &Measure) {
         self.gaps += self.unit;
-        self.unit = m.unit;
+        let letter = m.kind == Kind::Other;
+        if self.letter && letter {
+            self.inner += self.unit;
+        }
+        (self.unit, self.letter) = (m.unit, letter);
         match m.kind {
             Kind::Space => self.spaces += m.advance,
             Kind::Other => self.glyphs += m.advance,
             Kind::Tab => {}
         }
+    }
+
+    /// The letter spacing units of the gaps inside its words, in pixels.
+    pub(super) fn inner_gaps(&self) -> f64 {
+        self.inner
     }
 
     /// Whether the line has word spaces.
@@ -236,7 +249,7 @@ mod tests {
             spaces,
             gaps,
             glyphs,
-            unit: 0.0,
+            ..Default::default()
         }
     }
 

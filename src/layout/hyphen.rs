@@ -55,9 +55,9 @@ pub struct Hyphenation {
     pub before_last: u32,
     /// The most lines in a row that end with a hyphen: 0 (no limit) to 25, 8 by default.
     pub limit: u32,
-    /// The hyphenation zone, in points whatever the document's type unit: a ragged line that
-    /// would end this close to its edge without its last word isn't hyphenated. 0 to 8640, 36
-    /// by default.
+    /// The hyphenation zone, in points whatever the document's type unit: a ragged line the
+    /// single-line composer sets that would end this close to its edge without its last word
+    /// isn't hyphenated. 0 to 8640, 36 by default.
     pub zone: f32,
     /// Whether words starting with a capital are hyphenated; yes by default.
     pub capitalized: bool,

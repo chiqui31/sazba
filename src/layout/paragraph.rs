@@ -79,10 +79,10 @@ impl Alignment {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Composer {
     /// Each line takes as many words as fit, one line after the other.
-    #[default]
     SingleLine,
     /// The breaks of the whole paragraph are weighed together, for evenly spaced lines and few
     /// hyphens.
+    #[default]
     EveryLine,
 }
 
@@ -146,14 +146,14 @@ pub struct ParagraphStyle {
     /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
     /// default.
     pub hyphenation: Hyphenation,
-    /// How its lines are broken in a box; the single-line composer by default.
+    /// How its lines are broken in a box; the every-line composer by default.
     pub composer: Composer,
 }
 
 impl Default for ParagraphStyle {
     /// Photoshop's defaults: left-aligned, no indents or space, 120 % automatic leading, word
     /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi set, left to
-    /// right, hyphenated.
+    /// right, hyphenated, every line composed together.
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
@@ -169,7 +169,7 @@ impl Default for ParagraphStyle {
             mojikumi: Mojikumi::None,
             direction: Direction::LeftToRight,
             hyphenation: Hyphenation::default(),
-            composer: Composer::SingleLine,
+            composer: Composer::EveryLine,
         }
     }
 }

@@ -301,8 +301,8 @@ mod tests {
         }
         // Photoshop's own type turns contextual alternates on (keys 20 and 27) and stands Latin
         // upright in vertical type (key 35 at 1), and its default style turns them off (35 at
-        // 2). Its own paragraphs allow 8 consecutive hyphenated lines, and its default style
-        // allows none.
-        assert_eq!(differ, ["20", "27", "35", "13"]);
+        // 2). Its own paragraphs allow 8 consecutive hyphenated lines and use the every-line
+        // composer, and its default style allows none and uses the single-line composer.
+        assert_eq!(differ, ["20", "27", "35", "13", "29"]);
     }
 }
