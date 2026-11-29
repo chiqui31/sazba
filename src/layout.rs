@@ -45,7 +45,8 @@
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
 //!   (`vertical.rs`). Upright characters are shaped top to bottom in a font with vertical
 //!   metrics, which give their advances and where each sits in its cell; in a font without, each
-//!   takes one em from the em box's top. Whitespace keeps its horizontal width. Upright text
+//!   takes one em from the em box's top; the paragraph's glyph scaling widens them across the
+//!   column, not down it. Whitespace keeps its horizontal width. Upright text
 //!   takes the font's vertical forms and kerning (`vert`, `vkrn`, `vpal` with metrics kerning),
 //!   without ligatures, contextual alternates or horizontal kerning. Turned glyphs keep their
 //!   horizontal advances, their baseline half the em box from the column's center; a space between
@@ -426,9 +427,9 @@ struct Wrapped {
 
 /// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
 /// `ps`, as its composer breaks them. The every-line composer chooses every break at once, for
-/// at most `most_lines` lines, and may squeeze a ragged line or set the paragraph at 98 % (see
-/// `compose.rs`); it leaves a paragraph with a character wider than a line to the single-line
-/// composer. The second value says whether text is left that doesn't fit.
+/// at most `most_lines` lines, and may squeeze a ragged line or set the paragraph at 98 % or
+/// 101 % (see `compose.rs`); it leaves a paragraph with a character wider than a line to the
+/// single-line composer. The second value says whether text is left that doesn't fit.
 ///
 /// The single-line composer takes as many characters on each line as fit between its indents,
 /// and ends it at the last place it may break before the first one that doesn't fit (see
@@ -498,22 +499,22 @@ fn wrap(
         let lines = (&measures[..], most_lines);
         let composed = every_line(&setter, lines, &breakable, optical, hyphenation)?;
         if let Some(composed) = composed {
-            // A paragraph set narrowed is set with its glyph scaling scaled down.
-            let narrowed;
-            let mut narrowed_setter;
-            let setter = if composed.narrowed {
-                narrowed = ParagraphStyle {
-                    glyph_scaling: ps.glyph_scaling.map(|g| g * compose::NARROWED as f32),
+            // A paragraph set narrowed or widened is set with its glyph scaling scaled so.
+            let scaled;
+            let mut scaled_setter;
+            let setter = if composed.scale == 1.0 {
+                &mut setter
+            } else {
+                scaled = ParagraphStyle {
+                    glyph_scaling: ps.glyph_scaling.map(|g| g * composed.scale as f32),
                     ..ps.clone()
                 };
-                narrowed_setter = Setter {
-                    ps: &narrowed,
+                scaled_setter = Setter {
+                    ps: &scaled,
                     whole: None,
                     ..setter
                 };
-                &mut narrowed_setter
-            } else {
-                &mut setter
+                &mut scaled_setter
             };
             let mut out = Vec::new();
             let mut start = 0;
@@ -793,8 +794,8 @@ impl Setter<'_> {
 
 /// The every-line composer's lines of the paragraph `setter` sets, whose characters `measures`
 /// measure on one line, in at most `most_lines` lines, where `breakable` says a line may end (see
-/// `compose.rs`): where each line ends and whether with a hyphen, and whether the paragraph is
-/// narrowed; `None` when a character is wider than a line.
+/// `compose.rs`): where each line ends and whether with a hyphen, and the scale the paragraph is
+/// set at; `None` when a character is wider than a line.
 /// `hyphenation` holds the patterns of each language, and gathers the languages without patterns
 /// of words that a line wraps before or cuts, which might have been hyphenated.
 fn every_line(
@@ -866,7 +867,7 @@ fn every_line(
         end_justified: setter.end_justified,
         most_hyphens: settings.most_in_a_row(),
         most_lines,
-        narrowable: !setter.vertical,
+        widenable: !ps.alignment.justified() && mostly_cjk(chars),
     };
     let composed = paragraph.compose(ps);
     // A word without patterns that a line wraps before or cuts might have been hyphenated.
@@ -882,6 +883,15 @@ fn every_line(
         }
     }
     Ok(composed)
+}
+
+/// Whether more than half of `chars`, whitespace left out, are Chinese, Japanese or Korean.
+fn mostly_cjk(chars: &[char]) -> bool {
+    let shown = chars.iter().filter(|c| !c.is_whitespace());
+    let (cjk, all) = shown.fold((0, 0), |(cjk, all), &c| {
+        (cjk + usize::from(vertical::is_cjk(c)), all + 1)
+    });
+    2 * cjk > all
 }
 
 /// Where the text of a wrapped line starts and ends along it, without the breaking spaces it
@@ -1090,9 +1100,9 @@ fn set_line(
         let (hs, vs) = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
         let upright = !c.cells.is_empty();
         // How much the advances are stretched, and how much the glyphs are widened. Upright in
-        // a column, neither.
+        // a column, the glyphs are widened across it, and the advances down it aren't stretched.
         let (stretch, widen) = match c.kind {
-            _ if upright => (1.0, 1.0),
+            _ if upright => (1.0, glyph_scale),
             Kind::Space => (words * glyph_scale, glyph_scale),
             Kind::Tab => (1.0, 1.0),
             Kind::Other => (glyph_scale, glyph_scale),
@@ -1132,9 +1142,10 @@ fn set_line(
             let (x, y) = match c.cells.get(i) {
                 // Upright: centered on the column, its baseline below the top of its cell; the
                 // shift moves it right.
-                Some(&(width, origin)) => {
-                    (-width * c.size * hs / 2.0 + shift, pen + origin * c.size)
-                }
+                Some(&(width, origin)) => (
+                    -width * c.size * hs * widen / 2.0 + shift,
+                    pen + origin * c.size,
+                ),
                 // Turned in a column: its baseline half the em box left of the column's center.
                 None if vertical => {
                     let center = f64::from(vertical::rotated_baseline(&st.font));

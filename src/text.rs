@@ -1507,6 +1507,75 @@ mod tests {
     }
 
     #[test]
+    fn a_han_line_runs_past_its_edge_by_2_percent_its_characters_closing_up_or_narrowed() {
+        // Twelve characters of 40 pixels: 11 gaps of 4 % of a 0.224-em space may squeeze 3.94
+        // pixels; the line may run 9.6 pixels past.
+        let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 40.0);
+        let line = "山川田口日月木水火土金石";
+        let natural = natural(line, &style) as f32;
+        let set = |over: f32| {
+            let ps = crate::ParagraphStyle::default();
+            let size = (natural - over, 400.0);
+            let text = format!("{line}竹米");
+            boxed(&text, &style, ps, Orientation::Horizontal, size).0
+        };
+        let first = |lines: &[Line]| {
+            let scale = (lines[0].glyphs[0].x_scale * 1000.0).round() / 1000.0;
+            (lines[0].glyphs.len(), scale)
+        };
+        assert_eq!(first(&set(3.5)), (12, 1.0));
+        assert_eq!(first(&set(9.0)), (12, 0.98));
+        assert_eq!(set(10.0)[0].glyphs.len(), 11);
+    }
+
+    #[test]
+    fn a_column_past_its_edge_closes_up_and_narrows_its_glyphs_across() {
+        // The same twelve characters down a column: the same cutoff, 3.94 pixels.
+        let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 40.0);
+        let line = "山川田口日月木水火土金石";
+        let spans = [Span::new(line, style.clone())];
+        let natural = point_lines(&spans, &[], Orientation::Vertical)[0].width as f32;
+        let set = |over: f32| {
+            let ps = crate::ParagraphStyle::default();
+            let size = (400.0, natural - over);
+            let text = format!("{line}竹米");
+            boxed(&text, &style, ps, Orientation::Vertical, size).0
+        };
+        let first = |lines: &[Line]| {
+            let glyphs = &lines[0].glyphs;
+            let scale = (glyphs[0].x_scale * 1000.0).round() / 1000.0;
+            let length = glyphs[11].y - glyphs[0].y;
+            (glyphs.len(), scale, length)
+        };
+        let ((n, scale, squeezed), (_, _, full)) = (first(&set(3.5)), first(&set(-1.0)));
+        assert_eq!((n, scale), (12, 1.0));
+        assert!((full - squeezed - 3.5).abs() < 0.01);
+        // Past the cutoff, the glyphs are narrowed across the column, still closed up along it.
+        let (n, scale, narrowed) = first(&set(9.0));
+        assert_eq!((n, scale), (12, 0.98));
+        assert!((full - narrowed - 9.0).abs() < 0.01);
+        assert_eq!(set(10.0)[0].glyphs.len(), 11);
+    }
+
+    #[test]
+    fn a_broken_han_paragraph_is_widened_when_its_lines_fit_so_for_less() {
+        let scale = |text: &str, file: &str, width: f32| {
+            let style = CharacterStyle::new(&font(file), 40.0);
+            let ps = crate::ParagraphStyle::default();
+            let (lines, _) = boxed(text, &style, ps, Orientation::Horizontal, (width, 400.0));
+            (lines[0].glyphs[0].x_scale * 1000.0).round() / 1000.0
+        };
+        // Twelve characters in a box 3 % narrower: the last goes down, and the lines fit at
+        // 101 %, which leaves less slack.
+        let han = "山川田口日月木水火土金石竹米";
+        assert_eq!(scale(han, "NotoSansJP-Regular.ttf", 465.6), 1.01);
+        // 2 pixels short of the box, the first line wouldn't fit at 101 %.
+        assert_eq!(scale(han, "NotoSansJP-Regular.ttf", 482.0), 1.0);
+        // Latin text isn't widened.
+        assert_eq!(scale("aaa bbb ccc ddd", "NotoSans-Regular.ttf", 120.0), 1.0);
+    }
+
+    #[test]
     fn a_justified_line_fills_the_box_its_word_spaces_taking_the_slack() {
         use crate::Alignment::*;
         let ragged = justified(Left, 10.0);
