@@ -201,6 +201,31 @@ fn a_damaged_table_is_refused_when_loaded() {
 }
 
 #[test]
+fn a_gsub_table_without_lists_has_no_features() {
+    // A GSUB header whose script, feature and lookup lists are all null offsets.
+    let mut data = std::fs::read(path("NotoSans-Regular.ttf")).unwrap();
+    let gsub = table(&data, b"GSUB");
+    data[gsub + 4..gsub + 10].fill(0);
+    let empty = Font::from_bytes(data).unwrap();
+    assert!(!empty.has_gsub_feature(b"liga"));
+    // Its text is drawn as with substitutions turned off.
+    let draw = |font: &Font, substitutes: bool| {
+        let style = sazba::CharacterStyle {
+            ligatures: substitutes,
+            contextual_alternates: substitutes,
+            ..sazba::CharacterStyle::new(font, 40.0)
+        };
+        let mut doc = sazba::Document::new(sazba::Canvas::new(100, 60)).unwrap();
+        let text = sazba::Text::new("fi ff", style);
+        doc.add(sazba::Layer::text(text, (5.0, 45.0))).unwrap();
+        doc.composite().unwrap().pixels().to_vec()
+    };
+    let noto = test_font("NotoSans-Regular.ttf");
+    assert_eq!(draw(&empty, true), draw(&noto, false));
+    assert_ne!(draw(&noto, true), draw(&noto, false));
+}
+
+#[test]
 fn fonts_are_shared_across_threads() {
     fn send_sync<T: Send + Sync>() {}
     send_sync::<Font>();

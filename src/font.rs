@@ -407,7 +407,15 @@ fn check_tables(font: &FontRef, len: usize) -> Result<OutlineKind> {
         parses("fvar", fvar.axis_instance_arrays().map(drop))?;
     }
     if has(b"GSUB") {
-        parses("GSUB", font.gsub().and_then(|t| t.feature_list().map(drop)))?;
+        // A GSUB whose feature list is a null offset has no features: some fonts without any
+        // substitution write one.
+        let gsub = font.gsub();
+        let empty = gsub
+            .as_ref()
+            .is_ok_and(|t| t.feature_list_offset().is_null());
+        if !empty {
+            parses("GSUB", gsub.and_then(|t| t.feature_list().map(drop)))?;
+        }
     }
     if has(b"glyf") && has(b"loca") {
         Ok(OutlineKind::TrueType)
