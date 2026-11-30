@@ -1576,6 +1576,38 @@ mod tests {
     }
 
     #[test]
+    fn a_paragraphs_last_line_runs_past_as_any_other() {
+        // "nnnnn nnnnn nnnnn" after a line that can't take a word more: 12 gaps inside its words
+        // may squeeze 4.99 pixels.
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let last = "nnnnn nnnnn nnnnn";
+        let natural = natural(last, &style) as f32;
+        let set = |over: f32, alignment| {
+            let ps = crate::ParagraphStyle {
+                alignment,
+                ..Default::default()
+            };
+            let text = format!("nnnn nnnn nnnn {last}");
+            let (lines, _) = boxed(
+                &text,
+                &style,
+                ps,
+                Orientation::Horizontal,
+                (natural - over, 400.0),
+            );
+            let scale = (lines[1].glyphs[0].x_scale * 1000.0).round() / 1000.0;
+            (lines.len(), scale)
+        };
+        use crate::Alignment::{JustifyLeft, Left};
+        // Squeezed, then the paragraph at 98 %, then the last word on a line of its own.
+        assert_eq!(set(4.5, Left), (2, 1.0));
+        assert_eq!(set(6.0, Left), (2, 0.98));
+        assert_eq!(set(8.5, Left), (3, 1.0));
+        // A justified paragraph's last line is only squeezed.
+        assert_eq!(set(6.0, JustifyLeft), (2, 1.0));
+    }
+
+    #[test]
     fn a_justified_line_fills_the_box_its_word_spaces_taking_the_slack() {
         use crate::Alignment::*;
         let ragged = justified(Left, 10.0);

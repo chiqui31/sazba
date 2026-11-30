@@ -13,7 +13,8 @@
 //! **Ragged lines.**
 //!
 //! * A line with slack costs nothing up to its shrink, unless it ends with a hyphen; otherwise,
-//!   1.5 per pixel of slack.
+//!   1.5 per pixel of slack, or 2.5 in a line without word spaces in a Chinese, Japanese or
+//!   Korean paragraph (see below).
 //! * A line whose text, at full size, is wider than its room fits when it runs past by no more
 //!   than 2 % of that width; a break that leaves it running further isn't taken. It costs 20 for
 //!   each percent of that width it runs past, however it is then made to fit.
@@ -28,14 +29,15 @@
 //!   of the line's width, the largest of three quarters, half or a quarter of it that isn't.
 //! * In vertical type, 98 % narrows the glyphs across the column only, so a column that runs
 //!   past its edge is squeezed along it, set at 98 % or not.
-//! * The paragraph's last line costs nothing and must fit, unless it is the only line: that one
-//!   may run past as far as any other and is squeezed, never set at 98 %.
+//! * The paragraph's last line costs nothing while it fits and may run past as any other line
+//!   may, but the paragraph's only line is squeezed, never set at 98 %.
 //!
 //! **Chinese, Japanese and Korean.** A ragged paragraph more than half of whose characters,
-//! whitespace left out, are Chinese, Japanese or Korean, and which is set at full size, is also
-//! broken for rooms 1 % narrower. When none of those lines runs past its edge and they cost less,
-//! counted at the width they are drawn (their demerits times 1.01 squared), the paragraph is set
-//! with them at 101 %, glyphs and spaces; in vertical type, glyphs widened across the column.
+//! whitespace left out, are Chinese, Japanese or Korean is a Chinese, Japanese or Korean
+//! paragraph. Set at full size, it is also broken for rooms 1 % narrower. When none of those
+//! lines runs past its edge and they cost less, counted at the width they are drawn (their
+//! demerits times 1.01 squared), the paragraph is set with them at 101 %, glyphs and spaces; in
+//! vertical type, glyphs widened across the column.
 //!
 //! **Justified lines.**
 //!
@@ -45,7 +47,8 @@
 //!   its width (see [`Flex::shrink_twice`]). Within the ranges it costs nothing; past them, 9 per
 //!   pixel.
 //! * The paragraph's last line is set ragged, unless it is justified with
-//!   [`Alignment::JustifyAll`].
+//!   [`Alignment::JustifyAll`]; it runs past as a ragged line does, but is squeezed, never set at
+//!   98 %, since a justified paragraph never is.
 //!
 //! **Penalties.** A hyphen costs 32.5 pixels, twice that in the paragraph's last word; with a
 //! limit of hyphens in a row, each place a line may end is reached once per number of hyphens
@@ -78,6 +81,13 @@ const SQUEEZE_PER_GAP: f64 = 0.04;
 
 /// What a ragged line that runs past its edge costs for each percent of its width it runs past.
 const RUN_OVER: f64 = 20.0;
+
+/// What each pixel of slack costs a ragged line past what its word spaces may shrink.
+const RAGGED_SLACK: f64 = 1.5;
+
+/// What each pixel of slack costs a line without word spaces in a ragged paragraph mostly of
+/// Chinese, Japanese or Korean characters.
+const SPACELESS_SLACK: f64 = 2.5;
 
 /// What each pixel a justified line shrinks past its spacings' minimums costs.
 const TIGHT: f64 = 9.0;
@@ -121,8 +131,9 @@ pub(super) struct Paragraph<'a> {
     pub(super) most_hyphens: u32,
     /// The most lines it may have: as many as its box shows.
     pub(super) most_lines: Option<usize>,
-    /// Whether it may be set at [`WIDENED`]: a ragged paragraph mostly of Chinese, Japanese or
-    /// Korean characters.
+    /// Whether it is a ragged paragraph mostly of Chinese, Japanese or Korean characters: it may
+    /// be set at [`WIDENED`], and the slack of its lines without word spaces costs
+    /// [`SPACELESS_SLACK`].
     pub(super) widenable: bool,
 }
 
@@ -354,23 +365,26 @@ impl Paragraph<'_> {
     ) -> Option<(f64, bool)> {
         let justify = self.justified && (!last || self.end_justified);
         let slack = room - text;
-        let most = match (justify, last, first) {
-            (true, _, _) => flex.shrink_twice(ps),
-            (false, false, _) | (false, true, true) => text * (1.0 - NARROWED),
-            (false, true, false) => 0.0,
+        let most = if justify {
+            flex.shrink_twice(ps)
+        } else {
+            text * (1.0 - NARROWED)
         };
         if -slack > most + FIT_SLACK {
             return None;
         }
+        // A justified paragraph, and a paragraph of one line, are never set narrowed.
+        let narrowable = !(self.justified || (last && first));
+        let narrowed = narrowable && -slack > squeeze(flex, text) + FIT_SLACK;
         if last && !justify {
-            return Some((0.0, false));
+            return Some((RUN_OVER * 100.0 * (-slack).max(0.0) / text, narrowed));
         }
-        let narrowed = !justify && -slack > squeeze(flex, text) + FIT_SLACK;
         let (shrink, stretch) = flex.word_rooms(ps);
         let cost = match (slack >= 0.0, justify) {
             (true, _) if !hyphenated && slack <= shrink => 0.0,
             (true, true) => slack / 2.0 + (slack - stretch).max(0.0),
-            (true, false) => 1.5 * slack,
+            (true, false) if self.widenable && !flex.has_spaces() => SPACELESS_SLACK * slack,
+            (true, false) => RAGGED_SLACK * slack,
             (false, true) => TIGHT * (-slack - flex.shrink(ps)).max(0.0),
             (false, false) => RUN_OVER * 100.0 * -slack / text,
         };
