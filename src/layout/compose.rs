@@ -17,7 +17,8 @@
 //!   Korean paragraph (see below).
 //! * A line whose text, at full size, is wider than its room fits when it runs past by no more
 //!   than 2 % of that width; a break that leaves it running further isn't taken. It costs 20 for
-//!   each percent of that width it runs past, however it is then made to fit.
+//!   each percent of that width it runs past, however it is then made to fit. A Chinese,
+//!   Japanese or Korean paragraph is broken otherwise (see below).
 //! * Such a line is made to fit in one of two ways, its cutoff deciding (see [`squeeze`]). Run
 //!   past by no more than its cutoff, it is squeezed: its word spaces shrink evenly by what it
 //!   runs past, or in a line without word spaces (Chinese, Japanese) the gaps between its
@@ -34,10 +35,17 @@
 //!
 //! **Chinese, Japanese and Korean.** A ragged paragraph more than half of whose characters,
 //! whitespace left out, are Chinese, Japanese or Korean is a Chinese, Japanese or Korean
-//! paragraph. Set at full size, it is also broken for rooms 1 % narrower. When none of those
-//! lines runs past its edge and they cost less, counted at the width they are drawn (their
-//! demerits times 1.01 squared), the paragraph is set with them at 101 %, glyphs and spaces; in
-//! vertical type, glyphs widened across the column.
+//! paragraph. It is broken three times, each line fitting its room: at full size, and for rooms
+//! 2 % longer and 1 % shorter, as if set at 98 % and at 101 %.
+//!
+//! * Broken at 98 %, it is set with those lines when their demerits, times 1.08, are less than
+//!   at full size. A line that runs past its edge at full size is then squeezed, or sets the
+//!   paragraph at 98 %, as a ragged line that runs past is.
+//! * Else, broken at 101 %, it is set with those lines at 101 %, glyphs and spaces, when they
+//!   cost less counted at the width they are drawn (their demerits times 1.01 squared); in
+//!   vertical type, glyphs widened across the column.
+//! * When no way of breaking it fits at full size or at 98 %, its lines run past their edges as
+//!   another paragraph's do.
 //!
 //! **Justified lines.**
 //!
@@ -46,6 +54,9 @@
 //! * A line may shrink twice as far as its spacing ranges allow, a word space keeping a fifth of
 //!   its width (see [`Flex::shrink_twice`]). Within the ranges it costs nothing; past them, 9 per
 //!   pixel.
+//! * A line without word spaces (Chinese, Japanese) may also run past its edge by its cutoff
+//!   (see [`squeeze`]), the gaps between its characters shrinking evenly; it costs 10 for each
+//!   percent of its width it runs past.
 //! * The paragraph's last line is set ragged, unless it is justified with
 //!   [`Alignment::JustifyAll`]; it runs past as a ragged line does, but is squeezed, never set at
 //!   98 %, since a justified paragraph never is.
@@ -75,6 +86,10 @@ pub(super) const NARROWED: f64 = 0.98;
 /// lines fit so for less.
 pub(super) const WIDENED: f64 = 1.01;
 
+/// What the demerits of a ragged paragraph of Chinese, Japanese or Korean characters broken at
+/// 98 % are multiplied by before they are compared with its demerits at 100 %.
+const NARROWED_PREFERENCE: f64 = 1.08;
+
 /// How far a ragged line may be squeezed for each gap between two glyphs of a word, a share of
 /// the letter spacing unit, the font's space.
 const SQUEEZE_PER_GAP: f64 = 0.04;
@@ -91,6 +106,10 @@ const SPACELESS_SLACK: f64 = 2.5;
 
 /// What each pixel a justified line shrinks past its spacings' minimums costs.
 const TIGHT: f64 = 9.0;
+
+/// What a justified line without word spaces that runs past its edge costs for each percent of
+/// its width it runs past.
+const SPACELESS_RUN_OVER: f64 = 10.0;
 
 /// A hyphen's penalty, in pixels.
 const HYPHEN_PENALTY: f64 = 32.5;
@@ -143,19 +162,17 @@ pub(super) struct Paragraph<'a> {
 pub(super) struct Composed {
     pub(super) ends: Vec<(usize, bool)>,
     pub(super) scale: f64,
-    /// Whether a line runs past its room, and the lines' demerits.
-    over: bool,
+    /// The lines' demerits.
     demerits: f64,
 }
 
-/// A line a paragraph may have: where it ends, whether with a hyphen, its demerits, whether it
-/// runs past its room, and whether it fits only narrowed.
+/// A line a paragraph may have: where it ends, whether with a hyphen, its demerits, and whether
+/// it fits only narrowed.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     end: usize,
     hyphenated: bool,
     demerits: f64,
-    over: bool,
     narrowed: bool,
 }
 
@@ -165,7 +182,6 @@ struct Candidate {
 struct Node {
     demerits: f64,
     hyphenated: bool,
-    over: bool,
     narrowed: bool,
     previous: Option<(usize, u32, usize)>,
 }
@@ -174,30 +190,48 @@ impl Paragraph<'_> {
     /// Its lines, in order; the last ends at the paragraph's end, or where the most lines it may
     /// have end. `None` when no way of breaking it fits: a character is wider than a line.
     pub(super) fn compose(&self, ps: &ParagraphStyle) -> Option<Composed> {
-        let composed = self.compose_in(self.rooms, ps)?;
-        if !self.widenable || composed.scale != 1.0 {
-            return Some(composed);
+        if !self.widenable {
+            return self.compose_in(self.rooms, None, ps);
         }
-        // Widened, its lines get rooms that much narrower, and must fit them without running past.
-        let rooms = (self.rooms.0 / WIDENED, self.rooms.1 / WIDENED);
-        let widened = self
-            .compose_in(rooms, ps)
-            .filter(|w| !w.over && w.demerits * WIDENED * WIDENED < composed.demerits);
-        Some(widened.map_or(composed, |w| Composed {
+        // Broken at 100 %, 98 % and 101 %, its lines fitting their rooms at that scale.
+        let at = |scale: f64| {
+            let rooms = (self.rooms.0 / scale, self.rooms.1 / scale);
+            self.compose_in(rooms, Some(scale), ps)
+        };
+        let full = at(1.0);
+        let narrowed = at(NARROWED).filter(|n| {
+            full.as_ref()
+                .is_none_or(|f| n.demerits * NARROWED_PREFERENCE < f.demerits)
+        });
+        // Its lines that run past their rooms at full size are squeezed, or set it at 98 %.
+        if narrowed.is_some() {
+            return narrowed;
+        }
+        // No way of breaking it fits at either scale: its lines run past as other paragraphs'.
+        let Some(full) = full else {
+            return self.compose_in(self.rooms, None, ps);
+        };
+        let widened = at(WIDENED).filter(|w| w.demerits * WIDENED * WIDENED < full.demerits);
+        Some(widened.map_or(full, |w| Composed {
             scale: WIDENED,
             ..w
         }))
     }
 
-    /// Its lines as [`Paragraph::compose`] breaks them at 100 % or narrowed, its first line and
-    /// the others `rooms` long.
-    fn compose_in(&self, rooms: (f64, f64), ps: &ParagraphStyle) -> Option<Composed> {
+    /// Its lines as [`Paragraph::compose`] breaks them, its first line and the others `rooms`
+    /// long: at `scale`, its rooms divided by it, each line fitting its room; else at 100 % or
+    /// narrowed, lines running past theirs.
+    fn compose_in(
+        &self,
+        rooms: (f64, f64),
+        scale: Option<f64>,
+        ps: &ParagraphStyle,
+    ) -> Option<Composed> {
         let len = self.blank.len();
         let mut nodes: BTreeMap<(usize, u32, usize), Node> = BTreeMap::new();
         let start = Node {
             demerits: 0.0,
             hyphenated: false,
-            over: false,
             narrowed: false,
             previous: None,
         };
@@ -213,7 +247,7 @@ impl Paragraph<'_> {
             }
             let candidates = lines
                 .entry(key.0)
-                .or_insert_with(|| self.lines_from(key.0, rooms, ps));
+                .or_insert_with(|| self.lines_from(key.0, rooms, scale, ps));
             for c in candidates.iter() {
                 let in_a_row = if c.hyphenated { key.1 + 1 } else { 0 };
                 if in_a_row > self.most_hyphens {
@@ -235,7 +269,6 @@ impl Paragraph<'_> {
                     let node = Node {
                         demerits,
                         hyphenated: c.hyphenated,
-                        over: c.over,
                         narrowed: c.narrowed,
                         previous: Some(key),
                     };
@@ -252,13 +285,12 @@ impl Paragraph<'_> {
         }
         let (mut key, demerits) = best?;
         let mut ends = Vec::new();
-        let (mut over, mut narrowed) = (false, false);
+        let mut narrowed = false;
         while let Some(node) = nodes.get(&key) {
             let Some(previous) = node.previous else {
                 break;
             };
             ends.push((key.0, node.hyphenated));
-            over |= node.over;
             narrowed |= node.narrowed;
             key = previous;
         }
@@ -267,14 +299,20 @@ impl Paragraph<'_> {
         Some(Composed {
             ends,
             scale,
-            over,
             demerits,
         })
     }
 
     /// The lines that may start at character `start`, with their demerits, the first line and
-    /// the others `rooms` long: none when its first character doesn't fit.
-    fn lines_from(&self, start: usize, rooms: (f64, f64), ps: &ParagraphStyle) -> Vec<Candidate> {
+    /// the others `rooms` long, at `scale` (see [`Paragraph::compose_in`]): none when its first
+    /// character doesn't fit.
+    fn lines_from(
+        &self,
+        start: usize,
+        rooms: (f64, f64),
+        scale: Option<f64>,
+        ps: &ParagraphStyle,
+    ) -> Vec<Candidate> {
         let len = self.blank.len();
         let room = if start == 0 { rooms.0 } else { rooms.1 };
         let mut out = Vec::new();
@@ -286,7 +324,8 @@ impl Paragraph<'_> {
         }
         let line = |end: usize, text: f64, flex: Flex, hyphen: Option<Hyphen>, forced: bool| {
             let place = (end == len, start == 0);
-            let (cost, narrowed) = self.cost(room, text, flex, hyphen.is_some(), place, ps)?;
+            let line = (text, flex, hyphen.is_some());
+            let (cost, narrowed) = self.cost(room, scale, line, place, ps)?;
             let penalty = match hyphen {
                 Some(h) if h.last_word => HYPHEN_PENALTY * LAST_WORD_HYPHEN,
                 Some(_) => HYPHEN_PENALTY,
@@ -297,7 +336,6 @@ impl Paragraph<'_> {
                 end,
                 hyphenated: hyphen.is_some(),
                 demerits: (cost + penalty).powi(2),
-                over: text > room + FIT_SLACK,
                 narrowed,
             })
         };
@@ -322,8 +360,12 @@ impl Paragraph<'_> {
                     if width + m.width > room + FIT_SLACK && unshrunk.is_none() {
                         unshrunk = Some((i, text_end, text_flex));
                     }
-                    let give = if self.justified {
+                    let give = if self.justified && !with.has_spaces() {
+                        with.shrink_twice(ps).max(squeeze(with, width + m.width))
+                    } else if self.justified {
                         with.shrink_twice(ps)
+                    } else if scale.is_some() {
+                        0.0
                     } else {
                         (width + m.width) * (1.0 - NARROWED)
                     };
@@ -350,23 +392,26 @@ impl Paragraph<'_> {
         out
     }
 
-    /// The cost of a line in a room `room` pixels long whose text is `text` pixels long, of
-    /// `flex`, ending with a hyphen or not, the paragraph's last line or not and its first or not
-    /// (see the module's doc); also whether the line sets the paragraph at [`NARROWED`]. `None`
-    /// when it doesn't fit.
+    /// The cost of a line in a room `room` pixels long, at `scale` (see
+    /// [`Paragraph::compose_in`]), whose text is `text` pixels long, of `flex`, ending with a
+    /// hyphen or not, the paragraph's last line or not and its first or not (see the module's
+    /// doc); also whether the line sets the paragraph at [`NARROWED`]. `None` when it doesn't fit.
     fn cost(
         &self,
         room: f64,
-        text: f64,
-        flex: Flex,
-        hyphenated: bool,
+        scale: Option<f64>,
+        (text, flex, hyphenated): (f64, Flex, bool),
         (last, first): (bool, bool),
         ps: &ParagraphStyle,
     ) -> Option<(f64, bool)> {
         let justify = self.justified && (!last || self.end_justified);
         let slack = room - text;
-        let most = if justify {
+        let most = if justify && !flex.has_spaces() {
+            flex.shrink_twice(ps).max(squeeze(flex, text))
+        } else if justify {
             flex.shrink_twice(ps)
+        } else if scale.is_some() {
+            0.0
         } else {
             text * (1.0 - NARROWED)
         };
@@ -375,7 +420,9 @@ impl Paragraph<'_> {
         }
         // A justified paragraph, and a paragraph of one line, are never set narrowed.
         let narrowable = !(self.justified || (last && first));
-        let narrowed = narrowable && -slack > squeeze(flex, text) + FIT_SLACK;
+        // How far it runs past its room at full size.
+        let past = text - room * scale.unwrap_or(1.0);
+        let narrowed = narrowable && past > squeeze(flex, text) + FIT_SLACK;
         if last && !justify {
             return Some((RUN_OVER * 100.0 * (-slack).max(0.0) / text, narrowed));
         }
@@ -385,6 +432,7 @@ impl Paragraph<'_> {
             (true, true) => slack / 2.0 + (slack - stretch).max(0.0),
             (true, false) if self.widenable && !flex.has_spaces() => SPACELESS_SLACK * slack,
             (true, false) => RAGGED_SLACK * slack,
+            (false, true) if !flex.has_spaces() => SPACELESS_RUN_OVER * 100.0 * -slack / text,
             (false, true) => TIGHT * (-slack - flex.shrink(ps)).max(0.0),
             (false, false) => RUN_OVER * 100.0 * -slack / text,
         };
@@ -392,10 +440,11 @@ impl Paragraph<'_> {
     }
 }
 
-/// The cutoff of a ragged line whose text is `text` pixels long, of `flex`: how far it may run
-/// past its room and leave the paragraph at full size. [`SQUEEZE_PER_GAP`] of each
-/// gap inside its words; when that is more than setting the line at [`NARROWED`] takes back,
-/// the largest of three quarters, half or a quarter of it that isn't, else nothing.
+/// The cutoff of a line whose text is `text` pixels long, of `flex`: how far a ragged line may run
+/// past its room and leave the paragraph at full size, and a justified line without word spaces
+/// may run past it at all. [`SQUEEZE_PER_GAP`] of each gap inside its words; when that is more
+/// than setting the line at [`NARROWED`] takes back, the largest of three quarters, half or a
+/// quarter of it that isn't, else nothing.
 fn squeeze(flex: Flex, text: f64) -> f64 {
     let gaps = flex.inner_gaps() * SQUEEZE_PER_GAP;
     if gaps <= 0.0 {

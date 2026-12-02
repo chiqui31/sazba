@@ -1608,6 +1608,125 @@ mod tests {
     }
 
     #[test]
+    fn a_line_as_wide_as_its_box_fits_it() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let width = natural("nnn nnnn", &style) as f32;
+        for composer in [crate::Composer::SingleLine, crate::Composer::EveryLine] {
+            let ps = crate::ParagraphStyle {
+                composer,
+                ..Default::default()
+            };
+            let (lines, _) = boxed(
+                "nnn nnnn nnnnn",
+                &style,
+                ps,
+                Orientation::Horizontal,
+                (width, 400.0),
+            );
+            assert_eq!(lines.len(), 2, "{composer:?}");
+        }
+    }
+
+    #[test]
+    fn a_right_to_left_paragraph_measures_its_indents_from_the_right() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let width = natural("nnn", &style);
+        let left_edge = |alignment, first: bool| {
+            let ps = crate::ParagraphStyle {
+                alignment,
+                direction: crate::Direction::RightToLeft,
+                start_indent: 30.0,
+                end_indent: 20.0,
+                first_line_indent: 10.0,
+                ..Default::default()
+            };
+            let (lines, _) = boxed(
+                "nnn\u{2028}nnn",
+                &style,
+                ps,
+                Orientation::Horizontal,
+                (400.0, 400.0),
+            );
+            lines[usize::from(!first)].glyphs[0].x
+        };
+        use crate::Alignment::{Left, Right};
+        // The start and first-line indents from the right edge, the end indent from the left.
+        assert!((left_edge(Right, true) - (400.0 - 40.0 - width)).abs() < 1e-6);
+        assert!((left_edge(Right, false) - (400.0 - 30.0 - width)).abs() < 1e-6);
+        assert!((left_edge(Left, true) - 20.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn right_to_left_point_type_mirrors_its_indents() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let width = natural("nnn", &style);
+        let left_edge = |alignment, first: bool| {
+            let ps = crate::ParagraphStyle {
+                alignment,
+                direction: crate::Direction::RightToLeft,
+                start_indent: 30.0,
+                end_indent: 20.0,
+                first_line_indent: 10.0,
+                ..Default::default()
+            };
+            let spans = [Span::new("nnn\u{2028}nnn", style.clone())];
+            point_lines(&spans, &[ps], Orientation::Horizontal)[usize::from(!first)].glyphs[0].x
+        };
+        use crate::Alignment::{Center, Left, Right};
+        // Right-aligned lines moved left by the start indent, left-aligned ones right by the end
+        // indent, the first line left by its indent whatever the alignment.
+        assert!((left_edge(Right, true) - (-width - 40.0)).abs() < 1e-6);
+        assert!((left_edge(Right, false) - (-width - 30.0)).abs() < 1e-6);
+        assert!((left_edge(Left, true) - 10.0).abs() < 1e-6);
+        assert!((left_edge(Left, false) - 20.0).abs() < 1e-6);
+        assert!((left_edge(Center, true) - (-width / 2.0 - 10.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_ragged_japanese_paragraph_is_broken_at_full_size_and_at_98_percent() {
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 40.0)
+        };
+        let line = "山川田口日月木水火土。";
+        let width = natural(line, &style);
+        // 7 pixels past, the line fits at 98 %, which costs less than breaking before the period;
+        // 9 pixels past, it fits at neither scale.
+        for (over, count) in [(7.0, 11), (9.0, 10)] {
+            let (lines, _) = boxed(
+                &format!("{line}金石竹米"),
+                &style,
+                crate::ParagraphStyle::default(),
+                Orientation::Horizontal,
+                ((width - over) as f32, 400.0),
+            );
+            assert_eq!(lines[0].glyphs.len(), count, "{over}");
+        }
+    }
+
+    #[test]
+    fn a_justified_line_without_word_spaces_runs_past_by_its_cutoff() {
+        let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0);
+        let line = "山川田口日月木水火土金石竹米";
+        let width = natural(line, &style);
+        let ps = crate::ParagraphStyle {
+            alignment: crate::Alignment::JustifyLeft,
+            ..Default::default()
+        };
+        // Its cutoff: 4 % of the font's space for each of its 13 gaps, about 3.7 pixels.
+        for (over, count) in [(2.0, 14), (6.0, 13)] {
+            let (lines, _) = boxed(
+                &format!("{line}花草"),
+                &style,
+                ps.clone(),
+                Orientation::Horizontal,
+                ((width - over) as f32, 400.0),
+            );
+            assert_eq!(lines[0].glyphs.len(), count, "{over}");
+        }
+    }
+
+    #[test]
     fn a_justified_line_fills_the_box_its_word_spaces_taking_the_slack() {
         use crate::Alignment::*;
         let ragged = justified(Left, 10.0);

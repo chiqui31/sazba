@@ -170,8 +170,9 @@ pub enum Frame {
 /// still be shown, in pixels.
 const OVERFLOW_SLACK: f64 = 0.5;
 
-/// How far a line may run past its box's room and still fit, in pixels: rounding.
-const FIT_SLACK: f64 = 1e-6;
+/// How far a line may run past its box's room and still fit, in pixels: the rounding of a box's
+/// size, which is kept in single precision.
+const FIT_SLACK: f64 = 0.005;
 
 /// Lines set, and what setting them found.
 #[derive(Clone, Debug)]
@@ -354,8 +355,19 @@ fn place(
             f64::from(ps.start_indent),
             f64::from(ps.end_indent),
         );
+        // A right-to-left paragraph measures its start and first-line indents from the right, its
+        // end indent from the left.
+        let rtl = !vertical && ps.direction == Direction::RightToLeft;
         let left = match room {
             // A point: each line aligned on it, then the first line moved by its indent.
+            None if rtl => {
+                -indent
+                    + match ps.alignment.unjustified() {
+                        Alignment::Center => -line.width / 2.0,
+                        Alignment::Right => -line.width - start,
+                        _ => end,
+                    }
+            }
             None => {
                 indent
                     + match ps.alignment.unjustified() {
@@ -366,7 +378,11 @@ fn place(
             }
             // A box: each line aligned between its indents.
             Some((along, _)) => {
-                let (lo, hi) = (start + indent, along - end);
+                let (lo, hi) = if rtl {
+                    (end, along - start - indent)
+                } else {
+                    (start + indent, along - end)
+                };
                 let width = content.1 - content.0;
                 let at = match ps.alignment.unjustified() {
                     Alignment::Center => (lo + hi - width) / 2.0,

@@ -108,13 +108,16 @@ pub struct ParagraphStyle {
     /// Where each line sits.
     pub alignment: Alignment,
     /// How far a paragraph's first line is moved right (left when negative), on top of the start
-    /// indent. Point type moves the first line by it whatever the alignment.
+    /// indent. Point type moves the first line by it whatever the alignment. A right-to-left
+    /// paragraph moves its first line left instead.
     pub first_line_indent: f32,
     /// How far each line is moved right (left when negative). Point type moves left-aligned lines
-    /// only.
+    /// only. A right-to-left paragraph moves its lines left from the right edge instead, point
+    /// type its right-aligned lines only.
     pub start_indent: f32,
     /// How far each line ends before the right edge. Point type moves right-aligned lines left by
-    /// it.
+    /// it. A right-to-left paragraph's lines end that far after the left edge instead, point type
+    /// moving its left-aligned lines right by it.
     pub end_indent: f32,
     /// Space added above the paragraph's first line. None is added above a document's first
     /// paragraph.
