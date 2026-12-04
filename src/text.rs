@@ -1103,8 +1103,13 @@ mod tests {
 
     /// The width of `text` in `style` on one line.
     fn natural(text: &str, style: &CharacterStyle) -> f64 {
+        natural_in(text, &crate::ParagraphStyle::default(), style)
+    }
+
+    /// The width of `text` on one line in paragraph style `ps`.
+    fn natural_in(text: &str, ps: &crate::ParagraphStyle, style: &CharacterStyle) -> f64 {
         let spans = [Span::new(text, style.clone())];
-        point_lines(&spans, &[], Orientation::Horizontal)[0].width
+        point_lines(&spans, std::slice::from_ref(ps), Orientation::Horizontal)[0].width
     }
 
     #[test]
@@ -1701,6 +1706,171 @@ mod tests {
                 ((width - over) as f32, 400.0),
             );
             assert_eq!(lines[0].glyphs.len(), count, "{over}");
+        }
+    }
+
+    #[test]
+    fn a_kinsoku_set_keeps_its_characters_off_a_lines_start_and_end() {
+        use crate::Kinsoku::{Hard, None, Soft};
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        // The first line of `text` in a box 2 pixels wider than `head`, under `kinsoku`.
+        let first = |head: &str, text: &str, kinsoku| {
+            let ps = crate::ParagraphStyle {
+                kinsoku,
+                ..Default::default()
+            };
+            let w = natural(head, &style) as f32 + 2.0;
+            let (lines, _) = boxed(text, &style, ps, Orientation::Horizontal, (w, 400.0));
+            lines[0].glyphs.len()
+        };
+        let ten = "山川田口日月木水火土";
+        // A full stop may start a line only without a set; a small kana, under Soft too.
+        for (c, soft) in [('。', 9), ('っ', 10)] {
+            let text = format!("{ten}{c}金石");
+            assert_eq!(first(ten, &text, None), 10, "{c}");
+            assert_eq!(first(ten, &text, Hard), 9, "{c}");
+            assert_eq!(first(ten, &text, Soft), soft, "{c}");
+        }
+        // An opening bracket may not end a line; two ellipses may not be split, though a line
+        // may break before and between them.
+        let nine = "山川田口日月木水火";
+        let bracket = format!("{nine}「土」金石");
+        assert_eq!(first(&format!("{nine}「"), &bracket, Hard), 9);
+        let ellipses = format!("{nine}……金石");
+        assert_eq!(first(&format!("{nine}…"), &ellipses, None), 10);
+        assert_eq!(first(&format!("{nine}…"), &ellipses, Hard), 9);
+    }
+
+    #[test]
+    fn burasagari_hangs_a_full_stop_past_the_end_of_its_line() {
+        use crate::Burasagari::{Force, None, Regular};
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        let ten = "山川田口日月木水火土";
+        let width = natural(ten, &style);
+        let lines = |burasagari, alignment| {
+            let ps = crate::ParagraphStyle {
+                kinsoku: crate::Kinsoku::Hard,
+                burasagari,
+                alignment,
+                ..Default::default()
+            };
+            let text = format!("{ten}。金石");
+            let w = (width + 8.0) as f32;
+            boxed(&text, &style, ps, Orientation::Horizontal, (w, 400.0)).0
+        };
+        use crate::Alignment::{JustifyLeft, Left};
+        // Without burasagari the full stop can't start a line, so the last kanji goes with it.
+        assert_eq!(lines(None, Left)[0].glyphs.len(), 9);
+        // Hanging, it starts at the box's edge, 8 pixels past where it follows the kanji unspread,
+        // the kanji spread to reach it; Regular leaves a justified line as it is.
+        let unspread = &lines(Regular, JustifyLeft)[0];
+        assert_eq!(unspread.glyphs.len(), 11);
+        for (burasagari, alignment) in [(Regular, Left), (Force, Left), (Force, JustifyLeft)] {
+            let first = &lines(burasagari, alignment)[0];
+            assert_eq!(first.glyphs.len(), 11, "{burasagari:?}");
+            let past = first.glyphs[10].x - unspread.glyphs[10].x;
+            assert!(
+                (past - 8.0).abs() < 0.01,
+                "{burasagari:?} {alignment:?}: {past}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mojikumi_set_widens_a_justified_lines_marks_before_its_other_gaps() {
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        let ps = crate::ParagraphStyle {
+            mojikumi: crate::Mojikumi::YakumonoHankaku,
+            alignment: crate::Alignment::JustifyLeft,
+            ..Default::default()
+        };
+        let line = "山川田口」日月木水火土";
+        let width = natural_in(line, &ps, &style);
+        let gaps = |over: f64| {
+            let w = (width + over) as f32;
+            let text = format!("{line}金石");
+            let lines = boxed(
+                &text,
+                &style,
+                ps.clone(),
+                Orientation::Horizontal,
+                (w, 400.0),
+            )
+            .0;
+            let x: Vec<f64> = lines[0].glyphs.iter().map(|g| g.x).collect();
+            x.windows(2).map(|p| p[1] - p[0]).collect::<Vec<f64>>()
+        };
+        // The closing bracket's blank half widens first, set from its em box; then the gaps
+        // between kanji, not those beside the bracket.
+        let near = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.01);
+        let some = [32.0, 32.0, 32.0, 32.0, 28.0, 32.0, 32.0, 32.0, 32.0, 32.0];
+        assert!(near(&gaps(12.0), &some), "{:?}", gaps(12.0));
+        let full = [33.0, 33.0, 33.0, 32.0, 32.0, 33.0, 33.0, 33.0, 33.0, 33.0];
+        assert!(near(&gaps(24.0), &full), "{:?}", gaps(24.0));
+    }
+
+    #[test]
+    fn a_line_that_pushes_in_a_full_stop_narrows_its_full_width_marks() {
+        use crate::KinsokuOrder::{PushInFirst, PushOutFirst};
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        let ps = |kinsoku_order| crate::ParagraphStyle {
+            mojikumi: crate::Mojikumi::YakumonoZenkaku,
+            kinsoku: crate::Kinsoku::Hard,
+            kinsoku_order,
+            composer: crate::Composer::SingleLine,
+            ..Default::default()
+        };
+        let line = "山川田口」日月木水火";
+        let w = (natural_in(line, &ps(PushInFirst), &style) + 16.0) as f32;
+        let text = format!("{line}。金石米花");
+        let lines = |order| {
+            boxed(
+                &text,
+                &style,
+                ps(order),
+                Orientation::Horizontal,
+                (w, 400.0),
+            )
+            .0
+        };
+        // The full stop takes the bracket's blank half; pushing out first, it takes the last
+        // kanji to the next line with it.
+        let pushed = &lines(PushInFirst)[0];
+        assert_eq!(pushed.glyphs.len(), 11);
+        assert!((pushed.glyphs[5].x - pushed.glyphs[4].x - 16.0).abs() < 0.01);
+        assert_eq!(lines(PushOutFirst)[0].glyphs.len(), 9);
+    }
+
+    #[test]
+    fn a_gyomatsu_set_measures_a_closing_mark_at_a_lines_end_as_it_draws_it() {
+        let style = CharacterStyle {
+            language: crate::Language::Japanese,
+            ..CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 32.0)
+        };
+        let ten = "山川田口日月木水火土";
+        // Half an em past the ten kanji: room for the full stop halved at the line's end.
+        let w = (natural(ten, &style) + 16.0) as f32;
+        for composer in [crate::Composer::SingleLine, crate::Composer::EveryLine] {
+            let ps = crate::ParagraphStyle {
+                mojikumi: crate::Mojikumi::GyomatsuYakumonoHankaku,
+                composer,
+                ..Default::default()
+            };
+            let text = format!("{ten}。金石");
+            let (lines, _) = boxed(&text, &style, ps, Orientation::Horizontal, (w, 400.0));
+            assert_eq!(lines[0].glyphs.len(), 11, "{composer:?}");
         }
     }
 

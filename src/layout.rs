@@ -72,7 +72,7 @@ pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
 pub(crate) use hyphen::Dictionaries;
 pub use hyphen::{Hyphenation, HyphenationPatterns};
-pub use japanese::{CharacterAlignment, Mojikumi};
+pub use japanese::{Burasagari, CharacterAlignment, Kinsoku, KinsokuOrder, Mojikumi};
 pub use language::Language;
 pub use paragraph::{Alignment, Composer, Direction, ParagraphStyle};
 use shape::shape_in;
@@ -449,10 +449,11 @@ struct Wrapped {
 ///
 /// The single-line composer takes as many characters on each line as fit between its indents,
 /// and ends it at the last place it may break before the first one that doesn't fit (see
-/// [`breaks::may_break`] and [`breaks::word_breaks`]), or before that character when there is
-/// none: a ragged line never runs past its edge. A character fits without the space after it.
-/// Breaking spaces where a line wraps stay at its end and take no room. A line whose first
-/// character doesn't fit isn't set: it and the text after it don't fit in the box.
+/// [`breaks::may_break`], [`breaks::word_breaks`], [`breaks::ellipsis_breaks`] and
+/// [`Kinsoku`]), or before that character when there is none: a ragged line never runs past its
+/// edge. A character fits without the space after it. Breaking spaces where a line wraps stay at
+/// its end and take no room. A line whose first character doesn't fit isn't set: it and the text
+/// after it don't fit in the box.
 ///
 /// The word that doesn't fit is hyphenated instead, at the last of its break points that leaves
 /// the line fitting with its hyphen (see `hyphen.rs`), unless:
@@ -486,14 +487,19 @@ fn wrap(
     }
     let block = |i: usize| vertical && l.spans[span_of[i]].style.tate_chu_yoko;
     let words = breaks::word_breaks(&chars);
-    // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block.
+    let ellipses = breaks::ellipsis_breaks(&chars);
+    // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block, nor where
+    // the paragraph's kinsoku set forbids it.
     let breakable = |i: usize| {
         i > 0
             && i < chars.len()
-            && (breaks::may_break(chars[i - 1], chars[i]) || words[i])
+            && (breaks::may_break(chars[i - 1], chars[i]) || words[i] || ellipses[i])
             && !(block(i - 1) && block(i))
+            && !ps.kinsoku.forbids(chars[i - 1], chars[i])
     };
     let blank = |i: usize| chars.get(i).is_some_and(|&c| breaks::breaking_space(c));
+    // Whether character `i` may hang past the end of the line it ends (see [`Burasagari`]).
+    let hangs = |i: usize| ps.kinsoku.hangs(ps.burasagari, chars[i]);
     // A justified paragraph's lines hold their kashidas, one tatweel each.
     let lengthen = match ps.alignment.justified() {
         true => Lengthen::RESERVED,
@@ -567,8 +573,13 @@ fn wrap(
                 return Ok((out, true));
             }
         }
-        let (mut width, mut text_end, mut flex) = (0.0, 0.0, Flex::default());
+        // Its first and last characters are as long as they are at a line's start and end.
+        let first = measures.get(from).filter(|m| !blank(m.index));
+        let mut width = -first.map_or(0.0, |m| m.edges.0);
+        let (mut text_end, mut flex) = (0.0, Flex::default());
         let (mut over, mut last, mut previous) = (None, None, None);
+        // What the characters so far may lose for one their kinsoku set pushes in.
+        let mut inside = 0.0;
         // The same where the line would stop fitting without shrinking, for a last line.
         let mut unshrunk = None;
         for m in &measures[from..] {
@@ -579,17 +590,27 @@ fn wrap(
             if !blank(m.index) && m.index > start {
                 let mut with = flex;
                 with.push(m);
-                let give = if justified { with.shrink(ps) } else { 0.0 };
-                if width + m.width > room + FIT_SLACK && unshrunk.is_none() {
+                let mut give = if justified { with.shrink(ps) } else { 0.0 };
+                if pushes_in(ps, chars[m.index - 1], chars[m.index]) {
+                    give += inside + m.aki.lead + m.aki.end;
+                }
+                // A mark that may hang needs no room at the line's end.
+                let needs = if hangs(m.index) {
+                    0.0
+                } else {
+                    m.width - m.edges.1
+                };
+                if width + needs > room + FIT_SLACK && unshrunk.is_none() {
                     unshrunk = Some((m.index, last, previous));
                 }
-                if width + m.width - give > room + FIT_SLACK {
+                if width + needs - give > room + FIT_SLACK {
                     over = Some(m.index);
                     break;
                 }
             }
             if !blank(m.index) {
-                text_end = width + m.width;
+                text_end = width + m.width - m.edges.1;
+                inside += m.aki.dots + m.aki.shrink;
             }
             flex.push(m);
             width += m.width + m.after;
@@ -723,13 +744,15 @@ impl Setter<'_> {
             spans[self.span_of[end - 1]].text.push('-');
             text.push('-');
         }
-        let reserved = match justify {
+        let mut reserved = match justify {
             true => Lengthen::RESERVED,
             false => Lengthen::default(),
         };
         // The whole line when it is the last and fits as it is, else the line set again: in a
         // justified paragraph the whole line holds kashidas, which an unjustified line doesn't.
-        let (mut line, mut extent, mut flex) = match self.whole.take() {
+        // Also, when the line's last mark hangs past its room (see [`Burasagari`]), its width,
+        // and the rooms its mojikumi set gives (see [`japanese::Aki`]).
+        let (mut line, mut extent, mut flex, hang, rooms) = match self.whole.take() {
             Some(line)
                 if start == 0
                     && !wrapped
@@ -737,7 +760,13 @@ impl Setter<'_> {
                     && line.width <= room + FIT_SLACK =>
             {
                 let width = line.width;
-                (line, (0.0, width), Flex::default())
+                (
+                    line,
+                    (0.0, width),
+                    Flex::default(),
+                    None,
+                    japanese::Aki::default(),
+                )
             }
             _ => {
                 let (line, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
@@ -746,9 +775,31 @@ impl Setter<'_> {
                 } else {
                     (0.0, line.width)
                 };
-                (line, extent, text_flex(&measures, &text))
+                let last = text.iter().rposition(|&c| !breaks::breaking_space(c));
+                let hang = last
+                    .filter(|&i| ps.kinsoku.hangs(ps.burasagari, text[i]))
+                    .filter(|_| extent.1 - extent.0 > room + FIT_SLACK)
+                    .and_then(|i| measures.iter().find(|m| m.index == i))
+                    .map(|m| m.width);
+                let rooms = line_rooms(&measures, &text);
+                (line, extent, text_flex(&measures, &text), hang, rooms)
             }
         };
+        // A line that takes in a character its kinsoku set keeps off the next line's start
+        // loses what it runs past its room from the rooms its mojikumi set gives.
+        let last = text.iter().rposition(|&c| !breaks::breaking_space(c));
+        let pushed =
+            hang.is_none() && last.is_some_and(|i| i > 0 && pushes_in(ps, text[i - 1], text[i]));
+        let over = extent.1 - extent.0 - room;
+        if pushed && over > FIT_SLACK {
+            reserved.aki = japanese::Moved::shrunk(over, rooms);
+            let (set, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
+            (line, extent, flex) = (set, content(&measures, &text), text_flex(&measures, &text));
+        }
+        // A hanging mark takes the room past the line's edge. The line is spread to fill its room
+        // without it, but a justified line under Regular burasagari stays as it is.
+        let room = room + hang.unwrap_or(0.0);
+        let unspread = hang.is_some() && justify && ps.burasagari == Burasagari::Regular;
         let give = match (justify, ps.composer) {
             (false, _) => 0.0,
             (true, Composer::SingleLine) => flex.shrink(ps),
@@ -758,23 +809,36 @@ impl Setter<'_> {
             return Ok(None);
         }
         let squeeze = every_line && extent.1 - extent.0 > room + FIT_SLACK;
-        if justify || squeeze {
+        if (justify || squeeze || hang.is_some()) && !unspread {
             // Set with the kashidas it draws, a tatweel per word. The slack goes to them first,
             // up to their longest, then to the word spaces; in a line without word spaces whose
             // words take kashidas, to the gaps after letters that join no letter after them, or
             // nowhere. A line that shrinks shrinks its spacings.
             let mut lengthen = reserved;
+            let mut stretch = 0.0;
             if justify {
-                lengthen = Lengthen::DRAWN;
+                lengthen = Lengthen {
+                    aki: reserved.aki,
+                    ..Lengthen::DRAWN
+                };
                 let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
                 (line, extent, flex) =
                     (set, content(&measures, &text), text_flex(&measures, &text));
+                stretch = line_rooms(&measures, &text).stretch;
             }
             let mut slack = room - (extent.1 - extent.0);
             if line.kashidas > 0.0 && slack > 0.0 {
                 let extra = slack.min(line.kashidas * (kashida::MOST_TATWEELS - 1.0));
                 lengthen.tatweels += extra / line.kashidas;
                 slack -= extra;
+            }
+            // Under a mojikumi set, the space it lets a justified line widen first.
+            if justify && !pushed && slack > FIT_SLACK && stretch > 0.0 {
+                lengthen.aki.stretch = (slack / stretch).min(1.0);
+                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                (line, extent, flex) =
+                    (set, content(&measures, &text), text_flex(&measures, &text));
+                slack = room - (extent.1 - extent.0);
             }
             if line.kashidas > 0.0 && !flex.has_spaces() && slack >= 0.0 {
                 let gaps = kashida::gaps(&text).len();
@@ -873,9 +937,19 @@ fn every_line(
         i = end;
     }
     let breaks: Vec<bool> = (0..chars.len()).map(breakable).collect();
+    let hanging: Vec<bool> = chars
+        .iter()
+        .map(|&c| ps.kinsoku.hangs(ps.burasagari, c))
+        .collect();
+    let pushed: Vec<bool> = (0..chars.len())
+        .map(|i| i > 0 && pushes_in(ps, chars[i - 1], chars[i]))
+        .collect();
     let paragraph = compose::Paragraph {
         measures,
         blank: &blank,
+        hanging: &hanging,
+        pushed: &pushed,
+        mojikumi: ps.mojikumi != Mojikumi::None,
         breaks: &breaks,
         hyphens: &hyphens,
         rooms: (setter.room(0), setter.room(1)),
@@ -933,6 +1007,34 @@ fn text_flex(measures: &[Measure], chars: &[char]) -> Flex {
         .rposition(|&c| !breaks::breaking_space(c))
         .map_or(0, |i| i + 1);
     Flex::of(&measures[..measures.partition_point(|m| m.index < kept)])
+}
+
+/// Whether a line that ends with characters `a` and `b` takes `b` in: its paragraph's kinsoku set
+/// forbids a line to end between them, and its order pushes in first.
+/// Such a line may lose the room its mojikumi set gives (see [`japanese::Aki`]).
+fn pushes_in(ps: &ParagraphStyle, a: char, b: char) -> bool {
+    ps.kinsoku_order == KinsokuOrder::PushInFirst && ps.kinsoku.forbids(a, b)
+}
+
+/// The rooms a mojikumi set gives a line's text (`chars`, its characters as `measures` measure
+/// them), without the breaking spaces it ends on: what it may widen first, justified; what it
+/// may lose inside; and before and after its last character (see [`japanese::Aki`]).
+fn line_rooms(measures: &[Measure], chars: &[char]) -> japanese::Aki {
+    let kept = chars
+        .iter()
+        .rposition(|&c| !breaks::breaking_space(c))
+        .map_or(0, |i| i + 1);
+    let text = &measures[..measures.partition_point(|m| m.index < kept)];
+    let Some((last, inside)) = text.split_last() else {
+        return japanese::Aki::default();
+    };
+    japanese::Aki {
+        stretch: inside.iter().map(|m| m.aki.stretch).sum(),
+        dots: inside.iter().map(|m| m.aki.dots).sum(),
+        shrink: inside.iter().map(|m| m.aki.shrink).sum(),
+        lead: last.aki.lead,
+        end: last.aki.end,
+    }
 }
 
 /// `spans` cut to characters `range` of their text, each span kept, empty when it has none.
@@ -1015,6 +1117,11 @@ struct Measure {
     advance: f64,
     /// The unit of letter spacing after it: its font's space, at its size; 0 after a tab.
     unit: f64,
+    /// How much shorter it is when it starts a line and when it ends one (see
+    /// [`japanese::edges`]).
+    edges: (f64, f64),
+    /// How the space its mojikumi set puts around it may change (see [`japanese::Aki`]).
+    aki: japanese::Aki,
 }
 
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
@@ -1069,6 +1176,12 @@ fn set_line(
     };
     let mut kashidas = 0.0;
     let spacing = japanese::spacing(spans, &clusters, ps.mojikumi, vertical);
+    let edges = japanese::edges(spans, &clusters, ps.mojikumi, &spacing);
+    let last_content = clusters.iter().rposition(|c| c.kind == Kind::Other);
+    // Under a mojikumi set, a justified line's letter spacing widens each gap in proportion to
+    // the width of the character before it, and only the gaps the set lets it widen.
+    let shares = ps.mojikumi != Mojikumi::None && ps.alignment.justified();
+    let moved = lengthen.aki;
     let aligned = aligned(spans, vertical);
     let (words, letters, glyph_scale) = (
         f64::from(ps.word_spacing[1]),
@@ -1109,6 +1222,8 @@ fn set_line(
                 kind: Kind::Other,
                 advance: 0.0,
                 unit: 0.0,
+                edges: (0.0, 0.0),
+                aki: japanese::Aki::default(),
             });
             continue;
         }
@@ -1151,7 +1266,21 @@ fn set_line(
         if gaps.binary_search(&c.index).is_ok() {
             pen += lengthen.gaps;
         }
-        pen += space.before * c.size * along;
+        // The space around it, moved within its rooms.
+        let (mut space_before, mut space_after, mut gap) = (
+            space.before + moved.stretch * space.stretch.0,
+            space.after + moved.stretch * space.stretch.1,
+            space.gap * (1.0 + moved.stretch),
+        );
+        space_before -= moved.dots * space.dot.0;
+        if Some(k) == last_content {
+            space_after -= moved.end * space.end;
+        } else {
+            space_before -= moved.shrink * space.shrink.0;
+            space_after -= moved.dots * space.dot.1 + moved.shrink * space.shrink.1;
+            gap -= moved.shrink * space.gap / 2.0;
+        }
+        pen += space_before * c.size * along;
         let start = pen;
         let mut advance = 0.0;
         for (i, g) in c.glyphs.iter().enumerate() {
@@ -1192,7 +1321,7 @@ fn set_line(
             let along = if upright { 1.0 } else { hs };
             pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * along;
         }
-        pen += space.after * c.size * along + space.gap;
+        pen += space_after * c.size * along + gap;
         let width = pen - before;
         // After the character: tracking and letter spacing, then the kerning of the pair it
         // starts.
@@ -1201,6 +1330,7 @@ fn set_line(
         let mut after = tracking;
         let unit = match c.kind {
             Kind::Tab => 0.0,
+            _ if shares => f64::from(st.font.space_advance()) * c.size * space.share,
             _ => f64::from(st.font.space_advance()) * c.size,
         };
         after += letters * unit;
@@ -1216,6 +1346,14 @@ fn set_line(
             kind: if upright { Kind::Other } else { c.kind },
             advance: if upright { 0.0 } else { advance },
             unit,
+            edges: (edges[k].0 * c.size * along, edges[k].1 * c.size * along),
+            aki: japanese::Aki {
+                stretch: (space.stretch.0 + space.stretch.1) * c.size * along + space.gap,
+                dots: (space.dot.0 + space.dot.1) * c.size * along,
+                shrink: (space.shrink.0 + space.shrink.1) * c.size * along + space.gap / 2.0,
+                lead: space.dot.0 * c.size * along,
+                end: space.end * c.size * along,
+            },
         });
         let r = &mut reach[c.span];
         *r = Some(r.map_or((start, pen), |(a, b)| (a.min(start), b.max(pen))));

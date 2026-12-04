@@ -12,13 +12,16 @@
 //!     or a middle dot. A full stop keeps its room before a middle dot.
 //!   * The two Gyomatsu sets halve an opening mark that starts a line; Gyomatsu Yakumono Hankaku
 //!     also halves a closing mark that ends one.
-//!   * Middle dots, colons and semicolons are a full em under every set.
+//!   * Middle dots, colons and semicolons are a full em under every set. A middle dot that ends a
+//!     line loses the quarter em after it, under every set but Yakumono Zenkaku.
 //!   * Every set puts a quarter em between an East Asian letter (ideograph, kana, Hangul) and a
 //!     Western character (letter, digit or punctuation; not a space), either way round, in
 //!     horizontal type.
-//!
-//!   Each set takes the font's widths as they are shaped, so with metrics kerning the font's
-//!   proportional widths (`palt`, `vpal`) apply to the punctuation it doesn't set.
+//!   * A set places the marks it spaces from their em boxes, and a kana or ideograph after a
+//!     closing mark at a full em; it takes the other characters' widths as they are shaped, so
+//!     with metrics kerning the font's proportional widths (`palt`, `vpal`) apply to them.
+//!   * How a justified line widens that spacing, and how a line that takes in a character its
+//!     kinsoku set keeps off the next line narrows it, is told at [`Aki`].
 //! * **Tsume** removes a share of each character's side bearings, in horizontal type.
 //! * **Character alignment** moves a run smaller than the line's largest across the line, so that
 //!   a point of its em box (or of its ideographic character face, the ICF box) meets the same
@@ -31,7 +34,8 @@ use skrifa::raw::types::Tag;
 use super::{Cluster, Kind, Span, vertical};
 use crate::Instance;
 
-/// A mojikumi set: how Japanese punctuation is spaced (the Paragraph panel's Mojikumi menu).
+/// A mojikumi set: how Japanese punctuation is spaced (the Mojikumi menu of the Paragraph panel's
+/// East Asian features).
 ///
 /// A set changes only characters in a Japanese font (one whose code pages list Japanese and not
 /// Korean); Chinese and Korean fonts keep their widths. Under every set, middle dots, colons and
@@ -59,6 +63,12 @@ pub enum Mojikumi {
 }
 
 impl Mojikumi {
+    /// Whether a middle dot that ends a line loses the quarter em after it: under every set but
+    /// Yakumono Zenkaku.
+    fn trims_middle(self) -> bool {
+        !matches!(self, Mojikumi::None | Mojikumi::YakumonoZenkaku)
+    }
+
     /// The width of brackets, quotes, commas and full stops inside a line, in em.
     fn width(self) -> f64 {
         if self == Mojikumi::YakumonoHankaku {
@@ -67,6 +77,100 @@ impl Mojikumi {
             1.0
         }
     }
+}
+
+/// A kinsoku set: the characters a line may not start or end with (the Kinsoku menu of the
+/// Paragraph panel's East Asian features).
+///
+/// A line in a box doesn't end before a character its set forbids at a line's start (closing
+/// brackets, full stops and commas, middle dots, small kana), after one it forbids at a line's
+/// end (opening brackets), or between two ellipses or dashes of the same kind: both composers
+/// break it at an earlier place, pushing the character onto the next line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Kinsoku {
+    /// None: a line may start or end with any character.
+    #[default]
+    None,
+    /// JIS Maximum (Hard): JIS X 4051's characters.
+    Hard,
+    /// JIS Weak (Soft): fewer, a line may start with small kana and the long vowel mark.
+    Soft,
+}
+
+impl Kinsoku {
+    /// The characters a line may not start with, that it may not end with, and that may not be
+    /// split when two are in a row; then the punctuation the set lets Photoshop's burasagari hang
+    /// past a line's end.
+    pub(crate) fn characters(self) -> [&'static str; 4] {
+        const HANGING: &str = "、。，．";
+        const UNSPLIT: &str = "—‥…";
+        match self {
+            Kinsoku::None => ["", "", "", ""],
+            Kinsoku::Hard => [
+                "!),.:;?]}¢—’”‰℃℉、。々〉》」』】〕ぁぃぅぇぉっゃゅょゎ゛゜ゝゞァィゥェォッャュョヮヵヶ\
+                 ・ーヽヾ！％），．：；？］｝",
+                "([{£§‘“〈《「『【〒〔＃＄（＠［｛￥",
+                UNSPLIT,
+                HANGING,
+            ],
+            Kinsoku::Soft => [
+                "’”、。々〉》」』】〕ゝゞ・ヽヾ！），．：；？］｝",
+                "‘“〈《「『【〔（［｛",
+                UNSPLIT,
+                HANGING,
+            ],
+        }
+    }
+
+    /// Whether `c` may hang past a line's end under `burasagari`: a full stop or comma the set
+    /// lists as hanging.
+    pub(crate) fn hangs(self, burasagari: Burasagari, c: char) -> bool {
+        burasagari != Burasagari::None && self.characters()[3].contains(c)
+    }
+
+    /// Whether a line may not end between `a` and `b`: `b` may not start one, `a` may not end
+    /// one, or both are the same character that may not be split.
+    pub(crate) fn forbids(self, a: char, b: char) -> bool {
+        let [start, end, unsplit, _] = self.characters();
+        start.contains(b) || end.contains(a) || (a == b && unsplit.contains(a))
+    }
+}
+
+/// How a line keeps a character its kinsoku set forbids off its start or end (the Paragraph
+/// panel menu's Kinsoku Shori).
+///
+/// Under Push In First, a line in a paragraph with a mojikumi set may take in a character its
+/// kinsoku set keeps off the next line's start, the space the set puts around its marks giving
+/// the room: the quarters around middle dots, the blank half of full-width marks and an eighth of
+/// an em of each quarter between Japanese and Western characters. Without a set, or under the
+/// other orders, the character is pushed onto the next line.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KinsokuOrder {
+    /// Push In First: the character is pulled back onto the line before it first.
+    #[default]
+    PushInFirst,
+    /// Push Out First: the character is pushed onto the next line first.
+    PushOutFirst,
+    /// Push Out Only: the character is always pushed onto the next line.
+    PushOutOnly,
+}
+
+/// Whether a full stop or comma that ends a line may hang past its end instead of moving to the
+/// next line (the Paragraph panel menu's Burasagari).
+///
+/// It needs a kinsoku set, and hangs the marks the set lists as hanging (`、。，．`): such a mark
+/// that doesn't fit at a line's end stays on the line, past its edge, and the line's other
+/// characters are spread so that the mark starts at the edge. Regular leaves a justified line
+/// as it is instead, the mark hanging where it ends. Lines break alike under both modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Burasagari {
+    /// None: punctuation doesn't hang.
+    #[default]
+    None,
+    /// Regular: a justified line is left as it is, the mark hanging where it ends.
+    Regular,
+    /// Force: the line's other characters are spread so that the mark starts at the edge.
+    Force,
 }
 
 /// Where a run sits across its line when it is smaller than the line's largest (the Character
@@ -228,12 +332,53 @@ impl CharacterAlignment {
 }
 
 /// Space a character gains before and after it (negative when it loses some): `before` and
-/// `after` in em of its size, scaled as its advances are, and `gap` in pixels, unscaled.
+/// `after` in em of its size, scaled as its advances are, and `gap` in pixels, unscaled. Under a
+/// mojikumi set, also how that space may change: in em, scaled as `before` and `after` are.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Spacing {
     pub(super) before: f64,
     pub(super) after: f64,
     pub(super) gap: f64,
+    /// The space before and after it a justified line widens first (see [`Aki`]).
+    pub(super) stretch: (f64, f64),
+    /// The space before and after a middle dot that a line may lose to take in a character its
+    /// kinsoku set keeps off the next line's start.
+    pub(super) dot: (f64, f64),
+    /// The space before and after another mark that such a line may lose.
+    pub(super) shrink: (f64, f64),
+    /// The space after it that such a line may lose when it is the line's last character.
+    pub(super) end: f64,
+    /// How much of a justified line's remaining slack the gap after it takes, as a width in em:
+    /// 0 where none goes.
+    pub(super) share: f64,
+}
+
+/// What a mojikumi set lets a line do with the space around its marks, in pixels.
+///
+/// * A justified line widens the blank half of each bracket, quote and comma that Yakumono
+///   Hankaku sets half an em wide, back to a full em, and each quarter em between Japanese and
+///   Western characters, up to half an em; each in proportion to its room. The rest of its
+///   slack goes to the gaps between its characters, in proportion to the width of the one
+///   before (a kana or ideograph's a full em): none next to a mark the set spaces, save after a
+///   full stop set half an em wide, nor next to an exclamation or question mark.
+/// * A line that takes in a character its kinsoku set forbids at a line's start, the order being
+///   [`KinsokuOrder::PushInFirst`], loses first the quarters around its middle dots, that
+///   character's quarter before it included; then the blank half of each mark a full em wide and
+///   an eighth of an em of each quarter between Japanese and Western characters, in proportion to
+///   their rooms; last, the blank half of a closing mark that ends it under Gyomatsu Yakumono
+///   Zenkaku.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Aki {
+    /// What a justified line may widen it by first.
+    pub(super) stretch: f64,
+    /// What it may lose inside a line that takes a character in, around a middle dot.
+    pub(super) dots: f64,
+    /// What it may lose inside such a line around another mark, or beside a Western character.
+    pub(super) shrink: f64,
+    /// What it may lose as the character taken in, before it.
+    pub(super) lead: f64,
+    /// What it may lose after it as the last character of such a line.
+    pub(super) end: f64,
 }
 
 /// The spacing of each of a line's `clusters`, in drawing order, under mojikumi set `set` and,
@@ -267,6 +412,8 @@ pub(super) fn spacing(
         }
     };
     if set != Mojikumi::None {
+        // A mark is set from its em box, without the offset the font's proportional widths give
+        // it: its blank part trimmed to the width the set gives it.
         for (c, s) in clusters.iter().zip(&mut out) {
             if let Some(class) = mark(c) {
                 let width = if class == Punctuation::Middle {
@@ -274,7 +421,14 @@ pub(super) fn spacing(
                 } else {
                     set.width()
                 };
-                widen(s, class, width - natural(c));
+                let offset = c.glyphs.first().map_or(0.0, |g| f64::from(g.x_offset));
+                let trim = match class {
+                    Punctuation::Opening => width - 1.0,
+                    Punctuation::Closing => 0.0,
+                    Punctuation::Middle => (width - 1.0) / 2.0,
+                };
+                s.before = trim - offset;
+                s.after = width - s.before - natural(c);
             }
         }
         if set.width() >= 1.0 {
@@ -312,6 +466,9 @@ pub(super) fn spacing(
             if set == Mojikumi::GyomatsuYakumonoHankaku && closing {
                 out[last].after -= 0.5;
             }
+            if mark(&clusters[last]) == Some(Punctuation::Middle) && set.trims_middle() {
+                out[last].after -= 0.25;
+            }
         }
         if !vertical {
             for i in 1..clusters.len() {
@@ -328,6 +485,18 @@ pub(super) fn spacing(
                 }
             }
         }
+        // A kana or ideograph after a closing mark is set at a full em, without the font's
+        // proportional width.
+        for k in 1..clusters.len() {
+            let (a, c) = (&clusters[k - 1], &clusters[k]);
+            let letter = c.character.is_some_and(is_east_asian_letter) && japanese[c.span];
+            if mark(a) == Some(Punctuation::Closing) && letter && c.glyphs.len() == 1 {
+                let offset = f64::from(c.glyphs[0].x_offset);
+                out[k].before = -offset;
+                out[k].after = 1.0 - out[k].before - natural(c);
+            }
+        }
+        rooms(clusters, set, &mark, &mut out);
     }
     if !vertical {
         for (c, s) in clusters.iter().zip(&mut out) {
@@ -345,6 +514,145 @@ pub(super) fn spacing(
         }
     }
     out
+}
+
+/// Sets how the spacing `out` of `clusters` under mojikumi set `set` may change (see [`Aki`]),
+/// `mark` giving the class of a cluster's mark when the set spaces it.
+fn rooms(
+    clusters: &[Cluster],
+    set: Mojikumi,
+    mark: &dyn Fn(&Cluster) -> Option<Punctuation>,
+    out: &mut [Spacing],
+) {
+    let natural = |c: &Cluster| c.glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>();
+    let full_stop = |c: &Cluster| matches!(c.character, Some('。' | '．'));
+    let bang = |c: &Cluster| matches!(c.character, Some('！' | '？' | '‼' | '⁇' | '⁈' | '⁉'));
+    for (k, c) in clusters.iter().enumerate() {
+        let width = natural(c) + out[k].before + out[k].after;
+        let class = mark(c);
+        let s = &mut out[k];
+        match class {
+            Some(Punctuation::Middle) => s.dot = (0.25, 0.25),
+            Some(side) => {
+                let room = (width - 0.5).max(0.0);
+                let stretch = match set == Mojikumi::YakumonoHankaku && !full_stop(c) {
+                    true => (1.0 - width).max(0.0),
+                    false => 0.0,
+                };
+                if side == Punctuation::Opening {
+                    (s.shrink, s.stretch) = ((room, 0.0), (stretch, 0.0));
+                } else {
+                    (s.shrink, s.stretch) = ((0.0, room), (0.0, stretch));
+                    if set == Mojikumi::GyomatsuYakumonoZenkaku {
+                        s.end = room;
+                    }
+                }
+            }
+            None => {}
+        }
+        // The gap after it, widened in proportion to its width, unless a mark is next to it.
+        let next = clusters.get(k + 1);
+        let before_mark = next.is_some_and(|n| bang(n) || mark(n).is_some());
+        let after_mark = match class {
+            Some(Punctuation::Closing) => !(full_stop(c) && set == Mojikumi::YakumonoHankaku),
+            Some(_) => true,
+            None => bang(c),
+        };
+        // Its width as set, a kana or ideograph's a full em whatever its proportional width.
+        let em = match c.character.is_some_and(is_east_asian_letter) {
+            true => 1.0,
+            false => width,
+        };
+        s.share = match before_mark || after_mark || s.gap > 0.0 {
+            true => 0.0,
+            false => em,
+        };
+    }
+}
+
+/// How far a line's Japanese spacing moves within its rooms (see [`Aki`]): each a share of its
+/// room, from 0 to 1.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Moved {
+    pub(super) stretch: f64,
+    pub(super) dots: f64,
+    pub(super) shrink: f64,
+    pub(super) end: f64,
+}
+
+impl Moved {
+    /// The spacing as the set gives it.
+    pub(super) const NONE: Moved = Moved {
+        stretch: 0.0,
+        dots: 0.0,
+        shrink: 0.0,
+        end: 0.0,
+    };
+
+    /// What a line whose text is `over` pixels longer than its room loses, its rooms adding up to
+    /// `rooms` (see [`Aki`]): the rooms around its middle dots first, then those around its other
+    /// marks, then the one after its last character; as much as fits in them.
+    pub(super) fn shrunk(over: f64, rooms: Aki) -> Moved {
+        let mut left = over.max(0.0);
+        let mut take = |room: f64| {
+            if room <= 0.0 {
+                return 0.0;
+            }
+            let taken = left.min(room);
+            left -= taken;
+            taken / room
+        };
+        let dots = take(rooms.dots + rooms.lead);
+        let shrink = take(rooms.shrink);
+        let end = take(rooms.end);
+        Moved {
+            stretch: 0.0,
+            dots,
+            shrink,
+            end,
+        }
+    }
+}
+
+/// How much shorter each of a line's `clusters`, spaced as `spacing` says under mojikumi set
+/// `set`, is when it starts a line and when it ends one, in em: a Gyomatsu set halves an opening
+/// mark that starts a line, and Gyomatsu Yakumono Hankaku a closing mark that ends one, down to
+/// half an em (a mark halved already, as the line's first or last or beside another mark, keeps
+/// its half).
+pub(super) fn edges(
+    spans: &[Span],
+    clusters: &[Cluster],
+    set: Mojikumi,
+    spacing: &[Spacing],
+) -> Vec<(f64, f64)> {
+    let gyomatsu = matches!(
+        set,
+        Mojikumi::GyomatsuYakumonoHankaku | Mojikumi::GyomatsuYakumonoZenkaku
+    );
+    clusters
+        .iter()
+        .zip(spacing)
+        .map(|(c, s)| {
+            let class = c
+                .character
+                .filter(|_| set != Mojikumi::None && is_japanese_font(&spans[c.span].style.font))
+                .and_then(punctuation);
+            if class == Some(Punctuation::Middle) && set.trims_middle() {
+                return (0.0, 0.25);
+            }
+            let class = class.filter(|_| gyomatsu);
+            let width =
+                c.glyphs.iter().map(|g| f64::from(g.advance)).sum::<f64>() + s.before + s.after;
+            let trim = (width - 0.5).max(0.0);
+            match class {
+                Some(Punctuation::Opening) => (trim, 0.0),
+                Some(Punctuation::Closing) if set == Mojikumi::GyomatsuYakumonoHankaku => {
+                    (0.0, trim)
+                }
+                _ => (0.0, 0.0),
+            }
+        })
+        .collect()
 }
 
 /// Where the glyph's ink starts and ends, in em from its origin, the start no less than 0;

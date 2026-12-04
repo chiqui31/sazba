@@ -4,8 +4,9 @@
 use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
 use sazba::{
-    Alignment, Canvas, CharacterStyle, Direction, Document, Hyphenation, HyphenationPatterns,
-    Language, Layer, Mojikumi, ParagraphStyle, Text, Warning,
+    Alignment, Burasagari, Canvas, CharacterStyle, Direction, Document, Hyphenation,
+    HyphenationPatterns, Kinsoku, KinsokuOrder, Language, Layer, Mojikumi, ParagraphStyle, Text,
+    Warning,
 };
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
@@ -300,6 +301,67 @@ fn a_mojikumi_set_is_written_as_its_place_among_the_documents_sets() {
         };
         let written = keys.iter().find(|(k, _)| k == "28").map(|(_, v)| v);
         assert_eq!(written, place.map(Engine::Int).as_ref(), "{mojikumi:?}");
+    }
+}
+
+#[test]
+fn a_kinsoku_set_and_order_are_written_as_the_paragraph_panel_writes_them() {
+    // The set is its place among the document's sets in Txt2 only, Hard and Soft as the panel
+    // picks them; no set, no key. The order is a number in both.
+    for (kinsoku, place) in [
+        (Kinsoku::Hard, Some(3)),
+        (Kinsoku::Soft, Some(4)),
+        (Kinsoku::None, None),
+    ] {
+        for (kinsoku_order, number) in [
+            (KinsokuOrder::PushInFirst, 0),
+            (KinsokuOrder::PushOutFirst, 1),
+            (KinsokuOrder::PushOutOnly, 2),
+        ] {
+            let w = set(
+                "x",
+                vec![ParagraphStyle {
+                    kinsoku,
+                    kinsoku_order,
+                    ..ParagraphStyle::default()
+                }],
+            );
+            let order = paragraph_property(&w, "KinsokuOrder", "25");
+            assert_eq!(order, [Engine::Int(number)], "{kinsoku_order:?}");
+            let properties = w.model.at("5/0/0/0/0/5");
+            let Engine::Dict(keys) = properties else {
+                panic!("{properties:?}");
+            };
+            let written = keys.iter().find(|(k, _)| k == "27").map(|(_, v)| v);
+            assert_eq!(written, place.map(Engine::Int).as_ref(), "{kinsoku:?}");
+        }
+    }
+}
+
+#[test]
+fn burasagari_is_a_flag_in_engine_data_and_its_mode_in_txt2() {
+    for (burasagari, mode) in [
+        (Burasagari::None, 0),
+        (Burasagari::Regular, 1),
+        (Burasagari::Force, 2),
+    ] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                burasagari,
+                ..ParagraphStyle::default()
+            }],
+        );
+        let engine = each(
+            w.engine.at("EngineDict/ParagraphRun/RunArray"),
+            "ParagraphSheet/Properties/Burasagari",
+        );
+        assert_eq!(engine, [&Engine::Bool(mode != 0)], "{burasagari:?}");
+        assert_eq!(
+            w.model.at("5/0/0/0/0/5/24"),
+            &Engine::Int(mode),
+            "{burasagari:?}"
+        );
     }
 }
 

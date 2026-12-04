@@ -19,17 +19,22 @@
 //! them (an alef, a dal, a reh…), the letters staying joined; without such gaps the line stays
 //! short of its room.
 
+use super::japanese::Moved;
+
 /// How long a kashida gets at most, in tatweels.
 pub(super) const MOST_TATWEELS: f64 = 2.0;
 
 /// How a line's Arabic-script words are lengthened: how long each kashida is, in tatweels (none
 /// for 0), how much each gap after a letter that joins no letter after it opens, in pixels, and
-/// whether a word cut by a zero width non-joiner takes a kashida per part.
+/// whether a word cut by a zero width non-joiner takes a kashida per part. Also how far its
+/// Japanese spacing moves within the rooms its mojikumi set gives it (see
+/// [`Aki`](super::japanese::Aki)).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Lengthen {
     pub(super) tatweels: f64,
     pub(super) gaps: f64,
     pub(super) parts: bool,
+    pub(super) aki: Moved,
 }
 
 impl Lengthen {
@@ -38,6 +43,7 @@ impl Lengthen {
         tatweels: 1.0,
         gaps: 0.0,
         parts: true,
+        aki: Moved::NONE,
     };
 
     /// A justified line's kashidas before its slack is spread: a tatweel per word.
@@ -45,6 +51,7 @@ impl Lengthen {
         tatweels: 1.0,
         gaps: 0.0,
         parts: false,
+        aki: Moved::NONE,
     };
 }
 

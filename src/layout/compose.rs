@@ -56,10 +56,15 @@
 //!   pixel.
 //! * A line without word spaces (Chinese, Japanese) may also run past its edge by its cutoff
 //!   (see [`squeeze`]), the gaps between its characters shrinking evenly; it costs 10 for each
-//!   percent of its width it runs past.
+//!   percent of its width it runs past. Not with a mojikumi set.
 //! * The paragraph's last line is set ragged, unless it is justified with
 //!   [`Alignment::JustifyAll`]; it runs past as a ragged line does, but is squeezed, never set at
 //!   98 %, since a justified paragraph never is.
+//!
+//! **Kinsoku.** A line that takes in a character its kinsoku set keeps off the next line's start
+//! may lose what it runs past its room from the space its mojikumi set puts around its marks
+//! (see [`Aki`](super::japanese::Aki)), at 1.5 per pixel lost; in a ragged paragraph, at any of
+//! its scales.
 //!
 //! **Penalties.** A hyphen costs 32.5 pixels, twice that in the paragraph's last word; with a
 //! limit of hyphens in a row, each place a line may end is reached once per number of hyphens
@@ -111,6 +116,10 @@ const TIGHT: f64 = 9.0;
 /// its width it runs past.
 const SPACELESS_RUN_OVER: f64 = 10.0;
 
+/// What a line costs for each pixel it loses of the rooms its mojikumi set gives, to take in a
+/// character its kinsoku set keeps off the next line's start.
+const PUSHED_IN: f64 = 1.5;
+
 /// A hyphen's penalty, in pixels.
 const HYPHEN_PENALTY: f64 = 32.5;
 
@@ -138,6 +147,17 @@ pub(super) struct Paragraph<'a> {
     pub(super) blank: &'a [bool],
     /// For each character, whether a line may end before it without a hyphen.
     pub(super) breaks: &'a [bool],
+    /// For each character, whether it may hang past the end of the line it ends (see
+    /// [`Burasagari`](crate::Burasagari)): it needs no room there, and the line's text is
+    /// measured to its start.
+    pub(super) hanging: &'a [bool],
+    /// For each character, whether a line that ends with it takes it in, its kinsoku set keeping
+    /// it off the next line's start (see [`pushes_in`](super::pushes_in)): that line may lose the
+    /// rooms its mojikumi set gives, before that character first (see
+    /// [`Aki`](super::japanese::Aki)).
+    pub(super) pushed: &'a [bool],
+    /// Whether it has a mojikumi set: its justified lines don't run past their edges.
+    pub(super) mojikumi: bool,
     /// The hyphenation points: for each character, whether a line may end before it with a
     /// hyphen.
     pub(super) hyphens: &'a HashMap<usize, Hyphen>,
@@ -322,10 +342,13 @@ impl Paragraph<'_> {
                 return out;
             }
         }
-        let line = |end: usize, text: f64, flex: Flex, hyphen: Option<Hyphen>, forced: bool| {
+        // A line that takes in a character its kinsoku set keeps off the next line's start loses
+        // `lost` pixels of the rooms its mojikumi set gives.
+        let line = |end, text, flex, hyphen: Option<Hyphen>, forced, lost: f64| {
             let place = (end == len, start == 0);
             let line = (text, flex, hyphen.is_some());
             let (cost, narrowed) = self.cost(room, scale, line, place, ps)?;
+            let cost = cost + PUSHED_IN * lost;
             let penalty = match hyphen {
                 Some(h) if h.last_word => HYPHEN_PENALTY * LAST_WORD_HYPHEN,
                 Some(_) => HYPHEN_PENALTY,
@@ -340,53 +363,71 @@ impl Paragraph<'_> {
             })
         };
         // The line's width, where its text ends, and the flex of its text, as each character
-        // is added; then where the line stops fitting, shrunk and as it is.
-        let (mut width, mut text_end) = (0.0, 0.0);
+        // is added; then where the line stops fitting, shrunk and as it is. Its first and last
+        // characters are as long as they are at a line's start and end.
+        let first = self.measures.get(from).filter(|m| !self.blank[m.index]);
+        let (mut width, mut text_end) = (-first.map_or(0.0, |m| m.edges.0), 0.0);
         let (mut flex, mut text_flex) = (Flex::default(), Flex::default());
+        let mut text_lost = 0.0;
         let (mut over, mut unshrunk) = (None, None);
+        // What the characters so far may lose for one their kinsoku set pushes in.
+        let mut inside = 0.0;
         for m in &self.measures[from..] {
             let i = m.index;
             if i > start {
                 if let Some(&h) = self.hyphens.get(&i) {
-                    out.extend(line(i, text_end + h.width, text_flex, Some(h), false));
+                    out.extend(line(i, text_end + h.width, text_flex, Some(h), false, 0.0));
                 } else if self.breaks[i] {
-                    out.extend(line(i, text_end, text_flex, None, false));
+                    out.extend(line(i, text_end, text_flex, None, false, text_lost));
                 }
             }
             if !self.blank[i] {
                 let mut with = flex;
                 with.push(m);
+                // A mark that hangs needs no room at the line's end.
+                let last = m.width - m.edges.1;
+                let hangs = self.hanging[i] && width + last > room + FIT_SLACK;
+                let mut needs = if hangs { 0.0 } else { last };
+                // A line that takes it in loses what it runs past from the rooms its mojikumi set
+                // gives.
+                let mut lost = 0.0;
+                if self.pushed[i] && i > start {
+                    let rooms = inside + m.aki.lead + m.aki.end;
+                    lost = (width + needs - room).clamp(0.0, rooms);
+                    needs -= lost;
+                }
                 if i > start {
-                    if width + m.width > room + FIT_SLACK && unshrunk.is_none() {
+                    if width + needs > room + FIT_SLACK && unshrunk.is_none() {
                         unshrunk = Some((i, text_end, text_flex));
                     }
-                    let give = if self.justified && !with.has_spaces() {
-                        with.shrink_twice(ps).max(squeeze(with, width + m.width))
+                    let give = if self.justified && !with.has_spaces() && !self.mojikumi {
+                        with.shrink_twice(ps).max(squeeze(with, width + needs))
                     } else if self.justified {
                         with.shrink_twice(ps)
                     } else if scale.is_some() {
                         0.0
                     } else {
-                        (width + m.width) * (1.0 - NARROWED)
+                        (width + needs) * (1.0 - NARROWED)
                     };
-                    if width + m.width - give > room + FIT_SLACK {
+                    if width + needs - give > room + FIT_SLACK {
                         over = Some((i, text_end, text_flex));
                         break;
                     }
                 }
-                (text_end, text_flex) = (width + m.width, with);
+                (text_end, text_flex, text_lost) = (width + needs, with, lost);
+                inside += m.aki.dots + m.aki.shrink;
             }
             flex.push(m);
             width += m.width + m.after;
         }
         if over.is_none() {
-            out.extend(line(len, text_end, text_flex, None, false));
+            out.extend(line(len, text_end, text_flex, None, false, text_lost));
         }
         // No place to end without a hyphen fits: the line may end before the character that
         // doesn't fit.
         if !out.iter().any(|c| !c.hyphenated) {
             if let Some((i, text, flex)) = over.or(unshrunk) {
-                out.extend(line(i, text, flex, None, true));
+                out.extend(line(i, text, flex, None, true, 0.0));
             }
         }
         out
@@ -406,7 +447,7 @@ impl Paragraph<'_> {
     ) -> Option<(f64, bool)> {
         let justify = self.justified && (!last || self.end_justified);
         let slack = room - text;
-        let most = if justify && !flex.has_spaces() {
+        let most = if justify && !flex.has_spaces() && !self.mojikumi {
             flex.shrink_twice(ps).max(squeeze(flex, text))
         } else if justify {
             flex.shrink_twice(ps)
@@ -478,6 +519,8 @@ mod tests {
                 kind,
                 advance: width,
                 unit: 5.0,
+                edges: (0.0, 0.0),
+                aki: Default::default(),
             });
             start += width;
         }
@@ -518,6 +561,9 @@ mod tests {
             measures: &measures,
             blank: &blank,
             breaks: &breaks,
+            hanging: &vec![false; blank.len()],
+            pushed: &vec![false; blank.len()],
+            mojikumi: false,
             hyphens: &hyphens,
             rooms: (room, room),
             justified: ps.alignment.justified(),
@@ -619,6 +665,9 @@ mod tests {
                 measures: &measures,
                 blank: &blank,
                 breaks: &breaks,
+                hanging: &vec![false; blank.len()],
+                pushed: &vec![false; blank.len()],
+                mojikumi: false,
                 hyphens: &HashMap::new(),
                 rooms: (room, room),
                 justified: false,

@@ -1,7 +1,7 @@
 //! Paragraph styles: how the lines of a paragraph are placed and spaced, as Photoshop's Paragraph
 //! panel and its Justification dialog set them.
 
-use super::{AUTO_LEADING, Hyphenation, Mojikumi};
+use super::{AUTO_LEADING, Burasagari, Hyphenation, Kinsoku, KinsokuOrder, Mojikumi};
 use crate::units::Units;
 use crate::{Error, Result};
 
@@ -144,6 +144,14 @@ pub struct ParagraphStyle {
     /// How Japanese punctuation is spaced, and the gap between Japanese and Western characters
     /// (see [`Mojikumi`]); none by default.
     pub mojikumi: Mojikumi,
+    /// The characters its lines may not start or end with (see [`Kinsoku`]); none by default.
+    pub kinsoku: Kinsoku,
+    /// How a line keeps those characters off its start or end (see [`KinsokuOrder`]); pushed in
+    /// first by default.
+    pub kinsoku_order: KinsokuOrder,
+    /// Whether a line's closing full stop or comma may hang past its end (see [`Burasagari`]);
+    /// not by default.
+    pub burasagari: Burasagari,
     /// The direction its text runs in; left to right by default.
     pub direction: Direction,
     /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
@@ -155,8 +163,8 @@ pub struct ParagraphStyle {
 
 impl Default for ParagraphStyle {
     /// Photoshop's defaults: left-aligned, no indents or space, 120 % automatic leading, word
-    /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi set, left to
-    /// right, hyphenated, every line composed together.
+    /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi or kinsoku set,
+    /// left to right, hyphenated, every line composed together.
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
@@ -170,6 +178,9 @@ impl Default for ParagraphStyle {
             letter_spacing: [0.0, 0.0, 0.0],
             glyph_scaling: [1.0, 1.0, 1.0],
             mojikumi: Mojikumi::None,
+            kinsoku: Kinsoku::None,
+            kinsoku_order: KinsokuOrder::PushInFirst,
+            burasagari: Burasagari::None,
             direction: Direction::LeftToRight,
             hyphenation: Hyphenation::default(),
             composer: Composer::EveryLine,

@@ -6,6 +6,7 @@
 //! The values are Photoshop's defaults: a run's properties that Sazba doesn't set keep them.
 
 use super::super::engine_data::{Value as E, dict, real, reals};
+use crate::Kinsoku;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE};
 
 /// A string.
@@ -222,13 +223,8 @@ pub(super) fn mojikumi_sets() -> E {
 /// The kinsoku sets (Japanese line breaking): the characters that can't start a line, that can't
 /// end one, that can't be split, that may hang, and the set's kind. Paragraph key 27 indexes them.
 pub(super) fn kinsoku_sets() -> E {
-    const HARD_START: &str = "!),.:;?]}¢—’”‰℃℉、。々〉》」』】〕ぁぃぅぇぉっゃゅょゎ゛゜ゝゞァィゥェォッャュョヮヵヶ\
-                              ・ーヽヾ！％），．：；？］｝";
-    const HARD_END: &str = "([{£§‘“〈《「『【〒〔＃＄（＠［｛￥";
-    const SOFT_START: &str = "’”、。々〉》」』】〕ゝゞ・ヽヾ！），．：；？］｝";
-    const SOFT_END: &str = "‘“〈《「『【〔（［｛";
-    const UNSPLIT: &str = "—‥…";
-    const HANGING: &str = "、。，．";
+    let [hard_start, hard_end, unsplit, hanging] = Kinsoku::Hard.characters();
+    let [soft_start, soft_end, _, _] = Kinsoku::Soft.characters();
     let kinsoku = |name: &str, start: &str, end: &str, unsplit: &str, hanging: &str, kind| {
         let data = dict([
             ("0", s(start)),
@@ -243,22 +239,22 @@ pub(super) fn kinsoku_sets() -> E {
         kinsoku("None", "", "", "", "", 0),
         kinsoku(
             "PhotoshopKinsokuHard",
-            HARD_START,
-            HARD_END,
-            UNSPLIT,
-            HANGING,
+            hard_start,
+            hard_end,
+            unsplit,
+            hanging,
             1,
         ),
         kinsoku(
             "PhotoshopKinsokuSoft",
-            SOFT_START,
-            SOFT_END,
-            UNSPLIT,
-            HANGING,
+            soft_start,
+            soft_end,
+            unsplit,
+            hanging,
             2,
         ),
-        kinsoku("Hard", HARD_START, HARD_END, UNSPLIT, HANGING, 1),
-        kinsoku("Soft", SOFT_START, SOFT_END, UNSPLIT, HANGING, 2),
+        kinsoku("Hard", hard_start, hard_end, unsplit, hanging, 1),
+        kinsoku("Soft", soft_start, soft_end, unsplit, hanging, 2),
         kinsoku(
             "Soft_v2",
             "’”、。々〉》」』】〕ゝゞ・ヽヾ！），．：；？］｝〵〟〙〗)]}⦆».,",

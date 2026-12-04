@@ -7,8 +7,8 @@
 
 use super::engine_data::{Value as E, dict, real, reals};
 use crate::{
-    Alignment, Caps, CharacterStyle, Composer, Direction, Kerning, Language, Mojikumi,
-    ParagraphStyle, Position,
+    Alignment, Burasagari, Caps, CharacterStyle, Composer, Direction, Kerning, Kinsoku,
+    KinsokuOrder, Language, Mojikumi, ParagraphStyle, Position,
 };
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
@@ -228,6 +228,16 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         (Alignment::JustifyCenter, _) => 5,
         (Alignment::JustifyAll, _) => 6,
     };
+    let order = match style.kinsoku_order {
+        KinsokuOrder::PushInFirst => 0,
+        KinsokuOrder::PushOutFirst => 1,
+        KinsokuOrder::PushOutOnly => 2,
+    };
+    let burasagari = match style.burasagari {
+        Burasagari::None => 0,
+        Burasagari::Regular => 1,
+        Burasagari::Force => 2,
+    };
     let mut props = vec![
         both("Justification", "0", E::Int(justification)),
         both("FirstLineIndent", "1", real32(style.first_line_indent)),
@@ -253,10 +263,18 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         both("GlyphSpacing", "19", reals32(&style.glyph_scaling)),
         both("Hanging", "21", E::Bool(false)),
         // A flag in EngineData, a number in `Txt2` (0 none).
-        engine("Burasagari", E::Bool(false)),
-        txt2("24", E::Int(0)),
-        both("KinsokuOrder", "25", E::Int(0)),
+        engine("Burasagari", E::Bool(burasagari != 0)),
+        txt2("24", E::Int(burasagari)),
+        both("KinsokuOrder", "25", E::Int(order)),
     ];
+    // The kinsoku set: its place in the document's sets (`Txt2` resources `/4`), as the
+    // Paragraph panel writes it; none when missing.
+    let kinsoku = match style.kinsoku {
+        Kinsoku::None => None,
+        Kinsoku::Hard => Some(3),
+        Kinsoku::Soft => Some(4),
+    };
+    props.extend(kinsoku.map(|set| txt2("27", E::Int(set))));
     // The mojikumi set: its place in the document's sets (`Txt2` resources `/3`), none when
     // missing.
     let mojikumi = match style.mojikumi {

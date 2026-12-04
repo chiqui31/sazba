@@ -57,6 +57,35 @@ pub(crate) fn may_break(a: char, b: char) -> bool {
         || (a.is_alphanumeric() && chinese_or_japanese(b))
 }
 
+/// For each of `chars`, whether a line may break before it at an ellipsis (U+2026) beside a Chinese
+/// or Japanese character: before each ellipsis of a run of them, and after the run when a Chinese
+/// or Japanese character follows, as Photoshop breaks one in such text.
+pub(crate) fn ellipsis_breaks(chars: &[char]) -> Vec<bool> {
+    let mut out = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '…' {
+            i += 1;
+            continue;
+        }
+        let run = i + chars[i..].iter().take_while(|&&c| c == '…').count();
+        let before = i
+            .checked_sub(1)
+            .is_some_and(|k| chinese_or_japanese(chars[k]));
+        let after = chars.get(run).is_some_and(|&c| chinese_or_japanese(c));
+        if before || after {
+            for (k, b) in out.iter_mut().enumerate().take(run).skip(i.max(1)) {
+                *b = k > i || before;
+            }
+            if after {
+                out[run] = true;
+            }
+        }
+        i = run;
+    }
+    out
+}
+
 /// For each of `chars`, whether a line may break before it inside Thai, Lao, Khmer or Myanmar
 /// text, which leaves no space between its words: between the words of ICU's dictionaries for
 /// these scripts, as Photoshop breaks them.
