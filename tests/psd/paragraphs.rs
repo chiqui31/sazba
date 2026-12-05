@@ -5,8 +5,8 @@ use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
 use sazba::{
     Alignment, Burasagari, Canvas, CharacterStyle, Direction, Document, Hyphenation,
-    HyphenationPatterns, Kinsoku, KinsokuOrder, Language, Layer, Mojikumi, ParagraphStyle, Text,
-    Warning,
+    HyphenationPatterns, Kinsoku, KinsokuOrder, Language, Layer, LeadingType, Mojikumi,
+    ParagraphStyle, Text, Warning,
 };
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
@@ -361,6 +361,29 @@ fn burasagari_is_a_flag_in_engine_data_and_its_mode_in_txt2() {
             w.model.at("5/0/0/0/0/5/24"),
             &Engine::Int(mode),
             "{burasagari:?}"
+        );
+    }
+}
+
+#[test]
+fn the_leading_type_is_written_in_engine_data_and_txt2() {
+    for (leading_type, value) in [(LeadingType::BottomToBottom, 0), (LeadingType::TopToTop, 1)] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                leading_type,
+                ..ParagraphStyle::default()
+            }],
+        );
+        let engine = each(
+            w.engine.at("EngineDict/ParagraphRun/RunArray"),
+            "ParagraphSheet/Properties/LeadingType",
+        );
+        assert_eq!(engine, [&Engine::Int(value)], "{leading_type:?}");
+        assert_eq!(
+            w.model.at("5/0/0/0/0/5/8"),
+            &Engine::Int(value),
+            "{leading_type:?}"
         );
     }
 }

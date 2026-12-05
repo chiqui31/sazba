@@ -99,6 +99,20 @@ pub enum Direction {
     RightToLeft,
 }
 
+/// What a line's leading is measured from (the Paragraph panel menu's leading options).
+/// Vertical type ignores it: its columns are always a leading apart from right edge to right
+/// edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeadingType {
+    /// Bottom-to-Bottom: from the line's baseline to the next one's.
+    #[default]
+    BottomToBottom,
+    /// Top-to-Top: from the top of the line's highest em box to the top of the next one's, the
+    /// baseline shift left out. The leading is the upper line's, so a large line pushes the line
+    /// below it down, not itself.
+    TopToTop,
+}
+
 /// How a paragraph is set: its lines' alignment, indents and spacing.
 ///
 /// The indents and the space before and after are in the document's type unit (see
@@ -159,12 +173,16 @@ pub struct ParagraphStyle {
     pub hyphenation: Hyphenation,
     /// How its lines are broken in a box; the every-line composer by default.
     pub composer: Composer,
+    /// What its lines' leading is measured from (see [`LeadingType`]); bottom to bottom by
+    /// default.
+    pub leading_type: LeadingType,
 }
 
 impl Default for ParagraphStyle {
     /// Photoshop's defaults: left-aligned, no indents or space, 120 % automatic leading, word
     /// spacing from 80 % to 133 %, no letter spacing, no glyph scaling, no mojikumi or kinsoku set,
-    /// left to right, hyphenated, every line composed together.
+    /// left to right, hyphenated, every line composed together, leading from baseline to
+    /// baseline.
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
@@ -184,6 +202,7 @@ impl Default for ParagraphStyle {
             direction: Direction::LeftToRight,
             hyphenation: Hyphenation::default(),
             composer: Composer::EveryLine,
+            leading_type: LeadingType::BottomToBottom,
         }
     }
 }

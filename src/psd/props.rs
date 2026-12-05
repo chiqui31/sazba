@@ -8,7 +8,7 @@
 use super::engine_data::{Value as E, dict, real, reals};
 use crate::{
     Alignment, Burasagari, Caps, CharacterStyle, Composer, Direction, Kerning, Kinsoku,
-    KinsokuOrder, Language, Mojikumi, ParagraphStyle, Position,
+    KinsokuOrder, Language, LeadingType, Mojikumi, ParagraphStyle, Position,
 };
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
@@ -246,7 +246,11 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         both("SpaceBefore", "4", real32(style.space_before)),
         both("SpaceAfter", "5", real32(style.space_after)),
         both("AutoLeading", "7", real32(style.auto_leading)),
-        both("LeadingType", "8", E::Int(0)),
+        both(
+            "LeadingType",
+            "8",
+            E::Int(i64::from(style.leading_type == LeadingType::TopToTop)),
+        ),
         both("AutoHyphenate", "9", E::Bool(h.enabled)),
         both(
             "HyphenatedWordSize",

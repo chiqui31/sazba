@@ -32,10 +32,12 @@
 //! * **Lines.** Text is cut into lines at every return (`breaks.rs`), and in a box where a line
 //!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box the top of
 //!   `d` below its top (see [`first_baseline`]); each next one is lower by its line's leading,
-//!   the largest of its characters' (see [`CharacterStyle::leading`]). A paragraph's first line
-//!   is also lower by the space after the previous paragraph and the space before its own. An
-//!   empty line takes the leading of the return that ends it. In a box, lines below it are
-//!   hidden.
+//!   the largest of its characters' (see [`CharacterStyle::leading`]). Top-to-top leading
+//!   measures the previous line's leading from its highest em box's top to this line's instead
+//!   (see [`LeadingType`]); columns are always the previous column's leading apart, from right
+//!   edge to right edge. A paragraph's first line is also lower by the space after the previous
+//!   paragraph and the space before its own. An empty line takes the leading of the return that
+//!   ends it. In a box, lines below it are hidden.
 //! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
 //!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
 //! * **Justification.** In a box, a justified line is set again at the spacing that fills it
@@ -74,7 +76,7 @@ pub(crate) use hyphen::Dictionaries;
 pub use hyphen::{Hyphenation, HyphenationPatterns};
 pub use japanese::{Burasagari, CharacterAlignment, Kinsoku, KinsokuOrder, Mojikumi};
 pub use language::Language;
-pub use paragraph::{Alignment, Composer, Direction, ParagraphStyle};
+pub use paragraph::{Alignment, Composer, Direction, LeadingType, ParagraphStyle};
 use shape::shape_in;
 pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
@@ -140,6 +142,11 @@ pub(crate) struct Line {
     pub(crate) bottom: f64,
     /// The length of its kashidas, in pixels.
     pub(crate) kashidas: f64,
+    /// Its leading: the largest of its characters'.
+    pub(crate) leading: f64,
+    /// The top of its highest em box above the baseline (negative), its characters' baseline
+    /// shift left out (see [`vertical::em_top`]).
+    pub(crate) em_top: f64,
 }
 
 /// The style of paragraph `i`: its own in `styles`, else the last one there, else the default.
@@ -255,7 +262,7 @@ pub(crate) fn set_lines(
                     (vec![piece], false)
                 }
             };
-            let above = (lines.last().map(|line| line.baseline), space_after);
+            let above = (lines.last(), space_after);
             let (placed, hidden) = place(pieces, &l, &ps, room, vertical, above);
             let shown = placed.len();
             let again = hidden
@@ -301,9 +308,9 @@ fn place(
     ps: &ParagraphStyle,
     room: Option<(f64, f64)>,
     vertical: bool,
-    (mut previous, space_after): (Option<f64>, f32),
+    (above, space_after): (Option<&Line>, f32),
 ) -> (Vec<Line>, bool) {
-    let mut out = Vec::new();
+    let mut out: Vec<Line> = Vec::new();
     for piece in pieces {
         let Wrapped {
             mut line,
@@ -321,14 +328,32 @@ fn place(
             .iter()
             .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
             .fold(0.0, f32::max);
-        line.baseline = match (previous, room) {
+        line.leading = f64::from(leading);
+        line.em_top = sized
+            .iter()
+            .map(|s| {
+                let (size, _) = s.style.placed_size();
+                -f64::from(vertical::em_top(&s.style.font))
+                    * f64::from(size)
+                    * f64::from(s.style.vertical_scale)
+            })
+            .fold(0.0, f64::min);
+        line.baseline = match (out.last().or(above), room) {
             (Some(previous), _) => {
-                let space = if first {
+                let space = f64::from(if first {
                     space_after + ps.space_before
                 } else {
                     0.0
-                };
-                previous + f64::from(leading) + f64::from(space)
+                });
+                if vertical {
+                    // The previous column's leading, from its right edge to this one's.
+                    previous.baseline + previous.top + previous.leading + space - line.top
+                } else if ps.leading_type == LeadingType::TopToTop {
+                    // The previous line's leading, from its em box's top to this one's.
+                    previous.baseline + previous.em_top + previous.leading + space - line.em_top
+                } else {
+                    previous.baseline + line.leading + space
+                }
             }
             (None, None) => 0.0,
             // The first column's center: the first baseline's offset less half the cap
@@ -404,7 +429,6 @@ fn place(
             *a += left;
             *b += left;
         }
-        previous = Some(line.baseline);
         out.push(line);
     }
     (out, false)
@@ -1399,6 +1423,8 @@ fn set_line(
         top: if top.is_finite() { top } else { 0.0 },
         bottom: if bottom.is_finite() { bottom } else { 0.0 },
         kashidas,
+        leading: 0.0,
+        em_top: 0.0,
     };
     Ok((line, measures))
 }

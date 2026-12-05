@@ -243,9 +243,9 @@ pub(crate) fn upright(c: char, instance: &Instance, rotate: bool, previous: Opti
     }
 }
 
-/// The top of the em box above the baseline, in em, for upright cells and rotated glyphs: an
-/// East Asian font's typographic ascender when its ascender and descender make one em, else the
-/// font's em box top (see [`crate::Metrics::em_box_top`]).
+/// The top of the em box above the baseline, in em, for upright cells, rotated glyphs and
+/// top-to-top leading: an East Asian font's typographic ascender when its ascender and descender
+/// make one em, else the font's em box top (see [`crate::Metrics::em_box_top`]).
 pub(crate) fn em_top(instance: &Instance) -> f32 {
     let em_box_top = instance.metrics().em_box_top;
     if !is_cjk_font(instance) {

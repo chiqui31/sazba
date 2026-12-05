@@ -685,6 +685,60 @@ mod tests {
         assert!(near(a.x - b.x, 38.4) && a.y == b.y, "{a:?} {b:?}");
     }
 
+    /// Noto Sans JP's `あ`, `い` and `う` at 20, 40 and 20 px, one line (column) each, in a
+    /// paragraph with `leading_type`.
+    fn three_sizes(orientation: Orientation, leading_type: crate::LeadingType) -> Vec<Line> {
+        let f = font("NotoSansJP-Regular.ttf");
+        let spans = [
+            Span::new("あ\u{3}", CharacterStyle::new(&f, 20.0)),
+            Span::new("い\u{3}", CharacterStyle::new(&f, 40.0)),
+            Span::new("う", CharacterStyle::new(&f, 20.0)),
+        ];
+        let ps = crate::ParagraphStyle {
+            leading_type,
+            ..Default::default()
+        };
+        point_lines(&spans, &[ps], orientation)
+    }
+
+    #[test]
+    fn top_to_top_leading_runs_from_em_box_top_to_em_box_top() {
+        use crate::LeadingType::*;
+        // Bottom to bottom, each baseline is its own line's leading below the one above.
+        let lines = three_sizes(Orientation::Horizontal, BottomToBottom);
+        assert!(near(lines[1].baseline - lines[0].baseline, 48.0));
+        assert!(near(lines[2].baseline - lines[1].baseline, 24.0));
+        // Top to top, each em box's top (0.88 em above the baseline) is the line above's leading
+        // below that line's.
+        let lines = three_sizes(Orientation::Horizontal, TopToTop);
+        assert!(near(
+            lines[1].baseline - lines[0].baseline,
+            -17.6 + 24.0 + 35.2
+        ));
+        assert!(near(
+            lines[2].baseline - lines[1].baseline,
+            -35.2 + 48.0 + 17.6
+        ));
+    }
+
+    #[test]
+    fn columns_are_a_leading_apart_from_right_edge_to_right_edge() {
+        use crate::LeadingType::*;
+        // Each column's right edge, half its em right of its center, is the column before's
+        // leading left of that column's, whatever the leading type.
+        for leading_type in [BottomToBottom, TopToTop] {
+            let lines = three_sizes(Orientation::Vertical, leading_type);
+            assert!(near(
+                lines[1].baseline - lines[0].baseline,
+                -10.0 + 24.0 + 20.0
+            ));
+            assert!(near(
+                lines[2].baseline - lines[1].baseline,
+                -20.0 + 48.0 + 10.0
+            ));
+        }
+    }
+
     #[test]
     fn upright_glyphs_are_centered_and_advance_by_their_vertical_metrics() {
         // Noto Sans JP's kana are one em wide and one em tall: centered on the column, a cell
