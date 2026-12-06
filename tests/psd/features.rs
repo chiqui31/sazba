@@ -3,7 +3,9 @@
 
 use super::reader::Engine;
 use super::{noto, one, runs};
-use sazba::{Canvas, CharacterStyle, Document, JapaneseForms, Kerning, Language, Layer, Text};
+use sazba::{
+    Canvas, CharacterStyle, Digits, Document, JapaneseForms, Kerning, Language, Layer, Text,
+};
 
 #[test]
 fn every_ligature_and_alternate_setting_is_written() {
@@ -176,4 +178,27 @@ fn the_japanese_options_are_written_in_txt2() {
     let txt2 = plain.model.at("6/0/0/0/0/6");
     assert_eq!(txt2.at("31"), &Engine::Bool(false));
     assert_eq!(txt2.at("39"), &Engine::Int(0));
+}
+
+#[test]
+fn digits_and_diacritics_are_written_in_txt2() {
+    for (digits, value) in [
+        (Digits::Default, 0),
+        (Digits::LeftToRightArabic, 1),
+        (Digits::Hindi, 2),
+        (Digits::Farsi, 3),
+        (Digits::RightToLeftArabic, 4),
+    ] {
+        let style = CharacterStyle {
+            digits,
+            diacritics: (50, -20),
+            ..CharacterStyle::new(noto(), 20.0)
+        };
+        let w = one("12", style);
+        let txt2 = w.model.at("6/0/0/0/0/6");
+        assert_eq!(txt2.at("70"), &Engine::Int(value), "{digits:?}");
+        assert_eq!(txt2.at("72"), &Engine::Real(50.0));
+        assert_eq!(txt2.at("87"), &Engine::Real(-20.0));
+        assert_eq!(txt2.at("88"), &Engine::Bool(false));
+    }
 }

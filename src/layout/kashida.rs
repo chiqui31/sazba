@@ -2,57 +2,90 @@
 //! lines, as Photoshop lengthens them.
 //!
 //! Each word takes one kashida, or none (when a justified line's room is weighed, a word cut by a
-//! zero width non-joiner holds one back per part):
+//! zero width non-joiner holds room back per part):
 //!
 //! * a kashida lengthens a join between two letters: a letter that joins the next one (a
 //!   dual-joining letter) and that next letter, combining marks between them left aside;
 //! * neither of the joins of a lam-alef ligature (lam and the alef after it, the letter before
 //!   the lam and the lam) takes one, nor that of a kaf or gaf and the lam after it, nor a join
 //!   whose second letter the font draws otherwise after a tatweel (some fonts give a final yeh
-//!   after a feh or a lam its own form);
+//!   after a feh or a lam its own form), nor one whose second letter the font takes apart, into
+//!   a letter and its dots, before letters take their joined forms;
 //! * of the joins left, the last one after a seen or sheen; else the last one.
 //!
-//! A justified line's kashidas are each at least one tatweel long, so a word that takes one is a
-//! tatweel wider in a justified line than in a ragged one. Its slack goes to them first, up to
-//! two tatweels each, then to its word spaces. In a line without word spaces whose words take
-//! kashidas, what the kashidas leave goes to the gaps after its letters that join no letter after
-//! them (an alef, a dal, a reh…), the letters staying joined; without such gaps the line stays
-//! short of its room.
+//! The paragraph's [`KashidaWidth`] says how long they get, and how much room a line holds back
+//! for each: half a tatweel for Short, one for Medium and Stylistic, one and a half for Long. A
+//! justified line's slack goes to them first, then to its word spaces. Medium and Long kashidas
+//! share it, each at least a tatweel long. Short and Stylistic ones are drawn whole, in as many
+//! words as they fit in with the word spaces shrunk: those with a seen or sheen first, then in
+//! reading order.
+//!
+//! In a line without word spaces, what the kashidas leave goes to the gaps between its letters
+//! that don't join (after an alef, a dal, a reh…) or whose second one the font takes apart, the
+//! other letters staying joined; without such gaps the line stays short of its room.
 
+use super::KashidaWidth;
 use super::japanese::Moved;
 
-/// How long a kashida gets at most, in tatweels.
-pub(super) const MOST_TATWEELS: f64 = 2.0;
+impl KashidaWidth {
+    /// How long a kashida gets at most, in tatweels.
+    pub(super) fn most(self) -> f64 {
+        match self {
+            KashidaWidth::None => 0.0,
+            KashidaWidth::Short => 1.0,
+            KashidaWidth::Medium => 2.0,
+            KashidaWidth::Long | KashidaWidth::Stylistic => 3.0,
+        }
+    }
+
+    /// Whether a kashida is as long as it gets or isn't drawn, fewer words taking one when there
+    /// isn't room for all.
+    pub(super) fn whole(self) -> bool {
+        matches!(self, KashidaWidth::Short | KashidaWidth::Stylistic)
+    }
+
+    /// The room a justified line holds back for its kashidas, per word part.
+    pub(super) fn reserved(self) -> Lengthen {
+        Lengthen {
+            tatweels: match self {
+                KashidaWidth::None => 0.0,
+                KashidaWidth::Short => 0.5,
+                KashidaWidth::Medium | KashidaWidth::Stylistic => 1.0,
+                KashidaWidth::Long => 1.5,
+            },
+            most: usize::MAX,
+            parts: true,
+            ..Lengthen::default()
+        }
+    }
+
+    /// A justified line's kashidas before its slack is spread, one per word: as short as they
+    /// get.
+    pub(super) fn drawn(self) -> Lengthen {
+        Lengthen {
+            tatweels: if self.whole() {
+                self.most()
+            } else {
+                self.most().min(1.0)
+            },
+            parts: false,
+            ..self.reserved()
+        }
+    }
+}
 
 /// How a line's Arabic-script words are lengthened: how long each kashida is, in tatweels (none
-/// for 0), how much each gap after a letter that joins no letter after it opens, in pixels, and
-/// whether a word cut by a zero width non-joiner takes a kashida per part. Also how far its
-/// Japanese spacing moves within the rooms its mojikumi set gives it (see
+/// for 0), and how many there are at most; how much each gap between letters that don't join
+/// opens, in pixels; and whether a word cut by a zero width non-joiner takes a kashida per part.
+/// Also how far its Japanese spacing moves within the rooms its mojikumi set gives it (see
 /// [`Aki`](super::japanese::Aki)).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) struct Lengthen {
     pub(super) tatweels: f64,
+    pub(super) most: usize,
     pub(super) gaps: f64,
     pub(super) parts: bool,
     pub(super) aki: Moved,
-}
-
-impl Lengthen {
-    /// The room a justified line holds back for its kashidas: a tatweel per word part.
-    pub(super) const RESERVED: Lengthen = Lengthen {
-        tatweels: 1.0,
-        gaps: 0.0,
-        parts: true,
-        aki: Moved::NONE,
-    };
-
-    /// A justified line's kashidas before its slack is spread: a tatweel per word.
-    pub(super) const DRAWN: Lengthen = Lengthen {
-        tatweels: 1.0,
-        gaps: 0.0,
-        parts: false,
-        aki: Moved::NONE,
-    };
 }
 
 /// How a character joins its neighbors in Arabic script (Unicode's joining types, those that
@@ -118,6 +151,24 @@ fn joining(c: char) -> Joining {
         },
         _ => Joining::None,
     }
+}
+
+/// Whether `c` is an Arabic combining mark, and if so whether it goes below its letter.
+pub(super) fn mark(c: char) -> Option<bool> {
+    let below = matches!(
+        c,
+        '\u{61a}'
+            | '\u{64d}'
+            | '\u{650}'
+            | '\u{655}'
+            | '\u{656}'
+            | '\u{65c}'
+            | '\u{65f}'
+            | '\u{6e3}'
+            | '\u{6ea}'
+            | '\u{6ed}'
+    );
+    (joining(c) == Joining::Mark).then_some(below)
 }
 
 /// Whether `c` is an alef: a lam before it makes the lam-alef ligature.
@@ -207,19 +258,44 @@ pub(super) fn points(
     out
 }
 
+/// Whether the letter at `i` of `chars` joins the one after it.
+pub(super) fn joins_next(chars: &[char], i: usize) -> bool {
+    let next = chars[i + 1..]
+        .iter()
+        .map(|&c| joining(c))
+        .find(|&j| j != Joining::Mark);
+    joining(chars[i]) == Joining::Dual && next.is_some_and(|j| j != Joining::None)
+}
+
+/// Whether `chars` hold a letter that joins another.
+pub(super) fn joined(chars: &[char]) -> bool {
+    (0..chars.len()).any(|i| joins_next(chars, i))
+}
+
+/// The first `most` of `points`, the letters of `chars` a kashida follows, in the order the words
+/// take them when there isn't room for all: those after a seen first, then in reading order.
+pub(super) fn first(points: Vec<usize>, chars: &[char], most: usize) -> Vec<usize> {
+    if points.len() <= most {
+        return points;
+    }
+    let (mut out, rest): (Vec<_>, Vec<_>) = points.into_iter().partition(|&i| seen(chars[i]));
+    out.extend(rest);
+    out.truncate(most);
+    out.sort_unstable();
+    out
+}
+
 /// Where `chars` open gaps in a line without word spaces: the indices of the Arabic-script
-/// letters that join no letter after them though one follows in the same word part, in order.
-pub(super) fn gaps(chars: &[char]) -> Vec<usize> {
+/// letters followed in the same word part by one they don't join, in order. `split` says whether
+/// the letter at an index comes apart before letters join (see the module's doc).
+pub(super) fn gaps(chars: &[char], split: &mut dyn FnMut(usize) -> bool) -> Vec<usize> {
     let mut out = Vec::new();
     for (i, &c) in chars.iter().enumerate() {
-        if joining(c) != Joining::Right && c != HAMZA {
+        if joining(c) == Joining::Mark || ends_part(c) {
             continue;
         }
-        let next = chars[i + 1..]
-            .iter()
-            .copied()
-            .find(|&c| joining(c) != Joining::Mark);
-        if next.is_some_and(|n| joining(n) != Joining::None || n == HAMZA) {
+        let next = (i + 1..chars.len()).find(|&n| joining(chars[n]) != Joining::Mark);
+        if next.is_some_and(|n| !ends_part(chars[n]) && (joining(c) != Joining::Dual || split(n))) {
             out.push(i);
         }
     }
@@ -302,5 +378,23 @@ mod tests {
         assert_eq!(lengthened("نیم\u{200c}فاصله"), "نیـم\u{200c}فاصلـه");
         let chars: Vec<char> = "نیم\u{200c}فاصله".chars().collect();
         assert_eq!(points(&chars, false, &mut |_, _| true), [7]);
+    }
+
+    #[test]
+    fn words_with_a_seen_take_their_kashidas_first() {
+        let chars: Vec<char> = "قلم علم سطر".chars().collect();
+        let all = points(&chars, false, &mut |_, _| true);
+        assert_eq!(all, [1, 5, 8]);
+        assert_eq!(first(all.clone(), &chars, 1), [8]);
+        assert_eq!(first(all.clone(), &chars, 2), [1, 8]);
+        assert_eq!(first(all.clone(), &chars, 3), all);
+    }
+
+    #[test]
+    fn gaps_open_before_letters_that_dont_join() {
+        // After the alef; and before the teh when the font takes it apart.
+        let chars: Vec<char> = "اكتب".chars().collect();
+        assert_eq!(gaps(&chars, &mut |_| false), [0]);
+        assert_eq!(gaps(&chars, &mut |i| i == 2), [0, 1]);
     }
 }

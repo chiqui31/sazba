@@ -85,7 +85,8 @@ impl Mojikumi {
 /// A line in a box doesn't end before a character its set forbids at a line's start (closing
 /// brackets, full stops and commas, middle dots, small kana), after one it forbids at a line's
 /// end (opening brackets), or between two ellipses or dashes of the same kind: both composers
-/// break it at an earlier place, pushing the character onto the next line.
+/// break it at an earlier place, pushing the character onto the next line, unless the line may
+/// take it in (see [`KinsokuOrder`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Kinsoku {
     /// None: a line may start or end with any character.
@@ -99,7 +100,7 @@ pub enum Kinsoku {
 
 impl Kinsoku {
     /// The characters a line may not start with, that it may not end with, and that may not be
-    /// split when two are in a row; then the punctuation the set lets Photoshop's burasagari hang
+    /// split when two are in a row; then the punctuation the set lets burasagari hang
     /// past a line's end.
     pub(crate) fn characters(self) -> [&'static str; 4] {
         const HANGING: &str = "、。，．";
@@ -146,12 +147,12 @@ impl Kinsoku {
 /// other orders, the character is pushed onto the next line.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum KinsokuOrder {
-    /// Push In First: the character is pulled back onto the line before it first.
+    /// Push In First: the line before takes the character in when it can.
     #[default]
     PushInFirst,
-    /// Push Out First: the character is pushed onto the next line first.
+    /// Push Out First: the character is pushed onto the next line.
     PushOutFirst,
-    /// Push Out Only: the character is always pushed onto the next line.
+    /// Push Out Only: the character is pushed onto the next line, as under Push Out First.
     PushOutOnly,
 }
 
@@ -581,14 +582,6 @@ pub(super) struct Moved {
 }
 
 impl Moved {
-    /// The spacing as the set gives it.
-    pub(super) const NONE: Moved = Moved {
-        stretch: 0.0,
-        dots: 0.0,
-        shrink: 0.0,
-        end: 0.0,
-    };
-
     /// What a line whose text is `over` pixels longer than its room loses, its rooms adding up to
     /// `rooms` (see [`Aki`]): the rooms around its middle dots first, then those around its other
     /// marks, then the one after its last character; as much as fits in them.

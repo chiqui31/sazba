@@ -5,8 +5,8 @@ use super::reader::Engine;
 use super::{advance, each, lengths, near, noto, one, runs, written};
 use sazba::{
     Alignment, Burasagari, Canvas, CharacterStyle, Direction, Document, Hyphenation,
-    HyphenationPatterns, Kinsoku, KinsokuOrder, Language, Layer, LeadingType, Mojikumi,
-    ParagraphStyle, Text, Warning,
+    HyphenationPatterns, KashidaWidth, Kinsoku, KinsokuOrder, Language, Layer, LeadingType,
+    Mojikumi, ParagraphStyle, Text, Warning,
 };
 
 /// `text` at 20 px in Noto Sans from (20, 100), its paragraphs in `styles`.
@@ -381,6 +381,30 @@ fn roman_hanging_punctuation_is_written_in_engine_data_and_txt2() {
         );
         assert_eq!(engine, [&Engine::Bool(roman_hanging)]);
         assert_eq!(w.model.at("5/0/0/0/0/5/21"), &Engine::Bool(roman_hanging));
+    }
+}
+
+#[test]
+fn the_kashida_width_is_written_in_txt2() {
+    for (kashida_width, value) in [
+        (KashidaWidth::None, 0),
+        (KashidaWidth::Short, 1),
+        (KashidaWidth::Medium, 2),
+        (KashidaWidth::Long, 3),
+        (KashidaWidth::Stylistic, 4),
+    ] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                kashida_width,
+                ..ParagraphStyle::default()
+            }],
+        );
+        assert_eq!(
+            w.model.at("5/0/0/0/0/5/40"),
+            &Engine::Int(value),
+            "{kashida_width:?}"
+        );
     }
 }
 

@@ -7,8 +7,8 @@
 
 use super::engine_data::{Value as E, dict, real, reals};
 use crate::{
-    Alignment, Burasagari, Caps, CharacterStyle, Composer, Direction, Kerning, Kinsoku,
-    KinsokuOrder, Language, LeadingType, Mojikumi, ParagraphStyle, Position,
+    Alignment, Burasagari, Caps, CharacterStyle, Composer, Digits, Direction, KashidaWidth,
+    Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, ParagraphStyle, Position,
 };
 
 /// One property: its EngineData name, its `Txt2` key, and its value.
@@ -205,8 +205,23 @@ pub(super) fn character(
         engine("HindiNumbers", E::Bool(false)),
         engine("Kashida", E::Int(1)),
         engine("DiacriticPos", E::Int(2)),
+        txt2(
+            "70",
+            E::Int(match style.digits {
+                Digits::Default => 0,
+                Digits::LeftToRightArabic => 1,
+                Digits::Hindi => 2,
+                Digits::Farsi => 3,
+                Digits::RightToLeftArabic => 4,
+            }),
+        ),
+        // How far Arabic diacritics are moved: across, then away from the baseline (in 1/1000 em,
+        // Photoshop's own distance, `/88`, off).
+        txt2("72", real(f64::from(style.diacritics.0))),
         // One bit per set, bit 0 for `ss01`.
         txt2("85", E::Int(stylistic_sets)),
+        txt2("87", real(f64::from(style.diacritics.1))),
+        txt2("88", E::Bool(false)),
     ]
 }
 
@@ -299,6 +314,16 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         // 0 left to right, 1 right to left.
         txt2("33", E::Int(i64::from(rtl))),
         txt2("35", E::Int(1)),
+        txt2(
+            "40",
+            E::Int(match style.kashida_width {
+                KashidaWidth::None => 0,
+                KashidaWidth::Short => 1,
+                KashidaWidth::Medium => 2,
+                KashidaWidth::Long => 3,
+                KashidaWidth::Stylistic => 4,
+            }),
+        ),
     ]);
     props
 }

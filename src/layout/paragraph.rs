@@ -27,11 +27,11 @@ const GLYPH_SCALINGS: std::ops::RangeInclusive<f32> = 0.5..=2.0;
 /// but the paragraph's last, which is aligned as the alignment says.
 ///
 /// A justified line lengthens its Arabic-script words first, with kashidas: in each word, one of
-/// its joins drawn longer with the font's tatweel (U+0640), from one tatweel to two, as Photoshop
-/// lengthens them. Each kashida's first tatweel counts when the line's words are fitted, so a
-/// justified Arabic line takes fewer words than a ragged one. A word alone on its line that takes
-/// a kashida opens the gaps after its letters that join no letter after them, or stays short of
-/// the room when it has none; one without a kashida is letter spaced.
+/// its joins drawn longer with the font's tatweel (U+0640), as long as the paragraph's
+/// [`KashidaWidth`] lets it. The line holds room back for them when its words are fitted, so a
+/// justified Arabic line takes fewer words than a ragged one. An Arabic word alone on its line
+/// opens the gaps between its letters that don't join, or stays short of the room when it has
+/// none.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Alignment {
@@ -99,17 +99,34 @@ pub enum Direction {
     RightToLeft,
 }
 
+/// How long the kashidas (tatweels) of a justified line get (the Paragraph panel's kashida width,
+/// among its Middle Eastern features). See [`Alignment`] for the lines that take them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KashidaWidth {
+    /// None: a justified line widens its spaces only.
+    None,
+    /// Short: a tatweel, in as many words as there is room for.
+    Short,
+    /// Medium: one to two tatweels, in every word that takes a kashida.
+    #[default]
+    Medium,
+    /// Long: one to three tatweels, in every word that takes a kashida.
+    Long,
+    /// Stylistic: three tatweels, in as many words as there is room for.
+    Stylistic,
+}
+
 /// What a line's leading is measured from (the Paragraph panel menu's leading options).
 /// Vertical type ignores it: its columns are always a leading apart from right edge to right
 /// edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LeadingType {
-    /// Bottom-to-Bottom: from the line's baseline to the next one's.
+    /// Bottom-to-Bottom: from the line's baseline to the next one's. The leading is the lower
+    /// line's.
     #[default]
     BottomToBottom,
     /// Top-to-Top: from the top of the line's highest em box to the top of the next one's, the
-    /// baseline shift left out. The leading is the upper line's, so a large line pushes the line
-    /// below it down, not itself.
+    /// baseline shift left out. The leading is the upper line's.
     TopToTop,
 }
 
@@ -179,9 +196,10 @@ pub struct ParagraphStyle {
     /// Whether punctuation hangs past the sides of a box's lines (the Paragraph panel menu's
     /// Roman Hanging Punctuation); not by default. Full stops, commas, hyphens and quotation
     /// marks hang whole, colons, semicolons, dashes, ellipses and asterisks half, and the line
-    /// needs no room for what hangs. Point type, vertical type and right-to-left paragraphs
-    /// ignore it.
+    /// needs no room for what hangs. Point type and right-to-left paragraphs ignore it.
     pub roman_hanging: bool,
+    /// How long its justified lines' kashidas get (see [`KashidaWidth`]); medium by default.
+    pub kashida_width: KashidaWidth,
 }
 
 impl Default for ParagraphStyle {
@@ -210,6 +228,7 @@ impl Default for ParagraphStyle {
             composer: Composer::EveryLine,
             leading_type: LeadingType::BottomToBottom,
             roman_hanging: false,
+            kashida_width: KashidaWidth::Medium,
         }
     }
 }

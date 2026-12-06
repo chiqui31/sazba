@@ -17,10 +17,10 @@ pub use effects::{
 };
 pub use font::{Axis, Font, Instance, Metrics, MetricsSource, NamedInstance, OutlineKind};
 pub use layout::{
-    Alignment, Burasagari, Caps, CharacterAlignment, CharacterStyle, Composer, Direction,
+    Alignment, Burasagari, Caps, CharacterAlignment, CharacterStyle, Composer, Digits, Direction,
     FirstBaseline, FirstBaselineMode, Frame, Hyphenation, HyphenationPatterns, JapaneseForms,
-    Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation, ParagraphStyle,
-    Position, Span, ambiguous_return, hard_return, soft_return,
+    KashidaWidth, Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation,
+    ParagraphStyle, Position, Span, ambiguous_return, hard_return, soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer};
 pub use render::{AntiAlias, Image};

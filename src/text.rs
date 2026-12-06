@@ -1227,20 +1227,48 @@ mod tests {
     }
 
     #[test]
-    fn quotation_marks_in_a_row_hang_together_at_a_lines_start_only() {
+    fn two_marks_hang_at_a_lines_start_after_a_quotation_mark_and_one_at_its_end() {
         use crate::Alignment::*;
         let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
-        let quotes = natural("\u{201C}\u{2018}", &style);
+        let start = |text| hung(text, Left, true).glyphs[0].x;
         assert!(near(
-            hung("\u{201C}\u{2018}Hang", Left, true).glyphs[0].x,
-            -quotes
+            start("\u{201C}\u{2018}Hang"),
+            -natural("\u{201C}\u{2018}", &style)
         ));
-        // At its end neither hangs.
-        let (plain, hanging) = (
-            hung("Hang\u{201C}\u{2018}", Right, false),
-            hung("Hang\u{201C}\u{2018}", Right, true),
-        );
-        assert!(near(plain.glyphs[0].x, hanging.glyphs[0].x));
+        assert!(near(start("\u{201D}.Hang"), -natural("\u{201D}.", &style)));
+        assert!(near(start(".\u{201D}Hang"), -natural(".", &style)));
+        // At its end only the last one, which starts at the box's edge.
+        let line = hung("Hang\u{2019}\u{201D}", Right, true);
+        assert!(near(line.glyphs[5].x, 400.0), "{:?}", line.glyphs[5]);
+    }
+
+    #[test]
+    fn a_mark_hangs_with_the_tracking_after_it_at_a_lines_start() {
+        let style = CharacterStyle {
+            tracking: 100,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0)
+        };
+        let ps = crate::ParagraphStyle {
+            roman_hanging: true,
+            ..Default::default()
+        };
+        let (lines, _) = boxed(".Hang", &style, ps, Orientation::Horizontal, (400.0, 200.0));
+        // The letter after it starts at the box's edge.
+        assert!(near(lines[0].glyphs[1].x, 0.0), "{:?}", lines[0].glyphs[1]);
+    }
+
+    #[test]
+    fn marks_hang_past_the_ends_of_a_column() {
+        let style = CharacterStyle {
+            standard_vertical_roman: false,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0)
+        };
+        let ps = crate::ParagraphStyle {
+            roman_hanging: true,
+            ..Default::default()
+        };
+        let (lines, _) = boxed(".Hang", &style, ps, Orientation::Vertical, (200.0, 400.0));
+        assert!(near(lines[0].glyphs[1].y, 0.0), "{:?}", lines[0].glyphs[1]);
     }
 
     #[test]
@@ -2273,17 +2301,17 @@ mod tests {
         use crate::Alignment::*;
         // Two words, a kashida each, 60 pixels of room to spare: each kashida two tatweels
         // long, the word space the rest.
-        let (lines, tatweel, length) = arabic("كتب جميل\u{3}قلم", "كتب جميل", JustifyRight, 60.0);
+        let (lines, tatweel, length) = arabic("علم جميل\u{3}قلم", "علم جميل", JustifyRight, 60.0);
         assert_eq!(tatweels(&lines[0], tatweel), 4);
         assert!(near(lines[0].kashidas, 4.0 * length));
         // Ragged, and on the paragraph's last line, none.
-        let (ragged, _, _) = arabic("كتب جميل\u{3}قلم", "كتب جميل", Right, 60.0);
+        let (ragged, _, _) = arabic("علم جميل\u{3}قلم", "علم جميل", Right, 60.0);
         assert_eq!(tatweels(&ragged[0], tatweel), 0);
         assert_eq!(tatweels(&lines[1], tatweel), 0);
         // 3 pixels to spare past the tatweels it holds back: the kashidas take them, each
         // drawn with a second tatweel that overlaps the first.
         let extra = 2.0 * length + 3.0;
-        let (lines, _, _) = arabic("كتب جميل\u{3}قلم", "كتب جميل", JustifyRight, extra);
+        let (lines, _, _) = arabic("علم جميل\u{3}قلم", "علم جميل", JustifyRight, extra);
         assert!(near(lines[0].kashidas, 2.0 * length + 3.0));
         assert_eq!(tatweels(&lines[0], tatweel), 4);
     }
@@ -2292,10 +2320,10 @@ mod tests {
     fn a_justified_arabic_line_holds_a_tatweel_back_per_word() {
         // Three words with a kashida each and two word spaces, which may shrink by 2 pixels in
         // all: the line holds a tatweel back per word, less those 2 pixels.
-        let text = "كتب جميل قلب\u{3}قلم";
-        let (_, _, length) = arabic(text, "كتب", crate::Alignment::Right, 0.0);
+        let text = "علم جميل قلم\u{3}قلم";
+        let (_, _, length) = arabic(text, "علم", crate::Alignment::Right, 0.0);
         let first = |extra| {
-            let (lines, _, _) = arabic(text, "كتب جميل قلب", crate::Alignment::JustifyRight, extra);
+            let (lines, _, _) = arabic(text, "علم جميل قلم", crate::Alignment::JustifyRight, extra);
             lines.len()
         };
         assert_eq!(first(3.0 * length - 1.0), 2);
@@ -2307,9 +2335,9 @@ mod tests {
         use crate::Alignment::JustifyRight;
         // A kashida and no letter that joins nothing after it: the kashida two tatweels long,
         // the line short of its room.
-        let (lines, tatweel, length) = arabic("كتب\u{3}قلم", "كتب", JustifyRight, 60.0);
+        let (lines, tatweel, length) = arabic("علم\u{3}قلم", "علم", JustifyRight, 60.0);
         assert_eq!(tatweels(&lines[0], tatweel), 2);
-        let (ragged, _, _) = arabic("كتب\u{3}قلم", "كتب", crate::Alignment::Right, 60.0);
+        let (ragged, _, _) = arabic("علم\u{3}قلم", "علم", crate::Alignment::Right, 60.0);
         assert!(near(lines[0].width, ragged[0].width + 2.0 * length));
         // Its alefs open gaps after them, which fill the room.
         let (lines, _, _) = arabic("الكتابة\u{3}قلم", "الكتابة", JustifyRight, 60.0);
@@ -2319,5 +2347,141 @@ mod tests {
             "{}",
             lines[0].width
         );
+    }
+
+    /// The kashidas of "علم جميل" in a justified line wider than it by `tatweels`, under
+    /// `kashida_width`: how many it has, and their length, in tatweels.
+    fn kashidas(kashida_width: crate::KashidaWidth, tatweels: f64) -> (usize, f64) {
+        let instance = Instance::from(&font("NotoSansArabic-Medium.ttf"));
+        let style = CharacterStyle::new(&instance, 20.0);
+        let ps = crate::ParagraphStyle {
+            alignment: crate::Alignment::JustifyRight,
+            direction: crate::Direction::RightToLeft,
+            kashida_width,
+            ..Default::default()
+        };
+        let length = f64::from(instance.tatweel().unwrap().1) * 20.0;
+        let width = natural("علم جميل", &style) + tatweels * length;
+        let room = (width as f32, 200.0);
+        let (lines, _) = boxed(
+            "علم جميل\u{3}قلم",
+            &style,
+            ps,
+            Orientation::Horizontal,
+            room,
+        );
+        assert_eq!(lines.len(), 2, "{kashida_width:?}");
+        (lines[0].kashida_count, lines[0].kashidas / length)
+    }
+
+    #[test]
+    fn kashidas_get_as_long_as_their_width_lets_them() {
+        use crate::KashidaWidth::*;
+        for (width, room, count, length) in [
+            (None, 9.0, 0, 0.0),
+            (Short, 9.0, 2, 2.0),
+            (Medium, 9.0, 2, 4.0),
+            (Long, 9.0, 2, 6.0),
+            (Stylistic, 9.0, 2, 6.0),
+            // Less room: shorter kashidas, or fewer.
+            (Short, 1.5, 1, 1.0),
+            (Medium, 2.5, 2, 2.5),
+            (Long, 4.0, 2, 4.0),
+            (Stylistic, 4.0, 1, 3.0),
+        ] {
+            let (n, long) = kashidas(width, room);
+            assert_eq!(n, count, "{width:?} {room}");
+            assert!((long - length).abs() < 0.01, "{width:?} {room} {long}");
+        }
+    }
+
+    /// `text` in Noto Sans Arabic with `digits` in `language`, in a left-to-right line: its
+    /// characters from left to right, by their glyphs.
+    fn read_across(text: &str, digits: crate::Digits, language: Language) -> String {
+        let f = font("NotoSansArabic-Medium.ttf");
+        let style = CharacterStyle {
+            digits,
+            language,
+            ..CharacterStyle::new(&f, 20.0)
+        };
+        let lines = point_lines(&[Span::new(text, style)], &[], Orientation::Horizontal);
+        let glyph = |c: char| {
+            let style = CharacterStyle::new(&f, 20.0);
+            point_lines(
+                &[Span::new(c.to_string(), style)],
+                &[],
+                Orientation::Horizontal,
+            )[0]
+            .glyphs[0]
+                .id
+        };
+        let known: Vec<(u32, char)> = "0123456789٠١٢٣٤٥٦٧٨٩۴۵۶%٪./٫-+"
+            .chars()
+            .map(|c| (glyph(c), c))
+            .collect();
+        let mut glyphs = lines[0].glyphs.clone();
+        glyphs.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let char_of = |id| {
+            known
+                .iter()
+                .find(|(k, _)| *k == id)
+                .map_or(' ', |(_, c)| *c)
+        };
+        glyphs.iter().map(|g| char_of(g.id)).collect()
+    }
+
+    #[test]
+    fn digits_are_drawn_by_language_or_as_set() {
+        use crate::Digits::*;
+        let read = |digits, language| read_across("1456", digits, language);
+        assert_eq!(read(Default, Language::EnglishUsa), "1456");
+        assert_eq!(read(Default, Language::Arabic), "١٤٥٦");
+        assert_eq!(read(Default, Language::Farsi), "١۴۵۶");
+        assert_eq!(read(Hindi, Language::EnglishUsa), "١٤٥٦");
+        assert_eq!(read(Farsi, Language::Arabic), "١۴۵۶");
+        assert_eq!(read(LeftToRightArabic, Language::Arabic), "1456");
+        assert_eq!(read(RightToLeftArabic, Language::Arabic), "1456");
+    }
+
+    #[test]
+    fn arabic_digits_change_the_signs_beside_them_and_their_order() {
+        use crate::Digits::*;
+        let read = |text, digits| read_across(text, digits, Language::Arabic);
+        assert_eq!(read("50%", Default), "٪٥٠");
+        assert_eq!(read("50%", RightToLeftArabic), "%50");
+        assert_eq!(read("50%", LeftToRightArabic), "50%");
+        assert_eq!(read("3.5", Default), "٣٫٥");
+        // A slash parts two numbers.
+        assert_eq!(read("12/05", Default), "٠٥/١٢");
+        assert_eq!(read("12/05", LeftToRightArabic), "12/05");
+    }
+
+    #[test]
+    fn diacritics_move_right_and_away_from_the_baseline() {
+        // A hah with a fatha above it, then with a kasra below it.
+        let glyphs = |text: &str, diacritics| {
+            let style = CharacterStyle {
+                diacritics,
+                ..CharacterStyle::new(&font("NotoSansArabic-Medium.ttf"), 100.0)
+            };
+            let lines = point_lines(&[Span::new(text, style)], &[], Orientation::Horizontal);
+            lines[0].glyphs.clone()
+        };
+        for (text, down) in [("ح\u{64E}", -20.0), ("ح\u{650}", 20.0)] {
+            let (plain, moved) = (glyphs(text, (0, 0)), glyphs(text, (50, 200)));
+            let by: Vec<(f64, f64)> = (plain.iter().zip(&moved))
+                .map(|(a, b)| (b.x - a.x, b.y - a.y))
+                .collect();
+            assert_eq!(
+                by.iter().filter(|&&by| by == (0.0, 0.0)).count(),
+                1,
+                "{by:?}"
+            );
+            let mark = by.iter().find(|&&by| by != (0.0, 0.0)).unwrap();
+            assert!(
+                (mark.0 - 5.0).abs() < 1e-3 && (mark.1 - down).abs() < 1e-3,
+                "{by:?}"
+            );
+        }
     }
 }

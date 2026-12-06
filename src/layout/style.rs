@@ -7,6 +7,9 @@ use crate::{Error, Instance, Language, Result};
 /// Photoshop's range of type sizes, in points.
 const SIZES: std::ops::RangeInclusive<f32> = 0.01..=1296.0;
 
+/// Photoshop's range of diacritic positions, in 1/1000 em.
+const DIACRITICS: std::ops::RangeInclusive<i32> = -1000..=1000;
+
 /// Photoshop's range of tracking and of manual kerning, in 1/1000 em.
 const TRACKING: std::ops::RangeInclusive<i32> = -1000..=10_000;
 
@@ -233,6 +236,32 @@ pub struct CharacterStyle {
     pub tsume: f32,
     /// Where the text sits across its line when it is smaller than the line's largest.
     pub alignment: CharacterAlignment,
+    /// The digits that 0 to 9 are drawn as (see [`Digits`]); by language by default.
+    pub digits: Digits,
+    /// How far Arabic diacritics are moved from where the font puts them (the Character panel's
+    /// horizontal and vertical diacritic positions), in 1/1000 em: right, and away from the
+    /// baseline (those above a letter up, those below it down); each -1000 to 1000, 0 by default.
+    /// The dots of letters, Hebrew points and Latin accents stay, and so do all marks in vertical
+    /// type.
+    pub diacritics: (i32, i32),
+}
+
+/// The digits that 0 to 9 are drawn as, and how numbers are ordered among right-to-left text (the
+/// Character panel's Digits menu).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Digits {
+    /// By language: Hindi digits in Arabic, Farsi digits in Farsi, 0 to 9 in others.
+    #[default]
+    Default,
+    /// LTR Arabic: 0 to 9, numbers and their signs ordered left to right (`123%`).
+    LeftToRightArabic,
+    /// RTL Arabic: 0 to 9, numbers and their signs ordered right to left in Arabic and Farsi
+    /// (`%123`).
+    RightToLeftArabic,
+    /// Hindi: Arabic-Indic digits (`٠١٢٣٤٥٦٧٨٩`).
+    Hindi,
+    /// Farsi: Persian digits (`۰۱۲۳۴۵۶۷۸۹`).
+    Farsi,
 }
 
 impl CharacterStyle {
@@ -277,6 +306,8 @@ impl CharacterStyle {
             japanese_forms: JapaneseForms::Default,
             tsume: 0.0,
             alignment: CharacterAlignment::Default,
+            digits: Digits::Default,
+            diacritics: (0, 0),
         }
     }
 
@@ -297,6 +328,14 @@ impl CharacterStyle {
         if let Kerning::Manual(k) = self.kerning {
             if !TRACKING.contains(&k) {
                 return bad("kerning", &k, "-1000 to 10000");
+            }
+        }
+        for (what, v) in [
+            ("horizontal diacritic position", self.diacritics.0),
+            ("vertical diacritic position", self.diacritics.1),
+        ] {
+            if !DIACRITICS.contains(&v) {
+                return bad(what, &v, "-1000 to 1000");
             }
         }
         if self.stylistic_sets >> STYLISTIC_SETS.len() != 0 {

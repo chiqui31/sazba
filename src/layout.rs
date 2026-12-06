@@ -9,7 +9,8 @@
 //!   spacing. A new font or new features start a new run.
 //! * **Directions.** Each line is cut where its bidi direction changes (Unicode's algorithm, from
 //!   the paragraph's direction): each part is shaped in its own direction and the parts are put
-//!   in visual order, trailing spaces at the paragraph's end. Columns are left to right.
+//!   in visual order, trailing spaces at the paragraph's end. Columns are left to right. Digits
+//!   are drawn and ordered by their language or as set (`digits.rs`).
 //! * **Characters drawn.** All caps draws capitals; small caps draws the font's small capitals,
 //!   or lowercase letters as capitals at 70 % in a font without them.
 //! * **Sizes.** Superscripts and subscripts are 58.3 % of the size, raised or lowered by a third
@@ -62,6 +63,7 @@
 
 mod breaks;
 mod compose;
+mod digits;
 mod hanging;
 mod hyphen;
 mod japanese;
@@ -79,19 +81,20 @@ pub(crate) use hyphen::Dictionaries;
 pub use hyphen::{Hyphenation, HyphenationPatterns};
 pub use japanese::{Burasagari, CharacterAlignment, Kinsoku, KinsokuOrder, Mojikumi};
 pub use language::Language;
-pub use paragraph::{Alignment, Composer, Direction, LeadingType, ParagraphStyle};
+pub use paragraph::{Alignment, Composer, Direction, KashidaWidth, LeadingType, ParagraphStyle};
 use shape::shape_in;
 pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
     AUTO_LEADING, FAUX_BOLD, FAUX_ITALIC_DEGREES, POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE,
 };
-pub use style::{Caps, CharacterStyle, JapaneseForms, Kerning, Position, Span};
+pub use style::{Caps, CharacterStyle, Digits, JapaneseForms, Kerning, Position, Span};
 pub(crate) use vertical::sideways;
 
 use std::collections::HashMap;
 
 use crate::Result;
 use crate::font::Optical;
+use hanging::Hang;
 use justify::{Fill, Flex};
 use kashida::Lengthen;
 
@@ -143,8 +146,11 @@ pub(crate) struct Line {
     /// lowest font bounding box; in a column, half the widest em left and right of its center.
     pub(crate) top: f64,
     pub(crate) bottom: f64,
-    /// The length of its kashidas, in pixels.
+    /// The length of its kashidas, in pixels, and how many it has.
     pub(crate) kashidas: f64,
+    pub(crate) kashida_count: usize,
+    /// How many gaps it may open between Arabic letters (see `kashida.rs`), in a justified line.
+    pub(crate) gaps: usize,
     /// Its leading: the largest of its characters'.
     pub(crate) leading: f64,
     /// The top of its highest em box above the baseline (negative), its characters' baseline
@@ -186,8 +192,8 @@ pub enum Frame {
 pub struct FirstBaseline {
     /// What sets the distance, from the characters of the first line.
     pub mode: FirstBaselineMode,
-    /// The distance in pixels, whatever the mode, when more than 0: 0 by default, and never
-    /// less.
+    /// When more than 0, the distance itself, in pixels, whatever the mode. 0 by default; it
+    /// can't be negative.
     pub offset: f32,
 }
 
@@ -196,7 +202,7 @@ pub struct FirstBaseline {
 /// out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FirstBaselineMode {
-    /// The top of `d`, faux bold lowering it by half its stroke.
+    /// The top of `d`, with half the stroke faux bold adds.
     #[default]
     Ascent,
     /// The cap height (see [`Metrics::cap_height`](crate::Metrics::cap_height)).
@@ -581,7 +587,7 @@ fn wrap(
     let hangs = |i: usize| ps.kinsoku.hangs(ps.burasagari, chars[i]);
     // A justified paragraph's lines hold their kashidas, one tatweel each.
     let lengthen = match ps.alignment.justified() {
-        true => Lengthen::RESERVED,
+        true => ps.kashida_width.reserved(),
         false => Lengthen::default(),
     };
     let (whole, measures) = set_line(&l.spans, l.end, ps, lengthen, optical, vertical)?;
@@ -834,7 +840,7 @@ impl Setter<'_> {
             text.push('-');
         }
         let mut reserved = match justify {
-            true => Lengthen::RESERVED,
+            true => ps.kashida_width.reserved(),
             false => Lengthen::default(),
         };
         // The whole line when it is the last and fits as it is, else the line set again: in a
@@ -904,16 +910,16 @@ impl Setter<'_> {
         }
         let squeeze = every_line && extent.1 - extent.0 > room + FIT_SLACK;
         if (justify || squeeze || hang.is_some()) && !unspread {
-            // Set with the kashidas it draws, a tatweel per word. The slack goes to them first,
-            // up to their longest, then to the word spaces; in a line without word spaces whose
-            // words take kashidas, to the gaps after letters that join no letter after them, or
-            // nowhere. A line that shrinks shrinks its spacings.
+            // Set with its kashidas, one per word. The slack goes to them first, up to their
+            // longest, then to the word spaces; in an Arabic line without word spaces, to the
+            // gaps between letters that don't join, or nowhere. A line that shrinks shrinks its
+            // spacings.
             let mut lengthen = reserved;
             let mut stretch = 0.0;
             if justify {
                 lengthen = Lengthen {
                     aki: reserved.aki,
-                    ..Lengthen::DRAWN
+                    ..ps.kashida_width.drawn()
                 };
                 let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
                 (line, extent, flex) = (
@@ -924,8 +930,23 @@ impl Setter<'_> {
                 stretch = line_rooms(&measures, &text).stretch;
             }
             let mut slack = room - (extent.1 - extent.0);
-            if line.kashidas > 0.0 && slack > 0.0 {
-                let extra = slack.min(line.kashidas * (kashida::MOST_TATWEELS - 1.0));
+            // Kashidas that don't all fit whole: as many as do, with what the line may shrink.
+            let count = line.kashida_count;
+            if justify && ps.kashida_width.whole() && count > 0 {
+                let each = line.kashidas / count as f64;
+                let fitting = (slack + line.kashidas + flex.shrink(ps) + FIT_SLACK) / each;
+                if fitting < count as f64 {
+                    lengthen.most = fitting.max(0.0) as usize;
+                    let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                    (line, extent, flex) = (
+                        set,
+                        content(&measures, &text, hyphenated, self.scale),
+                        text_flex(&measures, &text),
+                    );
+                    slack = room - (extent.1 - extent.0);
+                }
+            } else if line.kashidas > 0.0 && slack > 0.0 {
+                let extra = slack.min(line.kashidas * (ps.kashida_width.most() - 1.0));
                 lengthen.tatweels += extra / line.kashidas;
                 slack -= extra;
             }
@@ -940,8 +961,8 @@ impl Setter<'_> {
                 );
                 slack = room - (extent.1 - extent.0);
             }
-            if line.kashidas > 0.0 && !flex.has_spaces() && slack >= 0.0 {
-                let gaps = kashida::gaps(&text).len();
+            if justify && kashida::joined(&text) && !flex.has_spaces() && slack >= 0.0 {
+                let gaps = line.gaps;
                 if gaps > 0 && slack > 0.0 {
                     lengthen.gaps = slack / gaps as f64;
                 }
@@ -1104,9 +1125,9 @@ fn content(measures: &[Measure], chars: &[char], hyphenated: bool, scale: f64) -
     // Less the marks that hang past its ends (see `hanging.rs`), but not a hyphen the line was
     // broken with. Set at a scale, the first mark hangs by its width at 100 %, and the rest of the
     // line moves with it.
-    let start = first.hang.0;
-    let end = if hyphenated { 0.0 } else { last.hang.1 };
-    let moved = start / scale - start;
+    let Hang { start, more, .. } = first.hang;
+    let end = if hyphenated { 0.0 } else { last.hang.end };
+    let moved = (start + more) / scale - start;
     (lo + start + moved, hi - end + moved)
 }
 
@@ -1121,8 +1142,8 @@ fn text_flex(measures: &[Measure], chars: &[char]) -> Flex {
 }
 
 /// Whether a line that ends with characters `a` and `b` takes `b` in: its paragraph's kinsoku set
-/// forbids a line to end between them, and its order pushes in first.
-/// Such a line may lose the room its mojikumi set gives (see [`japanese::Aki`]).
+/// forbids a line to end between them, and its order pushes in first. Such a line may lose
+/// the room its mojikumi set gives (see [`japanese::Aki`]).
 fn pushes_in(ps: &ParagraphStyle, a: char, b: char) -> bool {
     ps.kinsoku_order == KinsokuOrder::PushInFirst && ps.kinsoku.forbids(a, b)
 }
@@ -1220,10 +1241,10 @@ struct Measure {
     /// around it.
     start: f64,
     width: f64,
-    /// The space after it: tracking, letter spacing and `kern`, the kerning of the pair it
-    /// starts.
+    /// The space after it: letter spacing and `spacing`, its tracking and the manual or optical
+    /// kerning of the pair it starts.
     after: f64,
-    kern: f64,
+    spacing: f64,
     /// What it is, and its advances: what word spacing (a space's) or glyph scaling (another
     /// character's) widens.
     kind: Kind,
@@ -1235,9 +1256,9 @@ struct Measure {
     edges: (f64, f64),
     /// How the space its mojikumi set puts around it may change (see [`japanese::Aki`]).
     aki: japanese::Aki,
-    /// How far a box's line hangs past its start when it starts there, and past its end when it
-    /// ends there, under Roman hanging punctuation (see `hanging.rs`): also in `edges`.
-    hang: (f64, f64),
+    /// How far a box's line hangs past its sides when it starts or ends there, under Roman
+    /// hanging punctuation: also in `edges`.
+    hang: Hang,
 }
 
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
@@ -1263,7 +1284,7 @@ fn set_line(
     let (chars, span_of): (Vec<char>, Vec<usize>) = typed.into_iter().unzip();
     // Whether the font draws the letter at `b` of word part `part` as it is after a tatweel: the
     // same glyphs, or none of its own (in a ligature).
-    let mut same = |part: std::ops::Range<usize>, b: usize| {
+    let same = |part: std::ops::Range<usize>, b: usize| {
         let style = &spans[span_of[b]].style;
         let features = style.features();
         let text: String = chars[part.clone()].iter().collect();
@@ -1281,16 +1302,41 @@ fn set_line(
             _ => false,
         }
     };
+    // Whether the font takes the letter at `i`, joined to the one before it, apart before letters
+    // take their joined forms.
+    let mut split = |i: usize| {
+        let style = &spans[span_of[i]].style;
+        let features = style.features();
+        let mut unjoined = features.clone();
+        unjoined.extend(["isol", "init", "medi", "fina"].map(|tag| (tag, 0)));
+        let apart = |text: &str, at: usize, features: &[(&str, u32)]| {
+            shape(&style.font, text, features, style.language)
+                .is_ok_and(|g| g.iter().filter(|g| g.cluster == at).count() > 1)
+        };
+        let after = if kashida::joins_next(&chars, i) {
+            "\u{640}"
+        } else {
+            ""
+        };
+        let joined = format!("\u{640}{}{after}", chars[i]);
+        apart(&chars[i].to_string(), 0, &unjoined)
+            && apart(&joined, '\u{640}'.len_utf8(), &features)
+    };
     // The letters a kashida follows, and those a gap opens after, by index.
     let points = match lengthen.tatweels > 0.0 {
-        true => kashida::points(&chars, lengthen.parts, &mut same),
+        true => {
+            let mut takes = |part, b| !split(b) && same(part, b);
+            let points = kashida::points(&chars, lengthen.parts, &mut takes);
+            kashida::first(points, &chars, lengthen.most)
+        }
         false => Vec::new(),
     };
-    let gaps = match lengthen.gaps > 0.0 {
-        true => kashida::gaps(&chars),
+    let mut words = chars.split(|&c| breaks::breaking_space(c));
+    let gaps = match words.nth(1).is_none_or(<[char]>::is_empty) && words.all(<[char]>::is_empty) {
+        true => kashida::gaps(&chars, &mut split),
         false => Vec::new(),
     };
-    let mut kashidas = 0.0;
+    let (mut kashidas, mut kashida_count) = (0.0, 0);
     let spacing = japanese::spacing(spans, &clusters, ps.mojikumi, vertical);
     let edges = japanese::edges(spans, &clusters, ps.mojikumi, &spacing);
     let last_content = clusters.iter().rposition(|c| c.kind == Kind::Other);
@@ -1335,13 +1381,13 @@ fn set_line(
                 start,
                 width: pen - start,
                 after: 0.0,
-                kern: 0.0,
+                spacing: 0.0,
                 kind: Kind::Other,
                 advance: 0.0,
                 unit: 0.0,
                 edges: (0.0, 0.0),
                 aki: japanese::Aki::default(),
-                hang: (0.0, 0.0),
+                hang: Hang::default(),
             });
             continue;
         }
@@ -1379,6 +1425,7 @@ fn set_line(
                 }
                 pen += length;
                 kashidas += length;
+                kashida_count += 1;
             }
         }
         if gaps.binary_search(&c.index).is_ok() {
@@ -1462,7 +1509,7 @@ fn set_line(
             start: before,
             width,
             after,
-            kern,
+            spacing: tracking + kern,
             kind: if upright { Kind::Other } else { c.kind },
             advance: if upright { 0.0 } else { advance },
             unit,
@@ -1474,18 +1521,18 @@ fn set_line(
                 lead: space.dot.0 * c.size * along,
                 end: space.end * c.size * along,
             },
-            hang: (0.0, 0.0),
+            hang: Hang::default(),
         });
         let r = &mut reach[c.span];
         *r = Some(r.map_or((start, pen), |(a, b)| (a.min(start), b.max(pen))));
     }
     measures.sort_by_key(|m| m.index);
-    if ps.roman_hanging && !vertical && ps.direction == Direction::LeftToRight {
+    if ps.roman_hanging && (vertical || ps.direction == Direction::LeftToRight) {
         let text: Vec<char> = spans.iter().flat_map(|s| s.text.chars()).collect();
         let hangs = hanging::hangs(&measures, &text);
         for (m, hang) in measures.iter_mut().zip(hangs) {
             m.hang = hang;
-            m.edges = (m.edges.0 + hang.0, m.edges.1 + hang.1);
+            m.edges = (m.edges.0 + hang.start, m.edges.1 + hang.end);
         }
     }
     let width = pen - last_after;
@@ -1528,6 +1575,8 @@ fn set_line(
         top: if top.is_finite() { top } else { 0.0 },
         bottom: if bottom.is_finite() { bottom } else { 0.0 },
         kashidas,
+        kashida_count,
+        gaps: gaps.len(),
         leading: 0.0,
         em_top: 0.0,
     };
@@ -1635,9 +1684,18 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
     // The characters drawn, and where each span starts in them.
     let mut starts = Vec::with_capacity(spans.len());
     let mut text = String::new();
+    // The characters typed, then drawn, and those that stand for them in the bidi algorithm.
+    let typed: Vec<(char, &CharacterStyle)> = (spans.iter())
+        .flat_map(|s| s.text.chars().map(|c| (c, &s.style)))
+        .collect();
+    let mut drawn = digits::drawn(&typed).into_iter();
+    let mut ordered = String::new();
     for span in spans {
         starts.push(text.len());
-        text.extend(span.text.chars().map(|c| span.style.drawn(c).0));
+        for (_, (shown, stands)) in span.text.chars().zip(&mut drawn) {
+            text.push(span.style.drawn(shown).0);
+            ordered.push(stands);
+        }
     }
     let start_of = |i: usize| starts.get(i).copied().unwrap_or(text.len());
     // Each character's index, by its offset in the text.
@@ -1722,7 +1780,13 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
         }
     } else {
         let mut piece = 0;
-        for (level_run, rtl) in visual_runs(&text, right_to_left) {
+        let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+        let offset_of = |at: usize| {
+            let k = ordered[..at].chars().count();
+            offsets.get(k).copied().unwrap_or(text.len())
+        };
+        for (level_run, rtl) in visual_runs(&ordered, right_to_left) {
+            let level_run = offset_of(level_run.start)..offset_of(level_run.end);
             // The runs' parts in this level run, in logical order, then in visual order.
             let mut parts: Vec<(usize, std::ops::Range<usize>)> = runs
                 .iter()
@@ -1740,14 +1804,45 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
                 let (range, features) = &runs[k];
                 let style = &spans[range.start].style;
                 let flow = shape::Flow::Across { right_to_left: rtl };
-                for mut g in shape_in(
+                let part_text = &text[part.clone()];
+                let fixed = fixed_in(part.start, part.end);
+                let mut glyphs = shape_in(
                     &style.font,
-                    &text[part.clone()],
+                    part_text,
                     features,
                     style.language,
                     flow,
-                    &fixed_in(part.start, part.end),
-                )? {
+                    &fixed,
+                )?;
+                // Arabic diacritics, moved as their spans say.
+                if spans[range.clone()]
+                    .iter()
+                    .any(|s| s.style.diacritics != (0, 0))
+                {
+                    let characters = shape::drawn_characters(
+                        &style.font,
+                        part_text,
+                        features,
+                        style.language,
+                        flow,
+                        &fixed,
+                    )?;
+                    for (g, &at) in glyphs.iter_mut().zip(&characters) {
+                        // A ligature's marks come with its letters: they have no advance.
+                        let end = characters.iter().filter(|&&c| c > at).min();
+                        let mut drawn = part_text[at..end.copied().unwrap_or(part_text.len())]
+                            .chars()
+                            .take(if g.advance == 0.0 { usize::MAX } else { 1 });
+                        let below = drawn.find_map(kashida::mark);
+                        let moved = typed.get(index_of[part.start + at]);
+                        if let (Some(below), Some((_, style))) = (below, moved) {
+                            let (right, away) = style.diacritics;
+                            g.x_offset += right as f32 / 1000.0;
+                            g.y_offset += away as f32 / if below { -1000.0 } else { 1000.0 };
+                        }
+                    }
+                }
+                for mut g in glyphs {
                     g.cluster += part.start;
                     shaped.push((piece, (g, None)));
                 }
@@ -1771,11 +1866,9 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
             .find(|&i| starts[i] <= g.cluster && !spans[i].text.is_empty())
             .unwrap_or(0);
         let span = &spans[index];
-        let typed = g
-            .cluster
-            .checked_sub(starts[index])
-            .and_then(|at| span.text.get(at..))
-            .and_then(|t| t.chars().next());
+        let typed = (index_of.get(g.cluster))
+            .and_then(|&k| typed.get(k))
+            .map(|&(c, _)| c);
         let scale = typed.map_or(1.0, |c| span.style.drawn(c).1);
         let (size, shift) = span.style.placed_size();
         let kind = match typed {

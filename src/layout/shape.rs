@@ -112,6 +112,34 @@ pub(crate) fn shape_in<S: AsRef<str>>(
     flow: Flow,
     fixed: &[std::ops::Range<usize>],
 ) -> Result<Vec<Glyph>> {
+    shape_by(instance, text, features, language, flow, fixed, false)
+}
+
+/// The byte offset in `text` of the character each glyph draws, a mark's its own, the glyphs as
+/// [`shape_in`] gives them.
+pub(crate) fn drawn_characters<S: AsRef<str>>(
+    instance: &Instance,
+    text: &str,
+    features: &[(S, u32)],
+    language: Language,
+    flow: Flow,
+    fixed: &[std::ops::Range<usize>],
+) -> Result<Vec<usize>> {
+    let glyphs = shape_by(instance, text, features, language, flow, fixed, true)?;
+    Ok(glyphs.into_iter().map(|g| g.cluster).collect())
+}
+
+/// Shapes `text` as [`shape_in`] does, each glyph's cluster the character it draws with
+/// `by_character`, else the letter its marks are placed on.
+fn shape_by<S: AsRef<str>>(
+    instance: &Instance,
+    text: &str,
+    features: &[(S, u32)],
+    language: Language,
+    flow: Flow,
+    fixed: &[std::ops::Range<usize>],
+    by_character: bool,
+) -> Result<Vec<Glyph>> {
     let down = flow == Flow::Down;
     let mut features: Vec<harfrust::Feature> = features
         .iter()
@@ -135,6 +163,9 @@ pub(crate) fn shape_in<S: AsRef<str>>(
     }
     let mut buffer = harfrust::Buffer::new();
     buffer.push_str(text);
+    if by_character {
+        buffer.set_cluster_level(harfrust::ClusterLevel::MonotoneCharacters);
+    }
     buffer.set_language(language.tag().parse().ok());
     match flow {
         Flow::Guessed => {}
