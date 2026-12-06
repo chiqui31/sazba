@@ -22,7 +22,7 @@ use super::props::{character, paragraph, txt2_dict};
 use super::runs::{manual_kerns, paragraph_runs, style_runs, written_text};
 use crate::layout::paragraph_style;
 use crate::text::Text;
-use crate::{Frame, Orientation, Result};
+use crate::{FirstBaseline, FirstBaselineMode, Frame, Orientation, Result};
 
 /// The `Txt2` version written: Photoshop 2026's.
 const VERSION: i64 = 14;
@@ -84,13 +84,30 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
         .collect();
     // A frame: a point's has no path; a box's is marked `/0` 1, and its path is the box from
     // (0, 0). Then the orientation (`/1` 2 for vertical type, absent for horizontal), the path
-    // range and the path data: -1 for a point, -2 for a box.
+    // range, a box's first baseline unless it is the default (`/10`: the mode, 1 Ascent, 2 Cap
+    // Height, 3 Leading, 4 x Height, and the offset) and the path data: -1 for a point, -2 for a
+    // box.
     let frame = |t: &Text| {
         let mut out = Vec::new();
         let mut data = Vec::new();
+        let mut first = None;
         let kind = match t.frame {
             Frame::Point => -1,
-            Frame::Box { width, height } => {
+            Frame::Box {
+                width,
+                height,
+                first_baseline,
+            } => {
+                if first_baseline != FirstBaseline::default() {
+                    let mode = match first_baseline.mode {
+                        FirstBaselineMode::Ascent => 1,
+                        FirstBaselineMode::CapHeight => 2,
+                        FirstBaselineMode::Leading => 3,
+                        FirstBaselineMode::XHeight => 4,
+                    };
+                    let offset = real(f64::from(first_baseline.offset));
+                    first = Some(dict([("0", E::Int(mode)), ("1", offset)]));
+                }
                 let (w, h) = (f64::from(width), f64::from(height));
                 out.push((
                     "1",
@@ -107,6 +124,7 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
             data.push(("1", E::Int(2)));
         }
         data.push(("6", reals(&[f64::from(kind), f64::from(kind)])));
+        data.extend(first.map(|first| ("10", first)));
         data.push((
             "11",
             dict([

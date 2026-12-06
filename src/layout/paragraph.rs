@@ -176,6 +176,12 @@ pub struct ParagraphStyle {
     /// What its lines' leading is measured from (see [`LeadingType`]); bottom to bottom by
     /// default.
     pub leading_type: LeadingType,
+    /// Whether punctuation hangs past the sides of a box's lines (the Paragraph panel menu's
+    /// Roman Hanging Punctuation); not by default. Full stops, commas, hyphens and quotation
+    /// marks hang whole, colons, semicolons, dashes, ellipses and asterisks half, and the line
+    /// needs no room for what hangs. Point type, vertical type and right-to-left paragraphs
+    /// ignore it.
+    pub roman_hanging: bool,
 }
 
 impl Default for ParagraphStyle {
@@ -203,6 +209,7 @@ impl Default for ParagraphStyle {
             hyphenation: Hyphenation::default(),
             composer: Composer::EveryLine,
             leading_type: LeadingType::BottomToBottom,
+            roman_hanging: false,
         }
     }
 }

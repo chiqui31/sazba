@@ -30,18 +30,20 @@
 //!   heightens glyphs from the baseline, and the baseline shift moves a span up. Character
 //!   alignment moves a smaller span across the line (see [`CharacterAlignment`]).
 //! * **Lines.** Text is cut into lines at every return (`breaks.rs`), and in a box where a line
-//!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box the top of
-//!   `d` below its top (see [`first_baseline`]); each next one is lower by its line's leading,
-//!   the largest of its characters' (see [`CharacterStyle::leading`]). Top-to-top leading
-//!   measures the previous line's leading from its highest em box's top to this line's instead
-//!   (see [`LeadingType`]); columns are always the previous column's leading apart, from right
-//!   edge to right edge. A paragraph's first line is also lower by the space after the previous
-//!   paragraph and the space before its own. An empty line takes the leading of the return that
-//!   ends it. In a box, lines below it are hidden.
+//!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box a measure
+//!   of the first line below its top (see [`FirstBaseline`]); each next one is lower by its
+//!   line's leading, the largest of its characters' (see [`CharacterStyle::leading`]).
+//!   Top-to-top leading measures the previous line's leading from its highest em box's top to
+//!   this line's instead (see [`LeadingType`]); columns are always the previous column's leading
+//!   apart, from right edge to right edge. A paragraph's first line is also lower by the space
+//!   after the previous paragraph and the space before its own. An empty line takes the leading
+//!   of the return that ends it. In a box, lines below it are hidden.
 //! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
 //!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
 //! * **Justification.** In a box, a justified line is set again at the spacing that fills it
 //!   (`justify.rs`).
+//! * **Hanging punctuation.** Under Roman hanging punctuation, the marks at the ends of a box's
+//!   lines hang past its sides, needing no room there (`hanging.rs`).
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
 //!   [`Alignment`]); in a column, left is top and right is bottom.
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
@@ -60,6 +62,7 @@
 
 mod breaks;
 mod compose;
+mod hanging;
 mod hyphen;
 mod japanese;
 mod justify;
@@ -170,7 +173,38 @@ pub enum Frame {
         width: f32,
         /// The box's height, in pixels: more than 0.
         height: f32,
+        /// Where its first line goes (see [`FirstBaseline`]).
+        first_baseline: FirstBaseline,
     },
+}
+
+/// Where a box's first baseline goes, below its top (the text frame's First Baseline setting).
+///
+/// In vertical type the first column's center goes that far inside the box's right edge, less
+/// half the largest cap height, or under [`FirstBaselineMode::Leading`] half the largest size.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FirstBaseline {
+    /// What sets the distance, from the characters of the first line.
+    pub mode: FirstBaselineMode,
+    /// The distance in pixels, whatever the mode, when more than 0: 0 by default, and never
+    /// less.
+    pub offset: f32,
+}
+
+/// What sets a box's first baseline (see [`FirstBaseline`]): a measure of the first line's
+/// characters, the largest of them, each at its size, its baseline shift and vertical scale left
+/// out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FirstBaselineMode {
+    /// The top of `d`, faux bold lowering it by half its stroke.
+    #[default]
+    Ascent,
+    /// The cap height (see [`Metrics::cap_height`](crate::Metrics::cap_height)).
+    CapHeight,
+    /// The line's leading.
+    Leading,
+    /// The x height (see [`Metrics::x_height`](crate::Metrics::x_height)).
+    XHeight,
 }
 
 /// How far past a box's edge a baseline (a column's edge, in vertical type) may be and its line
@@ -214,7 +248,7 @@ pub(crate) fn set_lines(
     // A box's length along the lines, and across them.
     let room = match frame {
         Frame::Point => None,
-        Frame::Box { width, height } => {
+        Frame::Box { width, height, .. } => {
             let (width, height) = (f64::from(width), f64::from(height));
             Some(if vertical {
                 (height, width)
@@ -263,7 +297,11 @@ pub(crate) fn set_lines(
                 }
             };
             let above = (lines.last(), space_after);
-            let (placed, hidden) = place(pieces, &l, &ps, room, vertical, above);
+            let first = match frame {
+                Frame::Box { first_baseline, .. } => first_baseline,
+                Frame::Point => FirstBaseline::default(),
+            };
+            let (placed, hidden) = place(pieces, &l, &ps, (room, first), vertical, above);
             let shown = placed.len();
             let again = hidden
                 && shown > 0
@@ -306,7 +344,7 @@ fn place(
     pieces: Vec<Wrapped>,
     l: &breaks::LineSpans,
     ps: &ParagraphStyle,
-    room: Option<(f64, f64)>,
+    (room, first_baseline): (Option<(f64, f64)>, FirstBaseline),
     vertical: bool,
     (above, space_after): (Option<&Line>, f32),
 ) -> (Vec<Line>, bool) {
@@ -356,13 +394,13 @@ fn place(
                 }
             }
             (None, None) => 0.0,
-            // The first column's center: the first baseline's offset less half the cap
-            // height inside the box's right edge.
+            // The first column's center: the first baseline's offset less half the cap height
+            // or the size inside the box's right edge.
             (None, Some((_, across))) if vertical => {
-                let (offset, cap) = first_baseline(&sized);
-                offset - cap / 2.0 - across
+                let (offset, half) = first_offset(&sized, ps, first_baseline);
+                offset - half - across
             }
-            (None, Some(_)) => first_baseline(&sized).0,
+            (None, Some(_)) => first_offset(&sized, ps, first_baseline).0,
         };
         if let Some((_, across)) = room {
             let hidden = if vertical {
@@ -434,26 +472,43 @@ fn place(
     (out, false)
 }
 
-/// A box's first baseline below its top, in the default "Ascent" mode, for a first line of
-/// `spans`: the highest top of `d` among them, at its size and baseline shift (the vertical scale
-/// left out), faux bold lowering it by half its stroke. Also the largest cap height, which
-/// places the first column in vertical type.
-fn first_baseline(spans: &[&Span]) -> (f64, f64) {
-    let (mut offset, mut cap) = (0.0_f64, 0.0_f64);
+/// A box's first baseline below its top for a first line of `spans` in paragraph style `ps`, as
+/// `first` says (see [`FirstBaseline`]). Also how far that baseline is right of the first
+/// column's center in vertical type: half the largest cap height, or under Leading half the
+/// largest size.
+fn first_offset(spans: &[&Span], ps: &ParagraphStyle, first: FirstBaseline) -> (f64, f64) {
+    let (mut offset, mut cap, mut em) = (0.0_f64, 0.0_f64, 0.0_f64);
     for s in spans {
         let st = &s.style;
         let m = st.font.metrics();
-        let (size, shift) = st.placed_size();
-        let (size, shift) = (f64::from(size), f64::from(shift));
-        let bold = if st.faux_bold {
-            f64::from(FAUX_BOLD) / 2.0 * size
-        } else {
-            0.0
+        let size = f64::from(st.placed_size().0);
+        let measure = match first.mode {
+            FirstBaselineMode::Ascent => {
+                let bold = if st.faux_bold {
+                    f64::from(FAUX_BOLD) / 2.0 * size
+                } else {
+                    0.0
+                };
+                f64::from(m.d_height) * size + bold
+            }
+            FirstBaselineMode::CapHeight => f64::from(m.cap_height) * size,
+            FirstBaselineMode::Leading => {
+                f64::from(st.leading.unwrap_or(ps.auto_leading * st.size))
+            }
+            FirstBaselineMode::XHeight => f64::from(m.x_height) * size,
         };
-        offset = offset.max(f64::from(m.d_height) * size + shift.max(0.0) + bold);
+        offset = offset.max(measure);
         cap = cap.max(f64::from(m.cap_height) * size);
+        em = em.max(size);
     }
-    (offset, cap)
+    if first.offset > 0.0 {
+        offset = f64::from(first.offset);
+    }
+    let half = match first.mode {
+        FirstBaselineMode::Leading => em / 2.0,
+        _ => cap / 2.0,
+    };
+    (offset, half)
 }
 
 /// A line as wrapped in a box: set, with its spans (see [`breaks::LineSpans`]), whether it
@@ -539,7 +594,13 @@ fn wrap(
         span_of: &span_of,
         whole: Some(whole),
         end_justified: ps.alignment == Alignment::JustifyAll || !l.last,
+        scale: 1.0,
     };
+    // An empty line, as either composer sets it.
+    if chars.is_empty() {
+        let line = setter.set(0, 0, false, true, optical)?;
+        return Ok((line.into_iter().collect(), false));
+    }
     if ps.composer == Composer::EveryLine {
         let hyphenation = (dictionaries, &mut *unhyphenated);
         let lines = (&measures[..], most_lines);
@@ -558,6 +619,7 @@ fn wrap(
                 scaled_setter = Setter {
                     ps: &scaled,
                     whole: None,
+                    scale: composed.scale,
                     ..setter
                 };
                 &mut scaled_setter
@@ -730,6 +792,9 @@ struct Setter<'a> {
     span_of: &'a [usize],
     whole: Option<Line>,
     end_justified: bool,
+    /// The scale the every-line composer sets the paragraph at (see `compose.rs`): its hanging
+    /// marks hang by their width at 100 %.
+    scale: f64,
 }
 
 impl Setter<'_> {
@@ -781,6 +846,7 @@ impl Setter<'_> {
                 if start == 0
                     && !wrapped
                     && !ps.alignment.justified()
+                    && !ps.roman_hanging
                     && line.width <= room + FIT_SLACK =>
             {
                 let width = line.width;
@@ -794,8 +860,8 @@ impl Setter<'_> {
             }
             _ => {
                 let (line, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
-                let extent = if wrapped || justify {
-                    content(&measures, &text)
+                let extent = if wrapped || justify || ps.roman_hanging {
+                    content(&measures, &text, hyphenated, self.scale)
                 } else {
                     (0.0, line.width)
                 };
@@ -818,7 +884,11 @@ impl Setter<'_> {
         if pushed && over > FIT_SLACK {
             reserved.aki = japanese::Moved::shrunk(over, rooms);
             let (set, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
-            (line, extent, flex) = (set, content(&measures, &text), text_flex(&measures, &text));
+            (line, extent, flex) = (
+                set,
+                content(&measures, &text, hyphenated, self.scale),
+                text_flex(&measures, &text),
+            );
         }
         // A hanging mark takes the room past the line's edge. The line is spread to fill its room
         // without it, but a justified line under Regular burasagari stays as it is.
@@ -846,8 +916,11 @@ impl Setter<'_> {
                     ..Lengthen::DRAWN
                 };
                 let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
-                (line, extent, flex) =
-                    (set, content(&measures, &text), text_flex(&measures, &text));
+                (line, extent, flex) = (
+                    set,
+                    content(&measures, &text, hyphenated, self.scale),
+                    text_flex(&measures, &text),
+                );
                 stretch = line_rooms(&measures, &text).stretch;
             }
             let mut slack = room - (extent.1 - extent.0);
@@ -860,8 +933,11 @@ impl Setter<'_> {
             if justify && !pushed && slack > FIT_SLACK && stretch > 0.0 {
                 lengthen.aki.stretch = (slack / stretch).min(1.0);
                 let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
-                (line, extent, flex) =
-                    (set, content(&measures, &text), text_flex(&measures, &text));
+                (line, extent, flex) = (
+                    set,
+                    content(&measures, &text, hyphenated, self.scale),
+                    text_flex(&measures, &text),
+                );
                 slack = room - (extent.1 - extent.0);
             }
             if line.kashidas > 0.0 && !flex.has_spaces() && slack >= 0.0 {
@@ -870,14 +946,14 @@ impl Setter<'_> {
                     lengthen.gaps = slack / gaps as f64;
                 }
                 let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
-                (line, extent) = (set, content(&measures, &text));
+                (line, extent) = (set, content(&measures, &text, hyphenated, self.scale));
             } else {
                 let mut fill = Fill::new(flex, slack, ps);
                 for _ in 0..2 {
                     let style = fill.style(ps);
                     let (set, measures) =
                         set_line(&spans, l.end, &style, lengthen, optical, vertical)?;
-                    (line, extent) = (set, content(&measures, &text));
+                    (line, extent) = (set, content(&measures, &text, hyphenated, self.scale));
                     let rest = room - (extent.1 - extent.0);
                     if rest.abs() < 0.01 {
                         break;
@@ -1009,18 +1085,29 @@ fn mostly_cjk(chars: &[char]) -> bool {
 }
 
 /// Where the text of a wrapped line starts and ends along it, without the breaking spaces it
-/// ends on: `measures` are its characters' (`chars`).
-fn content(measures: &[Measure], chars: &[char]) -> (f64, f64) {
+/// ends on: `measures` are its characters' (`chars`), the last a hyphen the line was broken with
+/// when `hyphenated`, set at `scale` (its marks hang by their width at 100 %).
+fn content(measures: &[Measure], chars: &[char], hyphenated: bool, scale: f64) -> (f64, f64) {
     let trailing = chars
         .iter()
         .rposition(|&c| !breaks::breaking_space(c))
         .map_or(0, |i| i + 1);
+    let kept = || measures.iter().filter(|m| m.index < trailing);
+    let (Some(first), Some(last)) = (kept().next(), kept().next_back()) else {
+        return (0.0, 0.0);
+    };
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for m in measures.iter().filter(|m| m.index < trailing) {
+    for m in kept() {
         lo = lo.min(m.start);
         hi = hi.max(m.start + m.width);
     }
-    if lo.is_finite() { (lo, hi) } else { (0.0, 0.0) }
+    // Less the marks that hang past its ends (see `hanging.rs`), but not a hyphen the line was
+    // broken with. Set at a scale, the first mark hangs by its width at 100 %, and the rest of the
+    // line moves with it.
+    let start = first.hang.0;
+    let end = if hyphenated { 0.0 } else { last.hang.1 };
+    let moved = start / scale - start;
+    (lo + start + moved, hi - end + moved)
 }
 
 /// The flex of a line's text (`chars`, its characters as `measures` measure them), without the
@@ -1133,8 +1220,10 @@ struct Measure {
     /// around it.
     start: f64,
     width: f64,
-    /// The space after it: tracking, letter spacing and the kerning of the pair it starts.
+    /// The space after it: tracking, letter spacing and `kern`, the kerning of the pair it
+    /// starts.
     after: f64,
+    kern: f64,
     /// What it is, and its advances: what word spacing (a space's) or glyph scaling (another
     /// character's) widens.
     kind: Kind,
@@ -1146,6 +1235,9 @@ struct Measure {
     edges: (f64, f64),
     /// How the space its mojikumi set puts around it may change (see [`japanese::Aki`]).
     aki: japanese::Aki,
+    /// How far a box's line hangs past its start when it starts there, and past its end when it
+    /// ends there, under Roman hanging punctuation (see `hanging.rs`): also in `edges`.
+    hang: (f64, f64),
 }
 
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
@@ -1243,11 +1335,13 @@ fn set_line(
                 start,
                 width: pen - start,
                 after: 0.0,
+                kern: 0.0,
                 kind: Kind::Other,
                 advance: 0.0,
                 unit: 0.0,
                 edges: (0.0, 0.0),
                 aki: japanese::Aki::default(),
+                hang: (0.0, 0.0),
             });
             continue;
         }
@@ -1358,15 +1452,17 @@ fn set_line(
             _ => f64::from(st.font.space_advance()) * c.size,
         };
         after += letters * unit;
-        if let Some(next) = clusters.get(k + 1) {
-            after += kerning(spans, c, next, optical);
-        }
+        let kern = clusters
+            .get(k + 1)
+            .map_or(0.0, |next| kerning(spans, c, next, optical));
+        after += kern;
         pen += after;
         measures.push(Measure {
             index: c.index,
             start: before,
             width,
             after,
+            kern,
             kind: if upright { Kind::Other } else { c.kind },
             advance: if upright { 0.0 } else { advance },
             unit,
@@ -1378,11 +1474,20 @@ fn set_line(
                 lead: space.dot.0 * c.size * along,
                 end: space.end * c.size * along,
             },
+            hang: (0.0, 0.0),
         });
         let r = &mut reach[c.span];
         *r = Some(r.map_or((start, pen), |(a, b)| (a.min(start), b.max(pen))));
     }
     measures.sort_by_key(|m| m.index);
+    if ps.roman_hanging && !vertical && ps.direction == Direction::LeftToRight {
+        let text: Vec<char> = spans.iter().flat_map(|s| s.text.chars()).collect();
+        let hangs = hanging::hangs(&measures, &text);
+        for (m, hang) in measures.iter_mut().zip(hangs) {
+            m.hang = hang;
+            m.edges = (m.edges.0 + hang.0, m.edges.1 + hang.1);
+        }
+    }
     let width = pen - last_after;
     for (_, b) in reach.iter_mut().flatten() {
         *b = b.min(width);

@@ -175,7 +175,7 @@ fn engine_data(t: &Text) -> Result<E> {
     let direction = E::Int(if vertical { 2 } else { 0 });
     let (shape, place) = match t.frame {
         Frame::Point => (0, ("PointBase", reals(&[0.0, 0.0]))),
-        Frame::Box { width, height } => (
+        Frame::Box { width, height, .. } => (
             1,
             (
                 "BoxBounds",

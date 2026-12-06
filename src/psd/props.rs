@@ -265,7 +265,7 @@ pub(super) fn paragraph(style: &ParagraphStyle) -> Vec<Prop> {
         both("WordSpacing", "17", reals32(&style.word_spacing)),
         both("LetterSpacing", "18", reals32(&style.letter_spacing)),
         both("GlyphSpacing", "19", reals32(&style.glyph_scaling)),
-        both("Hanging", "21", E::Bool(false)),
+        both("Hanging", "21", E::Bool(style.roman_hanging)),
         // A flag in EngineData, a number in `Txt2` (0 none).
         engine("Burasagari", E::Bool(burasagari != 0)),
         txt2("24", E::Int(burasagari)),

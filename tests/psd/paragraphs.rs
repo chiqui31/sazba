@@ -366,6 +366,25 @@ fn burasagari_is_a_flag_in_engine_data_and_its_mode_in_txt2() {
 }
 
 #[test]
+fn roman_hanging_punctuation_is_written_in_engine_data_and_txt2() {
+    for roman_hanging in [false, true] {
+        let w = set(
+            "x",
+            vec![ParagraphStyle {
+                roman_hanging,
+                ..ParagraphStyle::default()
+            }],
+        );
+        let engine = each(
+            w.engine.at("EngineDict/ParagraphRun/RunArray"),
+            "ParagraphSheet/Properties/Hanging",
+        );
+        assert_eq!(engine, [&Engine::Bool(roman_hanging)]);
+        assert_eq!(w.model.at("5/0/0/0/0/5/21"), &Engine::Bool(roman_hanging));
+    }
+}
+
+#[test]
 fn the_leading_type_is_written_in_engine_data_and_txt2() {
     for (leading_type, value) in [(LeadingType::BottomToBottom, 0), (LeadingType::TopToTop, 1)] {
         let w = set(

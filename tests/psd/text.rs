@@ -427,6 +427,35 @@ fn type_is_merged_with_the_text_gamma() {
 }
 
 #[test]
+fn a_first_baseline_is_written_in_txt2_unless_it_is_the_default() {
+    use sazba::{FirstBaseline, FirstBaselineMode, Frame};
+    let first = |first_baseline| {
+        let mut t = point("Kiel", &noto(), 24.0).in_box(120.0, 30.0);
+        t.frame = Frame::Box {
+            width: 120.0,
+            height: 30.0,
+            first_baseline,
+        };
+        let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
+        doc.add(Layer::text(t, (0.0, 0.0))).unwrap();
+        let psd = read(&saved(&doc, false).unwrap());
+        let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+        let Engine::Dict(data) = txt2.at("0/8/0/0/0/2") else {
+            panic!("no frame data");
+        };
+        data.iter().find(|(k, _)| k == "10").map(|(_, v)| v.clone())
+    };
+    assert_eq!(first(FirstBaseline::default()), None);
+    let x_height = FirstBaseline {
+        mode: FirstBaselineMode::XHeight,
+        offset: 12.5,
+    };
+    let written = first(x_height).unwrap();
+    assert_eq!(written.at("0"), &Engine::Int(4));
+    assert_eq!(written.at("1"), &Engine::Real(12.5));
+}
+
+#[test]
 fn paragraph_type_is_written_with_its_box() {
     let t = point("Hamburg Bremen Kiel", &noto(), 24.0).in_box(120.0, 30.0);
     let mut doc = Document::new(Canvas::new(400, 120)).unwrap();

@@ -519,7 +519,9 @@ mod tests {
                 kind,
                 advance: width,
                 unit: 5.0,
+                kern: 0.0,
                 edges: (0.0, 0.0),
+                hang: (0.0, 0.0),
                 aki: Default::default(),
             });
             start += width;

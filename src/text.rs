@@ -52,7 +52,11 @@ impl Text {
 
     /// The text set in a box `width` by `height` pixels (Paragraph Type, see [`Frame::Box`]).
     pub fn in_box(mut self, width: f32, height: f32) -> Text {
-        self.frame = Frame::Box { width, height };
+        self.frame = Frame::Box {
+            width,
+            height,
+            first_baseline: crate::FirstBaseline::default(),
+        };
         self
     }
 
@@ -95,17 +99,28 @@ impl Text {
 
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
     /// paragraph styles than paragraphs, a style is out of Photoshop's ranges (see
-    /// [`CharacterStyle`] and [`ParagraphStyle`]), point type is justified, or its box isn't more
-    /// than 0 pixels each way.
+    /// [`CharacterStyle`] and [`ParagraphStyle`]), point type is justified, its box isn't more
+    /// than 0 pixels each way, or its first baseline's offset is less than 0.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
         }
-        if let Frame::Box { width, height } = self.frame {
+        if let Frame::Box {
+            width,
+            height,
+            first_baseline,
+        } = self.frame
+        {
             let size = |v: f32| v.is_finite() && v > 0.0;
             if !(size(width) && size(height)) {
                 return Err(Error::Invalid(format!(
                     "a text box needs a width and height over 0 pixels, not {width} by {height}"
+                )));
+            }
+            let offset = first_baseline.offset;
+            if !(offset.is_finite() && offset >= 0.0) {
+                return Err(Error::Invalid(format!(
+                    "a first baseline's offset is 0 pixels or more, not {offset}"
                 )));
             }
         }
@@ -294,7 +309,9 @@ impl Text {
         };
         let frame = match self.frame {
             Frame::Point => None,
-            Frame::Box { width, height } => Some([0.0, 0.0, f64::from(width), f64::from(height)]),
+            Frame::Box { width, height, .. } => {
+                Some([0.0, 0.0, f64::from(width), f64::from(height)])
+            }
         };
         if lines.is_empty() {
             text_box = frame.unwrap_or(text_box);
@@ -1149,10 +1166,116 @@ mod tests {
         (width, height): (f32, f32),
     ) -> (Vec<Line>, bool) {
         let spans = [Span::new(text, style.clone())];
-        let frame = Frame::Box { width, height };
+        let frame = Frame::Box {
+            width,
+            height,
+            first_baseline: Default::default(),
+        };
         let dictionaries = Dictionaries::default();
         let setting = set_lines(&spans, &[paragraph], orientation, frame, &dictionaries).unwrap();
         (setting.lines, setting.overflow)
+    }
+
+    /// `text` in Noto Sans at 32 px, in a box 400 by 200 px aligned `alignment`, with Roman
+    /// hanging punctuation or not: its first line.
+    fn hung(text: &str, alignment: crate::Alignment, roman_hanging: bool) -> Line {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
+        let ps = crate::ParagraphStyle {
+            alignment,
+            roman_hanging,
+            ..Default::default()
+        };
+        let (lines, _) = boxed(text, &style, ps, Orientation::Horizontal, (400.0, 200.0));
+        lines[0].clone()
+    }
+
+    #[test]
+    fn roman_hanging_punctuation_hangs_full_stops_whole_and_colons_half() {
+        use crate::Alignment::*;
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
+        let stop = natural(".", &style);
+        // At the start of a left-aligned line, a full stop hangs whole, a colon half.
+        assert!(near(hung(".Hang", Left, true).glyphs[0].x, -stop));
+        let colon = natural(":", &style);
+        assert!(near(hung(":Hang", Left, true).glyphs[0].x, -colon / 2.0));
+        // At the end of a right-aligned line, the full stop starts at the box's edge.
+        let line = hung("Hang.", Right, true);
+        assert!(near(line.glyphs[4].x, 400.0), "{:?}", line.glyphs[4]);
+        // Without it, or with a mark that doesn't hang, the line keeps to the box.
+        assert!(near(hung(".Hang", Left, false).glyphs[0].x, 0.0));
+        assert!(near(hung("?Hang", Left, true).glyphs[0].x, 0.0));
+        // Centered, the line moves by half what hangs at its end less what hangs at its start.
+        let (plain, hanging) = (hung(":Hang.", Center, false), hung(":Hang.", Center, true));
+        let moved = hanging.glyphs[0].x - plain.glyphs[0].x;
+        assert!(near(moved, (stop - colon / 2.0) / 2.0), "{moved}");
+    }
+
+    #[test]
+    fn a_justified_line_fills_its_box_and_what_its_marks_hang() {
+        // "Hang test, " is the first line, spread until its comma starts at the box's edge.
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
+        let width = natural("Hang test", &style) as f32 + 6.0;
+        let ps = crate::ParagraphStyle {
+            alignment: crate::Alignment::JustifyLeft,
+            roman_hanging: true,
+            ..Default::default()
+        };
+        let text = "Hang test, more";
+        let (lines, _) = boxed(text, &style, ps, Orientation::Horizontal, (width, 200.0));
+        let comma = lines[0].glyphs[9];
+        assert!(near(comma.x, f64::from(width)), "{comma:?} {width}");
+    }
+
+    #[test]
+    fn quotation_marks_in_a_row_hang_together_at_a_lines_start_only() {
+        use crate::Alignment::*;
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
+        let quotes = natural("\u{201C}\u{2018}", &style);
+        assert!(near(
+            hung("\u{201C}\u{2018}Hang", Left, true).glyphs[0].x,
+            -quotes
+        ));
+        // At its end neither hangs.
+        let (plain, hanging) = (
+            hung("Hang\u{201C}\u{2018}", Right, false),
+            hung("Hang\u{201C}\u{2018}", Right, true),
+        );
+        assert!(near(plain.glyphs[0].x, hanging.glyphs[0].x));
+    }
+
+    #[test]
+    fn point_type_and_right_to_left_paragraphs_hang_no_punctuation() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 32.0);
+        for (direction, frame) in [
+            (crate::Direction::LeftToRight, Frame::Point),
+            (
+                crate::Direction::RightToLeft,
+                Frame::Box {
+                    width: 400.0,
+                    height: 200.0,
+                    first_baseline: Default::default(),
+                },
+            ),
+        ] {
+            let lines = |roman_hanging| {
+                let ps = crate::ParagraphStyle {
+                    direction,
+                    roman_hanging,
+                    ..Default::default()
+                };
+                let spans = [Span::new(".Hang.", style.clone())];
+                set_lines(
+                    &spans,
+                    &[ps],
+                    Orientation::Horizontal,
+                    frame,
+                    &Dictionaries::default(),
+                )
+                .unwrap()
+                .lines
+            };
+            assert_eq!(lines(false), lines(true), "{direction:?}");
+        }
     }
 
     /// The width of `text` in `style` on one line.
@@ -1262,6 +1385,7 @@ mod tests {
         let room = Frame::Box {
             width: 70.0,
             height: 200.0,
+            first_baseline: Default::default(),
         };
         let dictionaries = Dictionaries::default();
         let setting = set_lines(&spans, &[], Orientation::Horizontal, room, &dictionaries);
@@ -1286,6 +1410,94 @@ mod tests {
         assert!(near(lines[0].baseline, d), "{}", lines[0].baseline);
         // The next one a leading lower, as in point type.
         assert!(near(lines[1].baseline, d + 48.0));
+    }
+
+    /// "Hd" then a raised, smaller "x" and "y" in Noto Sans at 40 px, in a 300 px box whose first
+    /// baseline goes as `mode` and `offset` say, in `orientation`: its lines.
+    fn first_line(
+        mode: crate::FirstBaselineMode,
+        offset: f32,
+        orientation: Orientation,
+    ) -> Vec<Line> {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let raised = CharacterStyle {
+            baseline_shift: 30.0,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0)
+        };
+        let spans = [Span::new("Hd", style), Span::new("x\ry", raised)];
+        let frame = Frame::Box {
+            width: 300.0,
+            height: 300.0,
+            first_baseline: crate::FirstBaseline { mode, offset },
+        };
+        let default = [crate::ParagraphStyle::default()];
+        set_lines(
+            &spans,
+            &default,
+            orientation,
+            frame,
+            &Dictionaries::default(),
+        )
+        .unwrap()
+        .lines
+    }
+
+    #[test]
+    fn a_first_baseline_goes_by_the_first_lines_largest_measure() {
+        use crate::FirstBaselineMode::*;
+        let m = font("NotoSans-Regular.ttf").metrics();
+        // The 40 px characters' measure, the raised 20 px x's shift left out; the next line, y
+        // alone, its own leading lower.
+        for (mode, measure) in [
+            (Ascent, f64::from(m.d_height) * 40.0),
+            (CapHeight, f64::from(m.cap_height) * 40.0),
+            (Leading, 48.0),
+            (XHeight, f64::from(m.x_height) * 40.0),
+        ] {
+            let lines = first_line(mode, 0.0, Orientation::Horizontal);
+            assert!(
+                near(lines[0].baseline, measure),
+                "{mode:?} {}",
+                lines[0].baseline
+            );
+            assert!(near(lines[1].baseline, measure + 24.0), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_baseline_offset_sets_it_whatever_the_mode() {
+        use crate::FirstBaselineMode::*;
+        // Even above the ascent.
+        for mode in [Ascent, CapHeight, Leading, XHeight] {
+            let lines = first_line(mode, 12.0, Orientation::Horizontal);
+            assert!(near(lines[0].baseline, 12.0), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_first_column_is_centered_half_a_cap_height_or_half_an_em_inside() {
+        use crate::FirstBaselineMode::*;
+        let cap = f64::from(font("NotoSans-Regular.ttf").metrics().cap_height) * 40.0;
+        // Its center the offset less half the largest cap height inside the right edge, or
+        // under Leading less half the largest size.
+        let center = |mode| 300.0 + first_line(mode, 60.0, Orientation::Vertical)[0].baseline;
+        assert!(near(center(CapHeight), 60.0 - cap / 2.0));
+        assert!(near(center(Leading), 60.0 - 20.0));
+    }
+
+    #[test]
+    fn an_empty_line_in_a_box_keeps_its_place() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let default = crate::ParagraphStyle::default();
+        let (lines, _) = boxed(
+            "a\r\rb",
+            &style,
+            default,
+            Orientation::Horizontal,
+            (300.0, 300.0),
+        );
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].glyphs.is_empty() && near(lines[2].baseline - lines[0].baseline, 48.0));
     }
 
     #[test]
@@ -1371,6 +1583,7 @@ mod tests {
         let frame = Frame::Box {
             width: natural(fits, &style) as f32 + 0.5,
             height: 500.0,
+            first_baseline: Default::default(),
         };
         let spans = [Span::new(text, style)];
         let dictionaries = Dictionaries::default();
