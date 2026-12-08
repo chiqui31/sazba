@@ -147,31 +147,63 @@ impl JapaneseForms {
 ///
 /// The size, leading and baseline shift are in the document's type unit (see
 /// [`Unit`](crate::Unit)); their ranges are Photoshop's, in points.
+///
+/// The settings are listed as Photoshop's panels group them:
+///
+/// * **Character:** `font` to `language`.
+/// * **Type options:** `faux_bold` to `stylistic_sets`.
+/// * **East Asian features:** `tsume` to `japanese_forms`.
+/// * **Middle Eastern features:** `diacritics` and `digits`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CharacterStyle {
+    // Character.
     /// The font, at a location of its design space (a static font's only one).
     pub font: Instance,
     /// The size: 0.01 to 1296 points.
     pub size: f32,
-    /// The color, RGB.
-    pub color: [u8; 3],
     /// The distance from the line before, baseline to baseline: 0.01 to 5000 points. `None`
     /// for automatic leading, the paragraph's [`auto_leading`] times the size. A line is as far
     /// below the one before as the largest leading of its characters.
     ///
     /// [`auto_leading`]: crate::ParagraphStyle::auto_leading
     pub leading: Option<f32>,
-    /// Space added after each character, in 1/1000 em: -1000 to 10,000.
-    pub tracking: i32,
     /// How each pair this span's characters start is kerned.
     pub kerning: Kerning,
+    /// Space added after each character, in 1/1000 em: -1000 to 10,000.
+    pub tracking: i32,
+    /// The height of the glyphs, from the baseline: 1 as designed, 0 to 10.
+    pub vertical_scale: f32,
+    /// The width of the glyphs and their advances: 1 as designed, 0 to 10.
+    pub horizontal_scale: f32,
     /// How far the text is moved up from the baseline (down when negative): -1296 to 1296
     /// points.
     pub baseline_shift: f32,
-    /// The width of the glyphs and their advances: 1 as designed, 0 to 10.
-    pub horizontal_scale: f32,
-    /// The height of the glyphs, from the baseline: 1 as designed, 0 to 10.
-    pub vertical_scale: f32,
+    /// The color, RGB.
+    pub color: [u8; 3],
+    /// The language, which picks the font's forms for it.
+    pub language: Language,
+    // Type options.
+    /// Faux bold: the outlines grown and the advances widened. Photoshop doesn't apply it to a
+    /// variable font: such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
+    pub faux_bold: bool,
+    /// Faux italic: the glyphs slanted by 10°. Photoshop doesn't apply it to a variable font:
+    /// such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
+    pub faux_italic: bool,
+    /// Small caps or all caps.
+    pub caps: Caps,
+    /// Superscript or subscript.
+    pub position: Position,
+    /// A line under the text.
+    pub underline: bool,
+    /// A line through the text.
+    pub strikethrough: bool,
+    /// Ordinals (`ordn`): the letters after a number raised, as in 1st and 2nd.
+    pub ordinals: bool,
+    /// Fractions (`frac`): a number, a slash and a number set as one fraction.
+    pub fractions: bool,
+    /// Oldstyle figures (`onum`), proportionally spaced (`pnum`): digits of varied heights and
+    /// widths, set like lowercase.
+    pub oldstyle_figures: bool,
     /// Standard ligatures (`liga`); with contextual alternates, contextual ligatures too
     /// (`clig`).
     pub ligatures: bool,
@@ -185,35 +217,13 @@ pub struct CharacterStyle {
     pub stylistic_alternates: bool,
     /// Titling alternates (`titl`), for capitals set large.
     pub titling_alternates: bool,
-    /// Ordinals (`ordn`): the letters after a number raised, as in 1st and 2nd.
-    pub ordinals: bool,
-    /// Fractions (`frac`): a number, a slash and a number set as one fraction.
-    pub fractions: bool,
-    /// Oldstyle figures (`onum`), proportionally spaced (`pnum`): digits of varied heights and
-    /// widths, set like lowercase.
-    pub oldstyle_figures: bool,
-    /// The language, which picks the font's forms for it.
-    pub language: Language,
     /// The stylistic sets used, one bit each: bit 0 for `ss01` to bit 19 for `ss20`.
     pub stylistic_sets: u32,
-    /// Faux bold: the outlines grown and the advances widened. Photoshop doesn't apply it to a
-    /// variable font: such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
-    pub faux_bold: bool,
-    /// Faux italic: the glyphs slanted by 10°. Photoshop doesn't apply it to a variable font:
-    /// such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
-    pub faux_italic: bool,
-    /// Superscript or subscript.
-    pub position: Position,
-    /// Small caps or all caps.
-    pub caps: Caps,
-    /// A line under the text.
-    pub underline: bool,
-    /// A line through the text.
-    pub strikethrough: bool,
-    /// Standard Vertical Roman Alignment: in vertical type, Latin and the other horizontal
-    /// scripts stand upright, as East Asian text does; off, they turn 90° clockwise. On by
-    /// default. Right-to-left and complex scripts turn either way.
-    pub standard_vertical_roman: bool,
+    // East Asian features.
+    /// Tsume: the share of each character's side bearings removed, 0 to 1, in horizontal type.
+    /// Punctuation a mojikumi set spaces keeps its width (see
+    /// [`ParagraphStyle::mojikumi`](crate::ParagraphStyle::mojikumi)).
+    pub tsume: f32,
     /// Tate-Chu-Yoko: in vertical type, consecutive characters with it are set across the column
     /// as on a horizontal line, in one upright block centered on the column, one em of the
     /// largest size tall (its baseline the em box's top below the block's), its tracking kept
@@ -221,6 +231,12 @@ pub struct CharacterStyle {
     /// Left-to-right text only: a span with it can't hold right-to-left or complex scripts
     /// (Arabic, Hebrew, Indic scripts, Thai…). No effect in horizontal type.
     pub tate_chu_yoko: bool,
+    /// Standard Vertical Roman Alignment: in vertical type, Latin and the other horizontal
+    /// scripts stand upright, as East Asian text does; off, they turn 90° clockwise. On by
+    /// default. Right-to-left and complex scripts turn either way.
+    pub standard_vertical_roman: bool,
+    /// Where the text sits across its line when it is smaller than the line's largest.
+    pub alignment: CharacterAlignment,
     /// Proportional metrics: the font's proportional widths for Chinese, Japanese and Korean
     /// (`palt`; upright in a column, `vpal`) whatever the kerning, except on a line with optical
     /// kerning, which spaces each pair from its outlines. Metrics kerning applies them anyway.
@@ -230,20 +246,15 @@ pub struct CharacterStyle {
     pub kana: bool,
     /// Japanese glyph forms.
     pub japanese_forms: JapaneseForms,
-    /// Tsume: the share of each character's side bearings removed, 0 to 1, in horizontal type.
-    /// Punctuation a mojikumi set spaces keeps its width (see
-    /// [`ParagraphStyle::mojikumi`](crate::ParagraphStyle::mojikumi)).
-    pub tsume: f32,
-    /// Where the text sits across its line when it is smaller than the line's largest.
-    pub alignment: CharacterAlignment,
-    /// The digits that 0 to 9 are drawn as (see [`Digits`]); by language by default.
-    pub digits: Digits,
+    // Middle Eastern features.
     /// How far Arabic diacritics are moved from where the font puts them (the Character panel's
     /// horizontal and vertical diacritic positions), in 1/1000 em: right, and away from the
     /// baseline (those above a letter up, those below it down); each -1000 to 1000, 0 by default.
     /// The dots of letters, Hebrew points and Latin accents stay, and so do all marks in vertical
     /// type.
     pub diacritics: (i32, i32),
+    /// The digits that 0 to 9 are drawn as (see [`Digits`]); by language by default.
+    pub digits: Digits,
 }
 
 /// The digits that 0 to 9 are drawn as, and how numbers are ordered among right-to-left text (the
@@ -275,39 +286,39 @@ impl CharacterStyle {
         CharacterStyle {
             font: font.into(),
             size,
-            color: [0, 0, 0],
             leading: None,
-            tracking: 0,
             kerning: Kerning::Metrics,
-            baseline_shift: 0.0,
-            horizontal_scale: 1.0,
+            tracking: 0,
             vertical_scale: 1.0,
+            horizontal_scale: 1.0,
+            baseline_shift: 0.0,
+            color: [0, 0, 0],
+            language: Language::EnglishUsa,
+            faux_bold: false,
+            faux_italic: false,
+            caps: Caps::Normal,
+            position: Position::Normal,
+            underline: false,
+            strikethrough: false,
+            ordinals: false,
+            fractions: false,
+            oldstyle_figures: false,
             ligatures: true,
             contextual_alternates: true,
             discretionary_ligatures: false,
             swash: false,
             stylistic_alternates: false,
             titling_alternates: false,
-            ordinals: false,
-            fractions: false,
-            oldstyle_figures: false,
-            language: Language::EnglishUsa,
             stylistic_sets: 0,
-            faux_bold: false,
-            faux_italic: false,
-            position: Position::Normal,
-            caps: Caps::Normal,
-            underline: false,
-            strikethrough: false,
-            standard_vertical_roman: true,
+            tsume: 0.0,
             tate_chu_yoko: false,
+            standard_vertical_roman: true,
+            alignment: CharacterAlignment::Default,
             proportional_metrics: false,
             kana: false,
             japanese_forms: JapaneseForms::Default,
-            tsume: 0.0,
-            alignment: CharacterAlignment::Default,
-            digits: Digits::Default,
             diacritics: (0, 0),
+            digits: Digits::Default,
         }
     }
 

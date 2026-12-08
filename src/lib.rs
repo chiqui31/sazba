@@ -10,6 +10,7 @@ mod psd;
 mod render;
 mod text;
 mod units;
+mod warp;
 
 pub use effects::{
     BlendMode, Contour, ContourPoint, DropShadow, Effect, GlobalLight, GlowTechnique, OuterGlow,
@@ -26,6 +27,7 @@ pub use psd::{Canvas, Content, Document, Layer};
 pub use render::{AntiAlias, Image};
 pub use text::Text;
 pub use units::Unit;
+pub use warp::{Warp, WarpStyle};
 
 /// All possible errors.
 #[derive(Debug)]

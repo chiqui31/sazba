@@ -6,6 +6,7 @@ use crate::layout::{Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, s
 use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
+use crate::warp::{Patch, WARPED_GROWTH, Warp};
 use crate::{AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Span};
 
 /// Text: spans of text, each in its own style, one after the other on a baseline, starting a new
@@ -30,6 +31,8 @@ pub struct Text {
     pub orientation: Orientation,
     /// A point or a box, a point by default.
     pub frame: Frame,
+    /// How the text is warped (Photoshop's Type > Warp Text); not by default.
+    pub warp: Option<Warp>,
 }
 
 impl Text {
@@ -41,6 +44,7 @@ impl Text {
             anti_alias: AntiAlias::default(),
             orientation: Orientation::default(),
             frame: Frame::default(),
+            warp: None,
         }
     }
 
@@ -98,9 +102,10 @@ impl Text {
     }
 
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
-    /// paragraph styles than paragraphs, a style is out of Photoshop's ranges (see
-    /// [`CharacterStyle`] and [`ParagraphStyle`]), point type is justified, its box isn't more
-    /// than 0 pixels each way, or its first baseline's offset is less than 0.
+    /// paragraph styles than paragraphs, a style or the warp is out of Photoshop's ranges (see
+    /// [`CharacterStyle`], [`ParagraphStyle`] and [`Warp`]), point type is justified, its box
+    /// isn't more than 0 pixels each way, its first baseline's offset is less than 0, or it is
+    /// warped with faux bold.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
@@ -122,6 +127,14 @@ impl Text {
                 return Err(Error::Invalid(format!(
                     "a first baseline's offset is 0 pixels or more, not {offset}"
                 )));
+            }
+        }
+        if let Some(warp) = &self.warp {
+            warp.check()?;
+            if self.spans.iter().any(|s| s.style.faux_bold) {
+                return Err(Error::Invalid(
+                    "text with faux bold can't be warped, as in Photoshop".into(),
+                ));
             }
         }
         for span in &self.spans {
@@ -190,11 +203,12 @@ impl Text {
         let lines = setting.lines;
         let vertical = self.orientation == Orientation::Vertical;
         let aa = self.anti_alias;
+        let warp = self.warp.filter(|warp| !warp.is_flat());
         let (ox, oy) = origin;
 
         // The outlines on the canvas (pixels, y down), by span and contrast, each glyph's origin
-        // on the setting's grid. Faux italic slants them; faux bold grows them by half its
-        // widening on every side, and Strong by its own growth.
+        // on the setting's grid, unless a warp then bends them off it. Faux italic slants them;
+        // faux bold grows them by half its widening on every side, and Strong by its own growth.
         let mut by_span: Vec<Vec<Group>> = self.spans.iter().map(|_| Vec::new()).collect();
         let mut hinters = std::collections::HashMap::new();
         for line in &lines {
@@ -206,14 +220,16 @@ impl Text {
                 } else {
                     0.0
                 };
-                let at = aa.snap((ox + g.x, oy + g.y));
+                let at = (ox + g.x, oy + g.y);
+                let at = if warp.is_some() { at } else { aa.snap(at) };
                 // Hinted at the glyph's height on the canvas: one hinter per span (one font) and
-                // height. A turned glyph isn't: the font's grid no longer meets the pixels'.
+                // height. A turned or warped glyph isn't: the font's grid no longer meets the
+                // pixels'.
                 let height = g.size * scale.1;
                 let hinter = hinters
                     .entry((g.span, height.to_bits()))
                     .or_insert_with(|| aa.hinter(&st.font, height));
-                let hinter = hinter.as_ref().filter(|_| !g.turned);
+                let hinter = hinter.as_ref().filter(|_| !g.turned && warp.is_none());
                 let size = g.size as f32;
                 let placement = Placement {
                     at,
@@ -237,7 +253,9 @@ impl Text {
                     path.embolden_xy(across, down)
                         .map(|(x, y)| (x + across, y + down))
                 } else {
-                    path.embolden(bold + aa.growth())
+                    // A warped outline grows once bent.
+                    let growth = if warp.is_some() { 0.0 } else { aa.growth() };
+                    path.embolden(bold + growth)
                 };
                 let contrast = aa.contrast(g.size * scale.0.max(scale.1));
                 let groups = &mut by_span[g.span];
@@ -282,10 +300,6 @@ impl Text {
                 }
             }
         }
-        // Painted span after span in their colors.
-        let groups: Vec<Group> = by_span.into_iter().flatten().collect();
-        let image = paint(&groups, aa.bilevel())?;
-
         // The text box: across every line with its spaces, from the first line's highest em box
         // top to the last line's lowest bounding box bottom, grown to hold the ink and the box.
         // In vertical type: down every column, from half the last column's widest em left of its
@@ -299,7 +313,7 @@ impl Text {
             (Some(first), Some(last)) if vertical => {
                 (-last.baseline + last.top, -first.baseline + first.bottom)
             }
-            (Some(first), Some(last)) => (first.top, last.baseline + last.bottom),
+            (Some(first), Some(last)) => (first.baseline + first.top, last.baseline + last.bottom),
             _ => (0.0, 0.0),
         };
         let mut text_box = if vertical {
@@ -324,6 +338,17 @@ impl Text {
                 text_box[3].max(i[3]),
             ];
         }
+        // The warp bends the text box and all in it.
+        let mut groups: Vec<Group> = by_span.into_iter().flatten().collect();
+        let [l, t, r, b] = text_box;
+        let on_canvas = [l + ox, t + oy, r + ox, b + oy];
+        if let Some(patch) = warp.and_then(|warp| Patch::new(&warp, on_canvas)) {
+            for path in groups.iter_mut().flat_map(|group| &mut group.paths) {
+                *path = patch.apply(path).embolden(WARPED_GROWTH);
+            }
+        }
+        // Painted span after span in their colors.
+        let image = paint(&groups, aa.bilevel())?;
         Ok(Set {
             image,
             text_box,
@@ -341,9 +366,10 @@ pub(crate) struct Set {
     /// The pixels on the canvas.
     pub(crate) image: Image,
     /// The text box in text space: across every line with its spaces, from the first line's
-    /// highest em box top to the last line's lowest bounding box bottom, grown to hold the ink.
+    /// highest em box top to the last line's lowest bounding box bottom, grown to hold the ink,
+    /// before a warp bends it.
     pub(crate) text_box: [f64; 4],
-    /// The glyphs' ink in text space; the text box without ink.
+    /// The glyphs' ink in text space, before a warp bends it; the text box without ink.
     pub(crate) ink: [f64; 4],
     /// Whether lines were hidden for not fitting in the box.
     pub(crate) overflow: bool,
@@ -2483,5 +2509,98 @@ mod tests {
                 "{by:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_warp_bends_the_text_box_with_its_underline() {
+        let underlined = CharacterStyle {
+            underline: true,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0)
+        };
+        let set = |bend: Option<f32>| {
+            let mut t = Text::new("HHHHHHHHH", underlined.clone());
+            t.warp = bend.map(|b| Warp::new(crate::WarpStyle::Arch, b));
+            t.set((0.0, 100.0), &Dictionaries::default()).unwrap()
+        };
+        let (plain, up, down) = (set(None), set(Some(50.0)), set(Some(-50.0)));
+        // The boxes written to the file are the unbent text's.
+        assert_eq!((plain.text_box, plain.ink), (up.text_box, up.ink));
+        // Both edges rise by (√2 - 1) / 2 of the width in the middle: so does the top of the ink,
+        // while the ends of the underline stay.
+        let rise = (plain.text_box[2] - plain.text_box[0]) * 0.2071;
+        let moved = f64::from(plain.image.top - up.image.top);
+        assert!((moved - rise).abs() < 4.0, "{moved} {rise}");
+        let bottom = |s: &Set| s.image.top + s.image.height as i32;
+        assert!((bottom(&up) - bottom(&plain)).abs() <= 2);
+        assert!(f64::from(bottom(&down) - bottom(&plain)) > rise - 4.0);
+    }
+
+    #[test]
+    fn a_warp_of_zero_draws_the_text_as_it_is() {
+        let mut t = Text::new(
+            "Hamburg",
+            CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0),
+        );
+        let draw = |t: &Text| t.set((10.3, 60.4), &Dictionaries::default()).unwrap().image;
+        let plain = draw(&t);
+        t.warp = Some(Warp::new(crate::WarpStyle::Flag, 0.0));
+        assert_eq!(draw(&t), plain);
+    }
+
+    #[test]
+    fn faux_bold_and_bends_past_100_percent_cant_be_warped() {
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        let warped = |faux_bold, bend| {
+            let style = CharacterStyle {
+                faux_bold,
+                ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0)
+            };
+            let mut t = Text::new("H", style);
+            t.warp = Some(Warp::new(crate::WarpStyle::Arc, bend));
+            t.in_pixels(units)
+        };
+        assert!(warped(false, 100.0).is_ok());
+        assert!(warped(false, 101.0).is_err());
+        assert!(warped(true, 50.0).is_err());
+    }
+
+    #[test]
+    fn the_text_box_of_a_box_holds_the_first_em_box_and_the_trailing_spaces() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0);
+        let space = natural(" ", &style);
+        let mut t = Text::new("one two three four", style.clone()).in_box(250.0, 200.0);
+        t.paragraphs = vec![ParagraphStyle {
+            alignment: crate::Alignment::JustifyLeft,
+            ..Default::default()
+        }];
+        let set = t.set((0.0, 0.0), &Dictionaries::default()).unwrap();
+        // The first baseline is the top of `d` below the box's top, the em box's above it.
+        let m = style.font.metrics();
+        let top = f64::from(m.d_height - m.em_box_top) * 40.0;
+        assert!(
+            top < 0.0 && near(set.text_box[1], top),
+            "{:?}",
+            set.text_box
+        );
+        assert!(
+            (set.text_box[2] - (250.0 + space)).abs() < 0.02,
+            "{:?}",
+            set.text_box
+        );
+        assert!(near(set.text_box[3], 200.0));
+    }
+
+    #[test]
+    fn a_japanese_lines_text_box_starts_at_its_ideographic_em_box() {
+        // Noto Sans JP's is 0.88 em above the baseline, the bounding box's bottom lower.
+        let t = Text::new(
+            "あ",
+            CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 100.0),
+        );
+        let set = t.set((0.0, 0.0), &Dictionaries::default()).unwrap();
+        assert!(near(set.text_box[1], -88.0), "{:?}", set.text_box);
     }
 }

@@ -134,14 +134,18 @@ pub enum LeadingType {
 ///
 /// The indents and the space before and after are in the document's type unit (see
 /// [`Unit`](crate::Unit)), each -1296 to 1296 points.
+///
+/// The settings are listed as Photoshop's panels group them:
+///
+/// * **Paragraph:** `alignment` to `roman_hanging`.
+/// * **Justification:** `word_spacing` to `auto_leading`.
+/// * **East Asian features:** `kinsoku` to `burasagari`.
+/// * **Middle Eastern features:** `direction` and `kashida_width`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParagraphStyle {
+    // Paragraph.
     /// Where each line sits.
     pub alignment: Alignment,
-    /// How far a paragraph's first line is moved right (left when negative), on top of the start
-    /// indent. Point type moves the first line by it whatever the alignment. A right-to-left
-    /// paragraph moves its first line left instead.
-    pub first_line_indent: f32,
     /// How far each line is moved right (left when negative). Point type moves left-aligned lines
     /// only. A right-to-left paragraph moves its lines left from the right edge instead, point
     /// type its right-aligned lines only.
@@ -150,13 +154,26 @@ pub struct ParagraphStyle {
     /// it. A right-to-left paragraph's lines end that far after the left edge instead, point type
     /// moving its left-aligned lines right by it.
     pub end_indent: f32,
+    /// How far a paragraph's first line is moved right (left when negative), on top of the start
+    /// indent. Point type moves the first line by it whatever the alignment. A right-to-left
+    /// paragraph moves its first line left instead.
+    pub first_line_indent: f32,
     /// Space added above the paragraph's first line. None is added above a document's first
     /// paragraph.
     pub space_before: f32,
     /// Space added below the paragraph's last line.
     pub space_after: f32,
-    /// Automatic leading, a fraction of the type size: 0 to 5, 1.2 by default.
-    pub auto_leading: f32,
+    /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
+    /// default.
+    pub hyphenation: Hyphenation,
+    /// How its lines are broken in a box; the every-line composer by default.
+    pub composer: Composer,
+    /// Whether punctuation hangs past the sides of a box's lines (the Paragraph panel menu's
+    /// Roman Hanging Punctuation); not by default. Full stops, commas, hyphens and quotation
+    /// marks hang whole, colons, semicolons, dashes, ellipses and asterisks half, and the line
+    /// needs no room for what hangs. Point type and right-to-left paragraphs ignore it.
+    pub roman_hanging: bool,
+    // Justification.
     /// Word spacing, a fraction of the font's space: minimum, desired and maximum, each from 0
     /// to 10. Word spaces are set at the desired width, times the desired glyph scaling; a
     /// justified line (see [`Alignment`]) moves them between the minimum and the maximum first,
@@ -172,32 +189,26 @@ pub struct ParagraphStyle {
     /// letter spacing, and on past its maximum, up to twice its room, when it still has to
     /// stretch.
     pub glyph_scaling: [f32; 3],
+    /// Automatic leading, a fraction of the type size: 0 to 5, 1.2 by default.
+    pub auto_leading: f32,
+    // East Asian features.
+    /// The characters its lines may not start or end with (see [`Kinsoku`]); none by default.
+    pub kinsoku: Kinsoku,
+    /// How a line keeps those characters off its start or end (see [`KinsokuOrder`]); push in
+    /// first by default.
+    pub kinsoku_order: KinsokuOrder,
     /// How Japanese punctuation is spaced, and the gap between Japanese and Western characters
     /// (see [`Mojikumi`]); none by default.
     pub mojikumi: Mojikumi,
-    /// The characters its lines may not start or end with (see [`Kinsoku`]); none by default.
-    pub kinsoku: Kinsoku,
-    /// How a line keeps those characters off its start or end (see [`KinsokuOrder`]); pushed in
-    /// first by default.
-    pub kinsoku_order: KinsokuOrder,
-    /// Whether a line's closing full stop or comma may hang past its end (see [`Burasagari`]);
-    /// not by default.
-    pub burasagari: Burasagari,
-    /// The direction its text runs in; left to right by default.
-    pub direction: Direction,
-    /// How its words are hyphenated in a box (see [`Hyphenation`]); as Photoshop does by
-    /// default.
-    pub hyphenation: Hyphenation,
-    /// How its lines are broken in a box; the every-line composer by default.
-    pub composer: Composer,
     /// What its lines' leading is measured from (see [`LeadingType`]); bottom to bottom by
     /// default.
     pub leading_type: LeadingType,
-    /// Whether punctuation hangs past the sides of a box's lines (the Paragraph panel menu's
-    /// Roman Hanging Punctuation); not by default. Full stops, commas, hyphens and quotation
-    /// marks hang whole, colons, semicolons, dashes, ellipses and asterisks half, and the line
-    /// needs no room for what hangs. Point type and right-to-left paragraphs ignore it.
-    pub roman_hanging: bool,
+    /// Whether a line's closing full stop or comma may hang past its end (see [`Burasagari`]);
+    /// not by default.
+    pub burasagari: Burasagari,
+    // Middle Eastern features.
+    /// The direction its text runs in; left to right by default.
+    pub direction: Direction,
     /// How long its justified lines' kashidas get (see [`KashidaWidth`]); medium by default.
     pub kashida_width: KashidaWidth,
 }
@@ -210,24 +221,24 @@ impl Default for ParagraphStyle {
     fn default() -> ParagraphStyle {
         ParagraphStyle {
             alignment: Alignment::Left,
-            first_line_indent: 0.0,
             start_indent: 0.0,
             end_indent: 0.0,
+            first_line_indent: 0.0,
             space_before: 0.0,
             space_after: 0.0,
-            auto_leading: AUTO_LEADING,
+            hyphenation: Hyphenation::default(),
+            composer: Composer::EveryLine,
+            roman_hanging: false,
             word_spacing: [0.8, 1.0, 1.33],
             letter_spacing: [0.0, 0.0, 0.0],
             glyph_scaling: [1.0, 1.0, 1.0],
-            mojikumi: Mojikumi::None,
+            auto_leading: AUTO_LEADING,
             kinsoku: Kinsoku::None,
             kinsoku_order: KinsokuOrder::PushInFirst,
+            mojikumi: Mojikumi::None,
+            leading_type: LeadingType::BottomToBottom,
             burasagari: Burasagari::None,
             direction: Direction::LeftToRight,
-            hyphenation: Hyphenation::default(),
-            composer: Composer::EveryLine,
-            leading_type: LeadingType::BottomToBottom,
-            roman_hanging: false,
             kashida_width: KashidaWidth::Medium,
         }
     }

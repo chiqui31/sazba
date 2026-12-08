@@ -4,7 +4,7 @@ use super::reader::{Engine, Psd, TySh, Value, engine_data, read, tysh};
 use super::{layer_image, saved, solid};
 use sazba::{
     AntiAlias, Canvas, CharacterAlignment, CharacterStyle, Document, Font, Instance, Layer,
-    Orientation, Text, Unit, Warning,
+    Orientation, Text, Unit, Warning, Warp, WarpStyle,
 };
 
 fn instance(name: &str) -> Instance {
@@ -499,4 +499,48 @@ fn paragraph_type_is_written_with_its_box() {
         })
         .collect();
     assert_eq!(corners, [0.0, 0.0, 120.0, 0.0, 120.0, 30.0, 0.0, 30.0]);
+}
+
+#[test]
+fn a_warp_is_written_with_the_text_box_it_bends() {
+    let mut t = point("Kiel", &noto(), 24.0);
+    t.warp = Some(Warp {
+        horizontal_distortion: 20.0,
+        vertical_distortion: -30.0,
+        orientation: Orientation::Vertical,
+        ..Warp::new(WarpStyle::ArcUpper, -45.5)
+    });
+    let psd = written(vec![
+        Layer::text(t, (50.0, 50.0)),
+        Layer::text(point("Kiel", &noto(), 24.0), (50.0, 90.0)),
+    ]);
+    let names = |style: &str, orientation: &str| {
+        (
+            Some(Value::Enumerated("warpStyle".into(), style.into())),
+            Some(Value::Enumerated("Ornt".into(), orientation.into())),
+        )
+    };
+    let read = |i| {
+        let t = type_of(&psd, i).0;
+        let percents = ["warpValue", "warpPerspective", "warpPerspectiveOther"]
+            .map(|key| t.warp.get(key).cloned());
+        let names = (
+            t.warp.get("warpStyle").cloned(),
+            t.warp.get("warpRotate").cloned(),
+        );
+        (names, percents, t)
+    };
+    let (warped, percents, t) = read(0);
+    assert_eq!(warped, names("warpArcUpper", "Vrtc"));
+    assert_eq!(
+        percents,
+        [-45.5, 20.0, -30.0].map(|v| Some(Value::Double(v)))
+    );
+    let bounds = rect(t.text.get("bounds"));
+    assert_eq!(t.warped_box, bounds.map(|v| v as f32));
+    // Without a warp: none, over an empty box.
+    let (plain, percents, t) = read(1);
+    assert_eq!(plain, names("warpNone", "Hrzn"));
+    assert_eq!(percents, [0.0; 3].map(|v| Some(Value::Double(v))));
+    assert_eq!(t.warped_box, [0.0; 4]);
 }

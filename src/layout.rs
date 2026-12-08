@@ -140,7 +140,7 @@ pub(crate) struct Line {
     /// characters; `None` for a span without glyphs.
     pub(crate) reach: Vec<Option<(f64, f64)>>,
     /// The length: the advances and the space after each character, without the last one's
-    /// tracking.
+    /// tracking. A justified line's trailing spaces count as wide as they are unjustified.
     pub(crate) width: f64,
     /// Across, from the baseline: the top of the highest em box (negative) and the bottom of the
     /// lowest font bounding box; in a column, half the widest em left and right of its center.
@@ -847,6 +847,7 @@ impl Setter<'_> {
         // justified paragraph the whole line holds kashidas, which an unjustified line doesn't.
         // Also, when the line's last mark hangs past its room (see [`Burasagari`]), its width,
         // and the rooms its mojikumi set gives (see [`japanese::Aki`]).
+        let mut plain = Vec::new();
         let (mut line, mut extent, mut flex, hang, rooms) = match self.whole.take() {
             Some(line)
                 if start == 0
@@ -878,7 +879,9 @@ impl Setter<'_> {
                     .and_then(|i| measures.iter().find(|m| m.index == i))
                     .map(|m| m.width);
                 let rooms = line_rooms(&measures, &text);
-                (line, extent, text_flex(&measures, &text), hang, rooms)
+                let flex = text_flex(&measures, &text);
+                plain = measures;
+                (line, extent, flex, hang, rooms)
             }
         };
         // A line that takes in a character its kinsoku set keeps off the next line's start
@@ -983,6 +986,15 @@ impl Setter<'_> {
                     fill = Fill::new(flex, rest, &style);
                 }
             }
+        }
+        if justify {
+            // Filled, the line ends with the spaces it ends on as wide as they are unfilled.
+            let kept = text.iter().rposition(|&c| !breaks::breaking_space(c));
+            let trailing: f64 = (plain.iter())
+                .filter(|m| kept.is_none_or(|kept| m.index > kept))
+                .map(|m| m.width)
+                .sum();
+            line.width = extent.1 + trailing;
         }
         Ok(Some(Wrapped {
             line,
@@ -1563,7 +1575,7 @@ fn set_line(
         let (size, shift) = st.placed_size();
         let height = f64::from(size) * f64::from(st.vertical_scale);
         let shift = f64::from(shift) + aligned[i];
-        top = top.min(-f64::from(m.em_box_top) * height - shift);
+        top = top.min(-f64::from(vertical::em_top(&st.font)) * height - shift);
         bottom = bottom.max(f64::from(m.bbox_bottom) * height - shift);
     }
     let line = Line {

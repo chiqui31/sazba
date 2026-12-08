@@ -200,6 +200,29 @@ impl Path {
         }
     }
 
+    /// The path as straight chords at most `longest` long, its curves cut within `tolerance` (see
+    /// [`Segment::flatten`]).
+    pub(crate) fn chords(&self, tolerance: f64, longest: f64) -> Path {
+        let mut out = Path {
+            segments: Vec::new(),
+            contours: Vec::new(),
+            ..self.clone()
+        };
+        for range in self.contour_ranges() {
+            out.contours.push(out.segments.len());
+            for segment in &self.segments[range] {
+                segment.flatten(tolerance, |a, b| {
+                    let pieces = ((b.0 - a.0).hypot(b.1 - a.1) / longest).ceil();
+                    let n = pieces.clamp(1.0, MAX_CHORDS) as u32;
+                    let at = |i: u32| Segment::Line(a, b).at(f64::from(i) / f64::from(n));
+                    out.segments
+                        .extend((0..n).map(|i| Segment::Line(at(i), at(i + 1))));
+                });
+            }
+        }
+        out
+    }
+
     /// The outline grown by `radius` on every side, as FreeType's `FT_Outline_EmboldenXY` grows
     /// one: each point, on or off the curve, moves outward along the bisector of the edges to its
     /// neighbors, so straight edges move by the radius and curves stay curves. Outward is told

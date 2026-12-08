@@ -1,6 +1,6 @@
 //! A type layer's `TySh` block: the transform from text space (pixels, the origin on the first
 //! baseline) to the canvas, a descriptor with the text, its boxes and the EngineData that holds
-//! its style, then an empty warp. Photoshop shows the layer's pixels until the text is edited,
+//! its style, then its warp. Photoshop shows the layer's pixels until the text is edited,
 //! then sets it again from the EngineData: the two describe the same type. EngineData names a
 //! variable font's instance by its PostScript name only; `Txt2` holds its location too.
 
@@ -12,10 +12,13 @@ use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
 use crate::text::{Set, Text};
-use crate::{AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result};
+use crate::{
+    AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result, Warp, WarpStyle,
+};
 
 /// The `TySh` block: version 1, the transform (a move to the point or the box's top left corner),
-/// the text descriptor, the warp descriptor (none), and the warped box (zeros: no warp).
+/// the text descriptor, the warp descriptor, and the text box the warp bends (zeros without a
+/// warp).
 pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Result<Vec<u8>> {
     let vertical = t.orientation == Orientation::Vertical;
     let (text_box, ink) = (set.text_box, set.ink);
@@ -43,12 +46,7 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
         .with("boundingBox", rect("boundingBox", ink))
         .with("TextIndex", D::Integer(index))
         .with("EngineData", D::RawData(ed::write(&engine_data(t)?)));
-    let warp = Descriptor::new("warp")
-        .with("warpStyle", D::Enumerated("warpStyle", "warpNone"))
-        .with("warpValue", D::Double(0.0))
-        .with("warpPerspective", D::Double(0.0))
-        .with("warpPerspectiveOther", D::Double(0.0))
-        .with("warpRotate", D::Enumerated("Ornt", "Hrzn"));
+    let warp = warp_descriptor(t.warp.as_ref());
     let mut out = Out::default();
     out.u16(1);
     let (x, y) = origin;
@@ -59,10 +57,42 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
     text.write_versioned(&mut out, false);
     out.u16(1);
     warp.write_versioned(&mut out, true);
-    for _ in 0..4 {
-        out.f32(0.0);
+    for v in if t.warp.is_some() { text_box } else { [0.0; 4] } {
+        out.f32(v as f32);
     }
     Ok(out.into_inner())
+}
+
+/// The warp's descriptor: its style, percentages and orientation; `None` for no warp.
+fn warp_descriptor(warp: Option<&Warp>) -> Descriptor {
+    let style = warp.map_or("warpNone", |w| match w.style {
+        WarpStyle::Arc => "warpArc",
+        WarpStyle::ArcLower => "warpArcLower",
+        WarpStyle::ArcUpper => "warpArcUpper",
+        WarpStyle::Arch => "warpArch",
+        WarpStyle::Bulge => "warpBulge",
+        WarpStyle::ShellLower => "warpShellLower",
+        WarpStyle::ShellUpper => "warpShellUpper",
+        WarpStyle::Flag => "warpFlag",
+        WarpStyle::Wave => "warpWave",
+        WarpStyle::Fish => "warpFish",
+        WarpStyle::Rise => "warpRise",
+        WarpStyle::Fisheye => "warpFisheye",
+        WarpStyle::Inflate => "warpInflate",
+        WarpStyle::Squeeze => "warpSqueeze",
+        WarpStyle::Twist => "warpTwist",
+    });
+    let percent = |of: fn(&Warp) -> f32| D::Double(warp.map_or(0.0, |w| f64::from(of(w))));
+    let orientation = match warp.map(|w| w.orientation) {
+        Some(Orientation::Vertical) => "Vrtc",
+        _ => "Hrzn",
+    };
+    Descriptor::new("warp")
+        .with("warpStyle", D::Enumerated("warpStyle", style))
+        .with("warpValue", percent(|w| w.bend))
+        .with("warpPerspective", percent(|w| w.horizontal_distortion))
+        .with("warpPerspectiveOther", percent(|w| w.vertical_distortion))
+        .with("warpRotate", D::Enumerated("Ornt", orientation))
 }
 
 /// An anti-aliasing setting as a PSD stores it: its value in `TySh`'s `AntA` and its number in
