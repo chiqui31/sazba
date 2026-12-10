@@ -1,5 +1,6 @@
 //! Text as a layer holds it: spans in their character styles, paragraphs in their paragraph
-//! styles, set from a point or in a box (Photoshop's Point Type and Paragraph Type) and drawn.
+//! styles, set from a point or in a box or a shape (Photoshop's Point Type, Paragraph Type and Area
+//! Type) and drawn.
 
 use crate::curves::Path;
 use crate::layout::{Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
@@ -7,12 +8,15 @@ use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
 use crate::warp::{Patch, WARPED_GROWTH, Warp};
-use crate::{AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Span};
+use crate::{
+    AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Shape, Span,
+};
 
 /// Text: spans of text, each in its own style, one after the other on a baseline, starting a new
-/// line at every return (see [`hard_return`] and [`soft_return`]), and in a box where a line
-/// would run past it. It is set from a point or in a box (see [`Frame`]): the point, or the
-/// box's top left corner, is where the layer is placed (see [`Document::add`]).
+/// line at every return (see [`hard_return`] and [`soft_return`]), and in a box or a shape where a
+/// line would run past it. It is set from a point, in a box or in a shape (see [`Frame`]): the
+/// point, or the top left corner of the box or of the shape's bounds, is where the layer is placed
+/// (see [`Document::add`]).
 ///
 /// [`hard_return`]: crate::hard_return
 /// [`soft_return`]: crate::soft_return
@@ -29,7 +33,7 @@ pub struct Text {
     pub anti_alias: AntiAlias,
     /// Lines or columns, horizontal by default.
     pub orientation: Orientation,
-    /// A point or a box, a point by default.
+    /// A point, a box or a shape, a point by default.
     pub frame: Frame,
     /// How the text is warped (Photoshop's Type > Warp Text); not by default.
     pub warp: Option<Warp>,
@@ -59,6 +63,15 @@ impl Text {
         self.frame = Frame::Box {
             width,
             height,
+            first_baseline: crate::FirstBaseline::default(),
+        };
+        self
+    }
+
+    /// The text set in a closed shape (Area Type, see [`Frame::Shape`]).
+    pub fn in_shape(mut self, shape: Shape) -> Text {
+        self.frame = Frame::Shape {
+            shape,
             first_baseline: crate::FirstBaseline::default(),
         };
         self
@@ -104,24 +117,27 @@ impl Text {
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
     /// paragraph styles than paragraphs, a style or the warp is out of Photoshop's ranges (see
     /// [`CharacterStyle`], [`ParagraphStyle`] and [`Warp`]), point type is justified, its box
-    /// isn't more than 0 pixels each way, its first baseline's offset is less than 0, or it is
-    /// warped with faux bold.
+    /// isn't more than 0 pixels each way, it is vertical in a shape, its first baseline's offset
+    /// is less than 0, or it is warped with faux bold.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
         }
-        if let Frame::Box {
-            width,
-            height,
-            first_baseline,
-        } = self.frame
-        {
+        if let Frame::Box { width, height, .. } = self.frame {
             let size = |v: f32| v.is_finite() && v > 0.0;
             if !(size(width) && size(height)) {
                 return Err(Error::Invalid(format!(
                     "a text box needs a width and height over 0 pixels, not {width} by {height}"
                 )));
             }
+        }
+        if matches!(self.frame, Frame::Shape { .. }) && self.orientation == Orientation::Vertical {
+            return Err(Error::Invalid(
+                "text in a shape can't be vertical: set it in a box".into(),
+            ));
+        }
+        if let Frame::Box { first_baseline, .. } | Frame::Shape { first_baseline, .. } = self.frame
+        {
             let offset = first_baseline.offset;
             if !(offset.is_finite() && offset >= 0.0) {
                 return Err(Error::Invalid(format!(
@@ -197,7 +213,7 @@ impl Text {
             &self.spans,
             &self.paragraphs,
             self.orientation,
-            self.frame,
+            &self.frame,
             dictionaries,
         )?;
         let lines = setting.lines;
@@ -321,12 +337,7 @@ impl Text {
         } else {
             [start, first, end, last]
         };
-        let frame = match self.frame {
-            Frame::Point => None,
-            Frame::Box { width, height, .. } => {
-                Some([0.0, 0.0, f64::from(width), f64::from(height)])
-            }
-        };
+        let frame = (self.frame.size()).map(|(width, height)| [0.0, 0.0, width, height]);
         if lines.is_empty() {
             text_box = frame.unwrap_or(text_box);
         }
@@ -1176,7 +1187,7 @@ mod tests {
             spans,
             paragraphs,
             orientation,
-            Frame::Point,
+            &Frame::Point,
             &Dictionaries::default(),
         )
         .unwrap()
@@ -1198,8 +1209,262 @@ mod tests {
             first_baseline: Default::default(),
         };
         let dictionaries = Dictionaries::default();
-        let setting = set_lines(&spans, &[paragraph], orientation, frame, &dictionaries).unwrap();
+        let setting = set_lines(&spans, &[paragraph], orientation, &frame, &dictionaries).unwrap();
         (setting.lines, setting.overflow)
+    }
+
+    /// `text` in Noto Sans at 20 px, its lines 24 px apart, every paragraph aligned `alignment` and
+    /// broken by `composer` without hyphens, set in the polygon through `corners`: each line's
+    /// baseline, where its first glyph starts and how many glyphs it has, and whether text is
+    /// hidden.
+    fn shaped(
+        text: &str,
+        alignment: crate::Alignment,
+        composer: crate::Composer,
+        corners: &[(f32, f32)],
+    ) -> (Vec<(f64, f64, usize)>, bool) {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let ps = crate::ParagraphStyle {
+            alignment,
+            composer,
+            hyphenation: crate::Hyphenation {
+                enabled: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let t = Text::new(text, style)
+            .paragraph(ps)
+            .in_shape(Shape::polygon(corners).unwrap());
+        let dictionaries = Dictionaries::default();
+        let setting = set_lines(
+            &t.spans,
+            &t.paragraphs,
+            t.orientation,
+            &t.frame,
+            &dictionaries,
+        )
+        .unwrap();
+        let lines = (setting.lines.iter())
+            .map(|l| (l.baseline, l.left, l.glyphs.len()))
+            .collect();
+        (lines, setting.overflow)
+    }
+
+    const COMPOSERS: [crate::Composer; 2] =
+        [crate::Composer::EveryLine, crate::Composer::SingleLine];
+
+    /// The height of `d` in Noto Sans at 20 px: the first baseline.
+    fn first_baseline() -> f64 {
+        f64::from(font("NotoSans-Regular.ttf").metrics().d_height) * 20.0
+    }
+
+    #[test]
+    fn a_line_goes_on_from_one_arm_of_a_u_to_the_next() {
+        // Two arms 100 px wide, 100 px apart, one line high, then a base 300 px wide.
+        let u = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 20.0),
+            (200.0, 20.0),
+            (200.0, 0.0),
+            (300.0, 0.0),
+            (300.0, 60.0),
+            (0.0, 60.0),
+        ];
+        let first = first_baseline();
+        for composer in COMPOSERS {
+            let text = "Hamburg Antwerp Bremen Kiel";
+            let (lines, overflow) = shaped(text, crate::Alignment::Left, composer, &u);
+            let expected = [(first, 0.0, 8), (first, 200.0, 8), (first + 24.0, 0.0, 11)];
+            for (line, expected) in lines.iter().zip(expected) {
+                assert!(
+                    near(line.0, expected.0) && near(line.1, expected.1),
+                    "{lines:?}"
+                );
+                assert_eq!(line.2, expected.2, "{lines:?}");
+            }
+            assert_eq!((lines.len(), overflow), (3, false));
+            // A paragraph starts on a baseline of its own, the other arm left empty.
+            let (lines, _) = shaped("Hamburg\rKiel", crate::Alignment::Left, composer, &u);
+            assert!(
+                near(lines[1].0, first + 24.0) && near(lines[1].1, 0.0),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_line_is_aligned_in_the_shape_where_it_is() {
+        // A wedge whose right side comes in by a pixel each pixel down.
+        let wedge = [(0.0, 0.0), (200.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let width = natural("Kiel", &style);
+        let first = first_baseline();
+        for composer in COMPOSERS {
+            // The space that ends a paragraph takes no room.
+            let text = "Kiel \rKiel";
+            let (lines, _) = shaped(text, crate::Alignment::Right, composer, &wedge);
+            for (line, baseline) in lines.iter().zip([first, first + 24.0]) {
+                assert!(near(line.0, baseline), "{lines:?}");
+                assert!(
+                    (line.1 - (200.0 - baseline - width)).abs() < 0.01,
+                    "{lines:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_slot_no_word_fits_stays_empty() {
+        // A triangle, its tip up: the first lines are narrower than the word.
+        let tip_up = [(100.0, 0.0), (200.0, 200.0), (0.0, 200.0)];
+        // Tip down: the last ones are.
+        let tip_down = [(0.0, 0.0), (200.0, 0.0), (100.0, 200.0)];
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let width = natural("Hamburg", &style);
+        let first = first_baseline();
+        for composer in COMPOSERS {
+            let (lines, overflow) = shaped("Hamburg", crate::Alignment::Left, composer, &tip_up);
+            assert!(lines.len() == 1 && !overflow, "{lines:?}");
+            // The first baseline at which the triangle is as wide as the word nine tenths of the
+            // height of `d` above it.
+            let down = ((width + first * 0.9 - first) / 24.0).ceil();
+            assert!(near(lines[0].0, first + 24.0 * down), "{lines:?} {width}");
+            // A word that fits none of the slots left is cut in them.
+            let text = "Hamburg Hamburg Hamburg Hamburg Hamburg Hamburg Hamburg Hamburg";
+            let (lines, overflow) = shaped(text, crate::Alignment::Left, composer, &tip_down);
+            assert!(overflow && lines.iter().any(|l| l.2 % 8 != 0), "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_baseline_of_a_shape_goes_by_the_characters_on_it() {
+        let font = font("NotoSans-Regular.ttf");
+        let (small, large) = (
+            CharacterStyle::new(&font, 20.0),
+            CharacterStyle::new(&font, 40.0),
+        );
+        // Two columns 100 px wide, 20 px apart, joined at the bottom.
+        let u = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 190.0),
+            (120.0, 190.0),
+            (120.0, 0.0),
+            (220.0, 0.0),
+            (220.0, 200.0),
+            (0.0, 200.0),
+        ];
+        let baselines = |spans: &[(&str, &CharacterStyle)], composer| -> Vec<f64> {
+            let spans: Vec<Span> = (spans.iter())
+                .map(|&(text, style)| Span::new(text, style.clone()))
+                .collect();
+            let ps = crate::ParagraphStyle {
+                composer,
+                ..Default::default()
+            };
+            let frame = Frame::Shape {
+                shape: Shape::polygon(&u).unwrap(),
+                first_baseline: Default::default(),
+            };
+            let dictionaries = Dictionaries::default();
+            let setting = set_lines(
+                &spans,
+                &[ps],
+                Orientation::Horizontal,
+                &frame,
+                &dictionaries,
+            );
+            setting.unwrap().lines.iter().map(|l| l.baseline).collect()
+        };
+        let first = first_baseline();
+        let spans = [
+            ("Hamburg Bremen ", &small),
+            ("Kiel ", &large),
+            ("Hamburg Bremen", &small),
+        ];
+        for composer in COMPOSERS {
+            // Small type, then a large word in one column, which the other goes by, then small.
+            let found = baselines(&spans, composer);
+            let (second, third) = (first + 48.0, first + 72.0);
+            for (a, b) in found.iter().zip([first, first, second, second, third]) {
+                assert!(near(*a, b), "{found:?}");
+            }
+            assert_eq!(found.len(), 5);
+        }
+    }
+
+    #[test]
+    fn indents_in_a_shape_are_from_its_outer_edges() {
+        let u = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 50.0),
+            (200.0, 50.0),
+            (200.0, 0.0),
+            (300.0, 0.0),
+            (300.0, 60.0),
+            (0.0, 60.0),
+        ];
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let (hamburg, antwerp) = (natural("Hamburg", &style), natural("Antwerp", &style));
+        for composer in COMPOSERS {
+            let lefts = |alignment| {
+                let ps = crate::ParagraphStyle {
+                    alignment,
+                    composer,
+                    start_indent: 7.0,
+                    end_indent: 5.0,
+                    ..Default::default()
+                };
+                let spans = [Span::new("Hamburg Antwerp", style.clone())];
+                let frame = Frame::Shape {
+                    shape: Shape::polygon(&u).unwrap(),
+                    first_baseline: Default::default(),
+                };
+                let dictionaries = Dictionaries::default();
+                let setting = set_lines(
+                    &spans,
+                    &[ps],
+                    Orientation::Horizontal,
+                    &frame,
+                    &dictionaries,
+                );
+                let lines = setting.unwrap().lines;
+                (lines[0].left, lines[1].left)
+            };
+            let left = lefts(crate::Alignment::Left);
+            assert!(near(left.0, 7.0) && near(left.1, 200.0), "{left:?}");
+            let right = lefts(crate::Alignment::Right);
+            assert!(
+                near(right.0, 100.0 - hamburg) && near(right.1, 295.0 - antwerp),
+                "{right:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_wider_than_the_shape_is_cut_in_its_first_slot() {
+        let narrow = [(0.0, 0.0), (50.0, 0.0), (50.0, 200.0), (0.0, 200.0)];
+        for composer in COMPOSERS {
+            let (lines, overflow) = shaped("Hamburg", crate::Alignment::Left, composer, &narrow);
+            assert!(near(lines[0].0, first_baseline()) && !overflow, "{lines:?}");
+            assert_eq!(lines.iter().map(|l| l.2).sum::<usize>(), 7);
+        }
+    }
+
+    #[test]
+    fn vertical_type_in_a_shape_is_refused() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        let mut t = Text::new("Kiel", style).in_shape(Shape::ellipse(100.0, 80.0).unwrap());
+        assert!(t.in_pixels(units).is_ok());
+        t.orientation = Orientation::Vertical;
+        assert!(t.in_pixels(units).is_err());
     }
 
     /// `text` in Noto Sans at 32 px, in a box 400 by 200 px aligned `alignment`, with Roman
@@ -1322,7 +1587,7 @@ mod tests {
                     &spans,
                     &[ps],
                     Orientation::Horizontal,
-                    frame,
+                    &frame,
                     &Dictionaries::default(),
                 )
                 .unwrap()
@@ -1442,7 +1707,7 @@ mod tests {
             first_baseline: Default::default(),
         };
         let dictionaries = Dictionaries::default();
-        let setting = set_lines(&spans, &[], Orientation::Horizontal, room, &dictionaries);
+        let setting = set_lines(&spans, &[], Orientation::Horizontal, &room, &dictionaries);
         let lines = setting.unwrap().lines;
         let glyphs: Vec<usize> = lines.iter().map(|l| l.glyphs.len()).collect();
         assert_eq!(glyphs, [3, 4]);
@@ -1489,7 +1754,7 @@ mod tests {
             &spans,
             &default,
             orientation,
-            frame,
+            &frame,
             &Dictionaries::default(),
         )
         .unwrap()
@@ -1645,7 +1910,7 @@ mod tests {
             &spans,
             &[paragraph],
             Orientation::Horizontal,
-            frame,
+            &frame,
             &dictionaries,
         )
         .unwrap();

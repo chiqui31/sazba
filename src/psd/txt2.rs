@@ -83,48 +83,54 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
         })
         .collect();
     // A frame: a point's has no path; a box's is marked `/0` 1, and its path is the box from
-    // (0, 0). Then the orientation (`/1` 2 for vertical type, absent for horizontal), the path
-    // range, a box's first baseline unless it is the default (`/10`: the mode, 1 Ascent, 2 Cap
+    // (0, 0); a shape's is the same with its own path, moved so its bounds start at (0, 0). Then
+    // the orientation (`/1` 2 for vertical type, absent for horizontal), the path
+    // range, the frame's first baseline unless it is the default (`/10`: the mode, 1 Ascent, 2 Cap
     // Height, 3 Leading, 4 x Height, and the offset) and the path data: -1 for a point, -2 for a
-    // box.
+    // box, -3 for a shape.
     let frame = |t: &Text| {
         let mut out = Vec::new();
         let mut data = Vec::new();
-        let mut first = None;
-        let kind = match t.frame {
-            Frame::Point => -1,
+        let (kind, path, first_baseline) = match &t.frame {
+            Frame::Point => (-1, None, FirstBaseline::default()),
             Frame::Box {
                 width,
                 height,
                 first_baseline,
             } => {
-                if first_baseline != FirstBaseline::default() {
-                    let mode = match first_baseline.mode {
-                        FirstBaselineMode::Ascent => 1,
-                        FirstBaselineMode::CapHeight => 2,
-                        FirstBaselineMode::Leading => 3,
-                        FirstBaselineMode::XHeight => 4,
-                    };
-                    let offset = real(f64::from(first_baseline.offset));
-                    first = Some(dict([("0", E::Int(mode)), ("1", offset)]));
-                }
-                let (w, h) = (f64::from(width), f64::from(height));
-                out.push((
-                    "1",
-                    dict([(
-                        "0",
-                        reals(&polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)])),
-                    )]),
-                ));
-                data.push(("0", E::Int(1)));
-                -2
+                let (w, h) = (f64::from(*width), f64::from(*height));
+                let path = polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
+                (-2, Some(path), *first_baseline)
+            }
+            Frame::Shape {
+                shape,
+                first_baseline,
+            } => {
+                let (left, top) = shape.corner();
+                let path = (shape.curves().iter().flatten())
+                    .flat_map(|&(x, y)| [x - left, y - top].map(f64::from))
+                    .collect();
+                (-3, Some(path), *first_baseline)
             }
         };
+        if let Some(path) = path {
+            out.push(("1", dict([("0", reals(&path))])));
+            data.push(("0", E::Int(1)));
+        }
         if t.orientation == Orientation::Vertical {
             data.push(("1", E::Int(2)));
         }
         data.push(("6", reals(&[f64::from(kind), f64::from(kind)])));
-        data.extend(first.map(|first| ("10", first)));
+        if first_baseline != FirstBaseline::default() {
+            let mode = match first_baseline.mode {
+                FirstBaselineMode::Ascent => 1,
+                FirstBaselineMode::CapHeight => 2,
+                FirstBaselineMode::Leading => 3,
+                FirstBaselineMode::XHeight => 4,
+            };
+            let offset = real(f64::from(first_baseline.offset));
+            data.push(("10", dict([("0", E::Int(mode)), ("1", offset)])));
+        }
         data.push((
             "11",
             dict([

@@ -21,7 +21,7 @@ pub use layout::{
     Alignment, Burasagari, Caps, CharacterAlignment, CharacterStyle, Composer, Digits, Direction,
     FirstBaseline, FirstBaselineMode, Frame, Hyphenation, HyphenationPatterns, JapaneseForms,
     KashidaWidth, Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation,
-    ParagraphStyle, Position, Span, ambiguous_return, hard_return, soft_return,
+    ParagraphStyle, Position, Shape, Span, ambiguous_return, hard_return, soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer};
 pub use render::{AntiAlias, Image};

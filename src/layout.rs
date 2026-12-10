@@ -1,6 +1,7 @@
 //! Setting spans on lines: each glyph's place and size in text space (pixels, y down), each span's
 //! reach along its line, and each line's box. The origin is the point of Point Type, where the
-//! first baseline starts, or the top left corner of Paragraph Type's box (see [`Frame`]).
+//! first baseline starts, or the top left corner of Paragraph Type's box or of the bounds of Area
+//! Type's shape (see [`Frame`]).
 //! Vertical type sets columns instead (see [`Orientation`]), which follow each other right to
 //! left; there the point is the top of the first column's center.
 //!
@@ -39,6 +40,8 @@
 //!   apart, from right edge to right edge. A paragraph's first line is also lower by the space
 //!   after the previous paragraph and the space before its own. An empty line takes the leading
 //!   of the return that ends it. In a box, lines below it are hidden.
+//! * **Shapes.** In a shape, each line has a place of its own, as long as the shape is wide there
+//!   (`area.rs`); all else is as in a box.
 //! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
 //!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
 //! * **Justification.** In a box, a justified line is set again at the spacing that fills it
@@ -61,6 +64,7 @@
 //!   [`CharacterStyle::tate_chu_yoko`] are shaped as horizontal type and set across the column
 //!   in one upright block, one em of their largest size tall.
 
+mod area;
 mod breaks;
 mod compose;
 mod digits;
@@ -75,6 +79,7 @@ mod shape;
 mod style;
 mod vertical;
 
+pub use area::Shape;
 pub use breaks::{ambiguous_return, hard_return, soft_return};
 pub(crate) use breaks::{paragraphs, written};
 pub(crate) use hyphen::Dictionaries;
@@ -94,6 +99,7 @@ use std::collections::HashMap;
 
 use crate::Result;
 use crate::font::Optical;
+use area::{Area, Slot};
 use hanging::Hang;
 use justify::{Fill, Flex};
 use kashida::Lengthen;
@@ -163,8 +169,9 @@ pub(crate) fn paragraph_style(styles: &[ParagraphStyle], i: usize) -> ParagraphS
     styles.get(i).or(styles.last()).cloned().unwrap_or_default()
 }
 
-/// What text is set in: a point or a box, Photoshop's Point Type and Paragraph Type.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// What text is set in: a point, a box or a closed shape, Photoshop's Point Type, Paragraph Type
+/// and Area Type.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub enum Frame {
     /// A point (Point Type): a new line at every return only. The point is the first
     /// baseline's origin, or in vertical type the top of the first column's center.
@@ -182,6 +189,29 @@ pub enum Frame {
         /// Where its first line goes (see [`FirstBaseline`]).
         first_baseline: FirstBaseline,
     },
+    /// A closed shape (Area Type), as a box whose lines are as long as the shape is wide there:
+    /// see [`Shape`]. The top left corner of the shape's bounds is where the text is placed.
+    /// Horizontal type only.
+    Shape {
+        /// The shape.
+        shape: Shape,
+        /// Where its first line goes, below the top of its bounds (see [`FirstBaseline`]).
+        first_baseline: FirstBaseline,
+    },
+}
+
+impl Frame {
+    /// Its width and height, in pixels: a shape's are its bounds'. `None` for a point.
+    pub(crate) fn size(&self) -> Option<(f64, f64)> {
+        match self {
+            Frame::Point => None,
+            Frame::Box { width, height, .. } => Some((f64::from(*width), f64::from(*height))),
+            Frame::Shape { shape, .. } => {
+                let (width, height) = shape.size();
+                Some((f64::from(width), f64::from(height)))
+            }
+        }
+    }
 }
 
 /// Where a box's first baseline goes, below its top (the text frame's First Baseline setting).
@@ -217,6 +247,13 @@ pub enum FirstBaselineMode {
 /// still be shown, in pixels.
 const OVERFLOW_SLACK: f64 = 0.5;
 
+/// The most baselines a paragraph has in a shape.
+const MOST_ROWS: usize = 100_000;
+
+/// The most times a paragraph is broken in a shape until its baselines go by the characters on
+/// them.
+const MOST_PASSES: usize = 12;
+
 /// How far a line may run past its box's room and still fit, in pixels: the rounding of a box's
 /// size, which is kept in single precision.
 const FIT_SLACK: f64 = 0.005;
@@ -239,11 +276,14 @@ pub(crate) struct Setting {
 ///
 /// The every-line composer weighs only the lines a box shows: a paragraph whose lines run past
 /// the box's bottom is broken again for as many lines as it shows, until they all show.
+///
+/// In a shape, a paragraph is first broken with every baseline as high as its largest characters
+/// need, then again with each as high as those the last pass put on it, until they agree.
 pub(crate) fn set_lines(
     spans: &[Span],
     styles: &[ParagraphStyle],
     orientation: Orientation,
-    frame: Frame,
+    frame: &Frame,
     dictionaries: &Dictionaries,
 ) -> Result<Setting> {
     let vertical = orientation == Orientation::Vertical;
@@ -251,72 +291,120 @@ pub(crate) fn set_lines(
     let mut lines: Vec<Line> = Vec::new();
     let mut unhyphenated = Vec::new();
     let mut space_after = 0.0;
-    // A box's length along the lines, and across them.
-    let room = match frame {
-        Frame::Point => None,
-        Frame::Box { width, height, .. } => {
-            let (width, height) = (f64::from(width), f64::from(height));
-            Some(if vertical {
-                (height, width)
-            } else {
-                (width, height)
-            })
-        }
+    // The frame's length along the lines, and across them; its first baseline; and its shape.
+    let room = frame.size().map(|(width, height)| match vertical {
+        true => (height, width),
+        false => (width, height),
+    });
+    let (first_baseline, area) = match frame {
+        Frame::Point => (FirstBaseline::default(), None),
+        Frame::Box { first_baseline, .. } => (*first_baseline, None),
+        Frame::Shape {
+            shape,
+            first_baseline,
+        } => (*first_baseline, Some(shape.area())),
     };
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
-        // The every-line composer breaks a paragraph whose box hides some of its lines again,
-        // for the lines shown.
-        let mut most_lines = None;
+        // In a shape, the sizes of the paragraph's baselines, the last one for every one after it,
+        // and the indents, which its slots take in.
+        let sized = sizing_spans(&l.spans, l.end);
+        let mut rows = vec![RowSize::of(&sized, &ps, first_baseline)];
+        let indents = (f64::from(ps.start_indent), f64::from(ps.end_indent));
+        let ps = match area {
+            Some(_) => ParagraphStyle {
+                start_indent: 0.0,
+                end_indent: 0.0,
+                ..ps
+            },
+            None => ps,
+        };
+        let mut passes = 0;
         let (placed, overflow, languages) = loop {
-            // The languages without patterns of the lines this pass breaks.
-            let mut languages = Vec::new();
-            let (pieces, cut_short) = match room {
-                Some((along, _)) => {
-                    let hyphenation = (dictionaries, &mut languages);
-                    wrap(
-                        &l,
-                        &ps,
-                        &mut optical,
-                        vertical,
-                        along,
-                        most_lines,
-                        hyphenation,
-                    )?
+            passes += 1;
+            // The places of its lines in a shape.
+            let slots = (area.as_ref()).map(|area| {
+                let space = match l.first && !lines.is_empty() {
+                    true => f64::from(space_after + ps.space_before),
+                    false => 0.0,
+                };
+                slots(area, &rows, above_row(&lines), space, indents, &ps)
+            });
+            // How long its lines are: in a shape, those past its slots are as long as the longest.
+            let lengths: Vec<f64> = match (&slots, room) {
+                (Some(slots), _) => {
+                    let mut lengths: Vec<f64> = slots.iter().map(|s| s.width).collect();
+                    lengths.push(lengths.iter().copied().fold(1.0, f64::max));
+                    lengths
                 }
-                None => {
-                    let (line, _) = set_line(
-                        &l.spans,
-                        l.end,
-                        &ps,
-                        Lengthen::default(),
-                        &mut optical,
-                        vertical,
-                    )?;
-                    let piece = Wrapped {
-                        content: (0.0, line.width),
-                        line,
-                        spans: l.spans.clone(),
-                        first: l.first,
-                    };
-                    (vec![piece], false)
+                (None, Some((along, _))) => vec![along],
+                (None, None) => Vec::new(),
+            };
+            // The every-line composer breaks a paragraph whose box hides some of its lines again,
+            // for the lines shown.
+            let mut most_lines = None;
+            let mut found = Vec::new();
+            let set = loop {
+                // The languages without patterns of the lines this pass breaks.
+                let mut languages = Vec::new();
+                let (pieces, cut_short) = match room {
+                    Some(_) => {
+                        let hyphenation = (dictionaries, &mut languages);
+                        wrap(
+                            &l,
+                            &ps,
+                            &mut optical,
+                            vertical,
+                            &lengths,
+                            most_lines,
+                            hyphenation,
+                        )?
+                    }
+                    None => {
+                        let (line, _) = set_line(
+                            &l.spans,
+                            l.end,
+                            &ps,
+                            Lengthen::default(),
+                            &mut optical,
+                            vertical,
+                        )?;
+                        let piece = Wrapped {
+                            content: (0.0, line.width),
+                            line,
+                            spans: l.spans.clone(),
+                            first: l.first,
+                            slot: 0,
+                        };
+                        (vec![piece], false)
+                    }
+                };
+                if let Some(slots) = &slots {
+                    found = row_sizes(&pieces, slots, &l, &ps, first_baseline);
                 }
+                let above = (lines.last(), space_after);
+                let places = Places {
+                    room,
+                    first_baseline,
+                    slots: slots.as_deref(),
+                };
+                let (placed, hidden) = place(pieces, &l, &ps, places, vertical, above);
+                let shown = placed.len();
+                let again = hidden
+                    && shown > 0
+                    && ps.composer == Composer::EveryLine
+                    && most_lines.is_none_or(|most| slots.is_none() && shown < most);
+                if !again {
+                    break (placed, hidden || cut_short, languages);
+                }
+                most_lines = Some(slots.as_ref().map_or(shown, Vec::len));
             };
-            let above = (lines.last(), space_after);
-            let first = match frame {
-                Frame::Box { first_baseline, .. } => first_baseline,
-                Frame::Point => FirstBaseline::default(),
-            };
-            let (placed, hidden) = place(pieces, &l, &ps, (room, first), vertical, above);
-            let shown = placed.len();
-            let again = hidden
-                && shown > 0
-                && ps.composer == Composer::EveryLine
-                && most_lines.is_none_or(|most| shown < most);
-            if !again {
-                break (placed, hidden || cut_short, languages);
+            let size = |k: usize| rows.get(k).or(rows.last());
+            let agree = (found.iter().enumerate()).all(|(k, found)| size(k) == Some(found));
+            if agree || passes == MOST_PASSES {
+                break set;
             }
-            most_lines = Some(shown);
+            rows = found;
         };
         for language in languages {
             if !unhyphenated.contains(&language) {
@@ -342,18 +430,130 @@ pub(crate) fn set_lines(
     })
 }
 
+/// How a baseline of a shape is placed and measured, from the characters on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RowSize {
+    /// The leading and the top of the highest em box (see [`line_measures`]).
+    leading: f64,
+    em_top: f64,
+    /// The largest height of `d`.
+    d_height: f64,
+    /// Where it goes below the shape's top when it is the first.
+    first: f64,
+}
+
+impl RowSize {
+    /// That of characters of spans `sized` in paragraph style `ps`, `first_baseline` placing the
+    /// first baseline.
+    fn of(sized: &[&Span], ps: &ParagraphStyle, first_baseline: FirstBaseline) -> RowSize {
+        let (leading, em_top) = line_measures(sized, ps);
+        let d_height = (sized.iter())
+            .map(|s| s.style.font.metrics().d_height * s.style.placed_size().0)
+            .fold(0.0, f32::max);
+        RowSize {
+            leading,
+            em_top,
+            d_height: f64::from(d_height),
+            first: first_offset(sized, ps, first_baseline).0,
+        }
+    }
+}
+
+/// The sizes of the baselines that the lines `pieces` of `l` take in `slots`, down to the last one
+/// with a line. One whose slots are all empty goes by the characters after it.
+fn row_sizes(
+    pieces: &[Wrapped],
+    slots: &[Slot],
+    l: &breaks::LineSpans,
+    ps: &ParagraphStyle,
+    first_baseline: FirstBaseline,
+) -> Vec<RowSize> {
+    let mut out = Vec::new();
+    let mut pieces = (pieces.iter())
+        .filter_map(|p| Some((slots.get(p.slot)?.row, p)))
+        .peekable();
+    while let Some(&(row, _)) = pieces.peek() {
+        let mut sized = Vec::new();
+        while let Some((_, piece)) = pieces.next_if(|(r, _)| *r == row) {
+            sized.extend(sizing_spans(&piece.spans, l.end));
+        }
+        out.resize(row + 1, RowSize::of(&sized, ps, first_baseline));
+    }
+    out
+}
+
+/// The last baseline of `lines` as a line above another: its baseline, its leading and the top of
+/// its highest em box, the largest of its lines'.
+fn above_row(lines: &[Line]) -> Option<(f64, f64, f64)> {
+    let last = lines.last()?;
+    let row = (lines.iter().rev()).take_while(|line| line.baseline == last.baseline);
+    Some(row.fold(
+        (last.baseline, last.leading, last.em_top),
+        |(baseline, leading, em_top), line| {
+            (baseline, leading.max(line.leading), em_top.min(line.em_top))
+        },
+    ))
+}
+
+/// The slots of a paragraph in style `ps` in `area`, down to its bottom: its baselines as high as
+/// `rows`, the last one for every one after it, below the one `above` with `space` between them.
+/// Its slots are `indents` narrower (see [`Area::slots`]).
+fn slots(
+    area: &Area,
+    rows: &[RowSize],
+    above: Option<(f64, f64, f64)>,
+    space: f64,
+    indents: (f64, f64),
+    ps: &ParagraphStyle,
+) -> Vec<Slot> {
+    let rtl = ps.direction == Direction::RightToLeft;
+    let mut out = Vec::new();
+    let mut above = above;
+    let mut space = space;
+    for row in 0..MOST_ROWS {
+        let Some(size) = rows.get(row).or(rows.last()) else {
+            break;
+        };
+        let baseline = match above {
+            // At least a pixel below the one above it.
+            Some(above) => next_baseline(above, ps, size.leading, size.em_top).max(above.0 + 1.0),
+            None => size.first,
+        };
+        let baseline = baseline + std::mem::take(&mut space);
+        if baseline > area.height + OVERFLOW_SLACK {
+            break;
+        }
+        out.extend(area.slots(row, baseline, size.d_height, indents, rtl));
+        above = Some((baseline, size.leading, size.em_top));
+    }
+    out
+}
+
+/// Where a paragraph's lines go: the frame's length along them and across them (`None` for a
+/// point), its first baseline and, in a shape, the paragraph's slots.
+#[derive(Clone, Copy)]
+struct Places<'a> {
+    room: Option<(f64, f64)>,
+    first_baseline: FirstBaseline,
+    slots: Option<&'a [Slot]>,
+}
+
 /// Places the lines `pieces` that `l`, a line ended by a return, wraps into, in paragraph style
-/// `ps`, in `room` (the box's length along the lines and across them, or `None` for a point),
-/// below the baseline `above` gives, with the space after the paragraph above it. Stops before
-/// the first line past the box's edge, which the second value says.
+/// `ps`, in `places`, below the baseline `above` gives, with the space after the paragraph above
+/// it. Stops before the first line past the edge of the box or shape, which the second value says.
 fn place(
     pieces: Vec<Wrapped>,
     l: &breaks::LineSpans,
     ps: &ParagraphStyle,
-    (room, first_baseline): (Option<(f64, f64)>, FirstBaseline),
+    places: Places,
     vertical: bool,
     (above, space_after): (Option<&Line>, f32),
 ) -> (Vec<Line>, bool) {
+    let Places {
+        room,
+        first_baseline,
+        slots,
+    } = places;
     let mut out: Vec<Line> = Vec::new();
     for piece in pieces {
         let Wrapped {
@@ -361,29 +561,17 @@ fn place(
             spans: line_spans,
             first,
             content,
+            slot,
         } = piece;
-        // The spans that size the line: those with text, else its return's.
-        let mut sized: Vec<&Span> = line_spans.iter().filter(|s| !s.text.is_empty()).collect();
-        if sized.is_empty() {
-            sized.extend(line_spans.get(l.end));
-        }
-        // The line's leading: the largest of its spans'.
-        let leading = sized
-            .iter()
-            .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
-            .fold(0.0, f32::max);
-        line.leading = f64::from(leading);
-        line.em_top = sized
-            .iter()
-            .map(|s| {
-                let (size, _) = s.style.placed_size();
-                -f64::from(vertical::em_top(&s.style.font))
-                    * f64::from(size)
-                    * f64::from(s.style.vertical_scale)
-            })
-            .fold(0.0, f64::min);
-        line.baseline = match (out.last().or(above), room) {
-            (Some(previous), _) => {
+        let slot = match slots.map(|slots| slots.get(slot)) {
+            Some(None) => return (out, true),
+            found => found.flatten(),
+        };
+        let sized = sizing_spans(&line_spans, l.end);
+        (line.leading, line.em_top) = line_measures(&sized, ps);
+        line.baseline = match (slot, out.last().or(above), room) {
+            (Some(slot), ..) => slot.baseline,
+            (None, Some(previous), _) => {
                 let space = f64::from(if first {
                     space_after + ps.space_before
                 } else {
@@ -392,21 +580,19 @@ fn place(
                 if vertical {
                     // The previous column's leading, from its right edge to this one's.
                     previous.baseline + previous.top + previous.leading + space - line.top
-                } else if ps.leading_type == LeadingType::TopToTop {
-                    // The previous line's leading, from its em box's top to this one's.
-                    previous.baseline + previous.em_top + previous.leading + space - line.em_top
                 } else {
-                    previous.baseline + line.leading + space
+                    let above = (previous.baseline, previous.leading, previous.em_top);
+                    next_baseline(above, ps, line.leading, line.em_top) + space
                 }
             }
-            (None, None) => 0.0,
+            (None, None, None) => 0.0,
             // The first column's center: the first baseline's offset less half the cap height
             // or the size inside the box's right edge.
-            (None, Some((_, across))) if vertical => {
+            (None, None, Some((_, across))) if vertical => {
                 let (offset, half) = first_offset(&sized, ps, first_baseline);
                 offset - half - across
             }
-            (None, Some(_)) => first_offset(&sized, ps, first_baseline).0,
+            (None, None, Some(_)) => first_offset(&sized, ps, first_baseline).0,
         };
         if let Some((_, across)) = room {
             let hidden = if vertical {
@@ -445,8 +631,9 @@ fn place(
                         _ => start,
                     }
             }
-            // A box: each line aligned between its indents.
+            // A box: each line aligned between its indents. A shape: in its slot.
             Some((along, _)) => {
+                let (from, along) = slot.map_or((0.0, along), |s| (s.left, s.width));
                 let (lo, hi) = if rtl {
                     (end, along - start - indent)
                 } else {
@@ -458,7 +645,7 @@ fn place(
                     Alignment::Right => hi - width,
                     _ => lo,
                 };
-                at - content.0
+                from + at - content.0
             }
         };
         line.left = left;
@@ -476,6 +663,50 @@ fn place(
         out.push(line);
     }
     (out, false)
+}
+
+/// The spans that size the line set from `spans`: those with text, else the one at `end`, its
+/// return's.
+fn sizing_spans(spans: &[Span], end: usize) -> Vec<&Span> {
+    let mut sized: Vec<&Span> = spans.iter().filter(|s| !s.text.is_empty()).collect();
+    if sized.is_empty() {
+        sized.extend(spans.get(end));
+    }
+    sized
+}
+
+/// The leading of a line of spans `sized` in paragraph style `ps`, the largest of theirs, and the
+/// top of its highest em box (see [`Line::em_top`]).
+fn line_measures(sized: &[&Span], ps: &ParagraphStyle) -> (f64, f64) {
+    let leading = (sized.iter())
+        .map(|s| s.style.leading.unwrap_or(ps.auto_leading * s.style.size))
+        .fold(0.0, f32::max);
+    let em_top = (sized.iter())
+        .map(|s| {
+            let (size, _) = s.style.placed_size();
+            -f64::from(vertical::em_top(&s.style.font))
+                * f64::from(size)
+                * f64::from(s.style.vertical_scale)
+        })
+        .fold(0.0, f64::min);
+    (f64::from(leading), em_top)
+}
+
+/// The baseline of a line of horizontal type below another, given that one's baseline, leading and
+/// the top of its highest em box, from the line's own `leading` and `em_top`, as its leading type
+/// measures it (see [`LeadingType`]).
+fn next_baseline(
+    (above, above_leading, above_top): (f64, f64, f64),
+    ps: &ParagraphStyle,
+    leading: f64,
+    em_top: f64,
+) -> f64 {
+    if ps.leading_type == LeadingType::TopToTop {
+        // The line above's leading, from its em box's top to this one's.
+        above + above_top + above_leading - em_top
+    } else {
+        above + leading
+    }
 }
 
 /// A box's first baseline below its top for a first line of `spans` in paragraph style `ps`, as
@@ -518,19 +749,22 @@ fn first_offset(spans: &[&Span], ps: &ParagraphStyle, first: FirstBaseline) -> (
 }
 
 /// A line as wrapped in a box: set, with its spans (see [`breaks::LineSpans`]), whether it
-/// starts its paragraph, and where the text that it is aligned by starts and ends along it.
+/// starts its paragraph, where the text that it is aligned by starts and ends along it, and, in a
+/// shape, which of its paragraph's slots it takes.
 struct Wrapped {
     line: Line,
     spans: Vec<Span>,
     first: bool,
     content: (f64, f64),
+    slot: usize,
 }
 
-/// The lines that `l`, a line ended by a return, makes in a box `along` long, in paragraph style
-/// `ps`, as its composer breaks them. The every-line composer chooses every break at once, for
-/// at most `most_lines` lines, and may squeeze a ragged line or set the paragraph at 98 % or
-/// 101 % (see `compose.rs`); it leaves a paragraph with a character wider than a line to the
-/// single-line composer. The second value says whether text is left that doesn't fit.
+/// The lines that `l`, a line ended by a return, makes in a box or a shape, its lines as long as
+/// `lengths`, the last one for every line after it, in paragraph style `ps`, as its composer breaks
+/// them. The every-line composer chooses every break at once, for at most `most_lines` lines, and
+/// may squeeze a ragged line or set the paragraph at 98 % or 101 % (see `compose.rs`); it leaves a
+/// paragraph with a character wider than a line to the single-line composer. The second value says
+/// whether text is left that doesn't fit.
 ///
 /// The single-line composer takes as many characters on each line as fit between its indents,
 /// and ends it at the last place it may break before the first one that doesn't fit (see
@@ -539,6 +773,9 @@ struct Wrapped {
 /// edge. A character fits without the space after it. Breaking spaces where a line wraps stay at
 /// its end and take no room. A line whose first character doesn't fit isn't set: it and the text
 /// after it don't fit in the box.
+///
+/// In a shape, a line that neither a word nor a hyphenated part of one fits is left empty; a word
+/// that fits none of the lines left is cut in the first that one of its characters fits.
 ///
 /// The word that doesn't fit is hyphenated instead, at the last of its break points that leaves
 /// the line fitting with its hyphen (see `hyphen.rs`), unless:
@@ -559,7 +796,7 @@ fn wrap(
     ps: &ParagraphStyle,
     optical: &mut Optical,
     vertical: bool,
-    along: f64,
+    lengths: &[f64],
     most_lines: Option<usize>,
     hyphenation: (&Dictionaries, &mut Vec<Language>),
 ) -> Result<(Vec<Wrapped>, bool)> {
@@ -595,7 +832,8 @@ fn wrap(
         l,
         ps,
         vertical,
-        along,
+        lengths,
+        slot: 0,
         chars: &chars,
         span_of: &span_of,
         whole: Some(whole),
@@ -632,7 +870,8 @@ fn wrap(
             };
             let mut out = Vec::new();
             let mut start = 0;
-            for (end, hyphenated) in composed.ends {
+            for (end, hyphenated, slot) in composed.ends {
+                setter.slot = slot;
                 out.extend(setter.set(start, end, hyphenated, true, optical)?);
                 start = end;
             }
@@ -654,16 +893,20 @@ fn wrap(
     let mut out = Vec::new();
     let mut start = 0;
     let mut hyphens_in_a_row = 0;
+    // In a shape, the first slot that only some characters of the next word fit, while a later one
+    // that it fits is looked for; then whether there is none, and the word is cut in that slot.
+    let mut unfit = None;
+    let mut cut_here = lengths.len() < 2;
     loop {
         let room = setter.room(start);
         // The longest stretch from `start` that fits, ending where it may break: the character
         // that doesn't fit, the last two breaks before it, and where the line's text would end
         // at each. Justified, what the line may shrink counts.
         let from = measures.partition_point(|m| m.index < start);
-        if let Some(m) = measures.get(from) {
-            if !blank(m.index) && m.width > room + FIT_SLACK {
-                return Ok((out, true));
-            }
+        let narrow =
+            (measures.get(from)).is_some_and(|m| !blank(m.index) && m.width > room + FIT_SLACK);
+        if narrow && cut_here {
+            return Ok((out, true));
         }
         // Its first and last characters are as long as they are at a line's start and end.
         let first = measures.get(from).filter(|m| !blank(m.index));
@@ -747,6 +990,19 @@ fn wrap(
                 }
             }
         }
+        // In a shape, a slot that neither a word nor a hyphenated part of one fits stays empty.
+        if !cut_here && (narrow || (over.is_some() && last.is_none() && ends.is_empty())) {
+            if !narrow {
+                unfit.get_or_insert(setter.slot);
+            }
+            // The last length is for the lines past the slots.
+            cut_here = setter.slot + 2 >= lengths.len();
+            setter.slot += 1;
+            if let (true, Some(first)) = (cut_here, unfit) {
+                setter.slot = first;
+            }
+            continue;
+        }
         let end = match (over, last) {
             (None, _) => chars.len(),
             (Some(_), Some((b, _))) => b,
@@ -781,19 +1037,23 @@ fn wrap(
                 return Ok((out, false));
             }
             start = end;
+            setter.slot += 1;
+            (unfit, cut_here) = (None, setter.slot + 1 >= lengths.len());
             break;
         }
     }
 }
 
 /// What sets the lines of a paragraph wrapped in a box: the paragraph (`l`, its characters, and
-/// each one's span), its style, the box's length along its lines, the paragraph set on one line
-/// until a line takes it whole, and whether its last line is justified.
+/// each one's span), its style, how long its lines are (see [`wrap`]) and which of those lengths
+/// the line being set takes, the paragraph set on one line until a line takes it whole, and
+/// whether its last line is justified.
 struct Setter<'a> {
     l: &'a breaks::LineSpans,
     ps: &'a ParagraphStyle,
     vertical: bool,
-    along: f64,
+    lengths: &'a [f64],
+    slot: usize,
     chars: &'a [char],
     span_of: &'a [usize],
     whole: Option<Line>,
@@ -806,13 +1066,19 @@ struct Setter<'a> {
 impl Setter<'_> {
     /// The room of the line that starts at character `start`, between its indents.
     fn room(&self, start: usize) -> f64 {
+        let length = self.lengths.get(self.slot).or(self.lengths.last());
+        length.copied().unwrap_or(0.0) - self.indents(start)
+    }
+
+    /// What the indents take from the line that starts at character `start`.
+    fn indents(&self, start: usize) -> f64 {
         let ps = self.ps;
         let indent = if self.l.first && start == 0 {
             ps.first_line_indent
         } else {
             0.0
         };
-        self.along - f64::from(ps.start_indent + ps.end_indent + indent)
+        f64::from(ps.start_indent + ps.end_indent + indent)
     }
 
     /// The line of characters `start..end`, ending with a hyphen or not; justified, or run past
@@ -854,6 +1120,7 @@ impl Setter<'_> {
                     && !wrapped
                     && !ps.alignment.justified()
                     && !ps.roman_hanging
+                    && !text.last().is_some_and(|&c| breaks::breaking_space(c))
                     && line.width <= room + FIT_SLACK =>
             {
                 let width = line.width;
@@ -867,11 +1134,7 @@ impl Setter<'_> {
             }
             _ => {
                 let (line, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
-                let extent = if wrapped || justify || ps.roman_hanging {
-                    content(&measures, &text, hyphenated, self.scale)
-                } else {
-                    (0.0, line.width)
-                };
+                let extent = content(&measures, &text, hyphenated, self.scale);
                 let last = text.iter().rposition(|&c| !breaks::breaking_space(c));
                 let hang = last
                     .filter(|&i| ps.kinsoku.hangs(ps.burasagari, text[i]))
@@ -1001,6 +1264,7 @@ impl Setter<'_> {
             spans,
             first: l.first && start == 0,
             content: extent,
+            slot: self.slot,
         }))
     }
 }
@@ -1085,7 +1349,8 @@ fn every_line(
         mojikumi: ps.mojikumi != Mojikumi::None,
         breaks: &breaks,
         hyphens: &hyphens,
-        rooms: (setter.room(0), setter.room(1)),
+        lengths: setter.lengths,
+        indents: (setter.indents(0), setter.indents(1)),
         justified: ps.alignment.justified(),
         end_justified: setter.end_justified,
         most_hyphens: settings.most_in_a_row(),
@@ -1094,7 +1359,7 @@ fn every_line(
     };
     let composed = paragraph.compose(ps);
     // A word without patterns that a line wraps before or cuts might have been hyphenated.
-    for &(end, _) in composed.iter().flat_map(|c| &c.ends) {
+    for &(end, ..) in composed.iter().flat_map(|c| &c.ends) {
         let first = (end..chars.len()).find(|&i| !blank[i]).unwrap_or(end);
         let word = unpatterned
             .iter()

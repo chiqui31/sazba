@@ -47,6 +47,11 @@
 //! * When no way of breaking it fits at full size or at 98 %, its lines run past their edges as
 //!   another paragraph's do.
 //!
+//! **Shapes.** In a shape, a line also depends on which of the paragraph's slots it takes (see
+//! `area.rs`): the next one, or when nothing fits it, the next one that something fits, at no cost.
+//! When nothing fits any slot left, the line takes the first that a character fits, and ends where
+//! it can't break. A ragged paragraph of one word doesn't run past its slot.
+//!
 //! **Justified lines.**
 //!
 //! * A line with slack costs nothing up to its shrink, unless it ends with a hyphen; otherwise,
@@ -161,8 +166,11 @@ pub(super) struct Paragraph<'a> {
     /// The hyphenation points: for each character, whether a line may end before it with a
     /// hyphen.
     pub(super) hyphens: &'a HashMap<usize, Hyphen>,
-    /// The room of its first line and of the others, in pixels.
-    pub(super) rooms: (f64, f64),
+    /// How long its lines are, in pixels, the last length for every line after it: one length in a
+    /// box; in a shape, its slots' (see `area.rs`), then the longest's for the lines past them.
+    pub(super) lengths: &'a [f64],
+    /// What the indents take from its first line and from the others, in pixels.
+    pub(super) indents: (f64, f64),
     /// Whether its lines are justified, and whether its last line is too.
     pub(super) justified: bool,
     pub(super) end_justified: bool,
@@ -176,33 +184,36 @@ pub(super) struct Paragraph<'a> {
     pub(super) widenable: bool,
 }
 
-/// A paragraph's lines: where each ends and whether with a hyphen, and the scale the paragraph
-/// is set at: [`NARROWED`], [`WIDENED`] or 1.
+/// A paragraph's lines: where each ends, whether with a hyphen, and the length it takes (see
+/// [`Paragraph::lengths`]); and the scale the paragraph is set at: [`NARROWED`], [`WIDENED`] or 1.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Composed {
-    pub(super) ends: Vec<(usize, bool)>,
+    pub(super) ends: Vec<(usize, bool, usize)>,
     pub(super) scale: f64,
     /// The lines' demerits.
     demerits: f64,
 }
 
-/// A line a paragraph may have: where it ends, whether with a hyphen, its demerits, and whether
-/// it fits only narrowed.
+/// A line a paragraph may have: where it ends, whether with a hyphen, its demerits, whether it
+/// fits only narrowed, and whether it ends where it can't break.
 #[derive(Clone, Copy, Debug)]
 struct Candidate {
     end: usize,
     hyphenated: bool,
     demerits: f64,
     narrowed: bool,
+    forced: bool,
 }
 
 /// The cheapest way found to reach a place where a line may end: its demerits, and the place the
-/// line that ends there starts at, with the hyphens in a row there and the lines before it.
+/// line that ends there starts at, with the hyphens in a row there and the lengths taken before
+/// it; and the length that line takes.
 #[derive(Clone, Copy, Debug)]
 struct Node {
     demerits: f64,
     hyphenated: bool,
     narrowed: bool,
+    length: usize,
     previous: Option<(usize, u32, usize)>,
 }
 
@@ -211,13 +222,10 @@ impl Paragraph<'_> {
     /// have end. `None` when no way of breaking it fits: a character is wider than a line.
     pub(super) fn compose(&self, ps: &ParagraphStyle) -> Option<Composed> {
         if !self.widenable {
-            return self.compose_in(self.rooms, None, ps);
+            return self.compose_in(None, ps);
         }
         // Broken at 100 %, 98 % and 101 %, its lines fitting their rooms at that scale.
-        let at = |scale: f64| {
-            let rooms = (self.rooms.0 / scale, self.rooms.1 / scale);
-            self.compose_in(rooms, Some(scale), ps)
-        };
+        let at = |scale: f64| self.compose_in(Some(scale), ps);
         let full = at(1.0);
         let narrowed = at(NARROWED).filter(|n| {
             full.as_ref()
@@ -229,7 +237,7 @@ impl Paragraph<'_> {
         }
         // No way of breaking it fits at either scale: its lines run past as other paragraphs'.
         let Some(full) = full else {
-            return self.compose_in(self.rooms, None, ps);
+            return self.compose_in(None, ps);
         };
         let widened = at(WIDENED).filter(|w| w.demerits * WIDENED * WIDENED < full.demerits);
         Some(widened.map_or(full, |w| Composed {
@@ -238,25 +246,25 @@ impl Paragraph<'_> {
         }))
     }
 
-    /// Its lines as [`Paragraph::compose`] breaks them, its first line and the others `rooms`
-    /// long: at `scale`, its rooms divided by it, each line fitting its room; else at 100 % or
-    /// narrowed, lines running past theirs.
-    fn compose_in(
-        &self,
-        rooms: (f64, f64),
-        scale: Option<f64>,
-        ps: &ParagraphStyle,
-    ) -> Option<Composed> {
+    /// Its lines as [`Paragraph::compose`] breaks them: at `scale`, its rooms divided by it, each
+    /// line fitting its room; else at 100 % or narrowed, lines running past theirs.
+    ///
+    /// A line takes the next length; in a shape, when nothing fits there, the next slot something
+    /// fits, else the first that a character fits. When none does, the text ends there.
+    fn compose_in(&self, scale: Option<f64>, ps: &ParagraphStyle) -> Option<Composed> {
         let len = self.blank.len();
         let mut nodes: BTreeMap<(usize, u32, usize), Node> = BTreeMap::new();
         let start = Node {
             demerits: 0.0,
             hyphenated: false,
             narrowed: false,
+            length: 0,
             previous: None,
         };
         nodes.insert((0, 0, 0), start);
-        let mut lines: HashMap<usize, Vec<Candidate>> = HashMap::new();
+        // In a shape, how many slots it has, the lengths before the last one; 0 in a box.
+        let last = self.lengths.len().saturating_sub(1);
+        let mut lines: HashMap<(usize, u64), Vec<Candidate>> = HashMap::new();
         let mut next = (0, 0, 0);
         // Whether a node holds as many lines as the paragraph may have.
         let full = |key: (usize, u32, usize)| self.most_lines == Some(key.2);
@@ -265,34 +273,82 @@ impl Paragraph<'_> {
             if key.0 == len || full(key) {
                 continue;
             }
-            let candidates = lines
-                .entry(key.0)
-                .or_insert_with(|| self.lines_from(key.0, rooms, scale, ps));
-            for c in candidates.iter() {
-                let in_a_row = if c.hyphenated { key.1 + 1 } else { 0 };
-                if in_a_row > self.most_hyphens {
+            let indent = if key.0 == 0 {
+                self.indents.0
+            } else {
+                self.indents.1
+            };
+            // A line may end with a hyphen when no more lines before it do than allowed.
+            let in_a_row = |c: &Candidate| if c.hyphenated { key.1 + 1 } else { 0 };
+            // The lines it may be in a length, those with too many hyphens in a row left out.
+            let mut lines_in = |length: usize| -> Vec<Candidate> {
+                let along = self.lengths.get(length.min(last)).copied();
+                let room = (along.unwrap_or(0.0) - indent) / scale.unwrap_or(1.0);
+                (lines.entry((key.0, room.to_bits())))
+                    .or_insert_with(|| self.lines_from(key.0, room, scale, ps))
+                    .iter()
+                    .filter(|&c| in_a_row(c) <= self.most_hyphens)
+                    .copied()
+                    .collect()
+            };
+            // The length it takes, and its lines there: in a shape, a slot that something fits,
+            // else the first that a character fits, else the length past them all.
+            let mut taken = None;
+            for length in key.2..last {
+                let found = lines_in(length);
+                if found.iter().any(|c| !c.forced) {
+                    taken = Some((length, found));
+                    break;
+                }
+                if taken.is_none() && !found.is_empty() {
+                    taken = Some((length, found));
+                }
+            }
+            let (length, candidates) = match (taken, self.most_lines) {
+                (Some(taken), _) => taken,
+                (None, Some(most)) if last > 0 => {
+                    // The text ends here.
+                    let end = Node {
+                        hyphenated: false,
+                        narrowed: false,
+                        length: most,
+                        previous: Some(key),
+                        ..node
+                    };
+                    let key = (key.0, key.1, most);
+                    if nodes.get(&key).is_none_or(|n| end.demerits < n.demerits) {
+                        nodes.insert(key, end);
+                    }
                     continue;
                 }
+                (None, _) => {
+                    let length = key.2.max(last);
+                    (length, lines_in(length))
+                }
+            };
+            // Without a limit, how many lines there are past the last length doesn't matter.
+            let after = match self.most_lines {
+                Some(_) => length + 1,
+                None => (length + 1).min(last),
+            };
+            for c in &candidates {
                 // Without a limit, how many hyphens in a row doesn't matter.
                 let in_a_row = if self.most_hyphens == u32::MAX {
                     0
                 } else {
-                    in_a_row
+                    in_a_row(c)
                 };
+                let key_after = (c.end, in_a_row, after);
                 let demerits = node.demerits + c.demerits;
-                // Without a limit, how many lines there are doesn't matter.
-                let count = self.most_lines.map_or(0, |_| key.2 + 1);
-                let better = nodes
-                    .get(&(c.end, in_a_row, count))
-                    .is_none_or(|n| demerits < n.demerits);
-                if better {
+                if (nodes.get(&key_after)).is_none_or(|n| demerits < n.demerits) {
                     let node = Node {
                         demerits,
                         hyphenated: c.hyphenated,
                         narrowed: c.narrowed,
+                        length,
                         previous: Some(key),
                     };
-                    nodes.insert((c.end, in_a_row, count), node);
+                    nodes.insert(key_after, node);
                 }
             }
         }
@@ -310,7 +366,10 @@ impl Paragraph<'_> {
             let Some(previous) = node.previous else {
                 break;
             };
-            ends.push((key.0, node.hyphenated));
+            // Where the text ends early, no line ends.
+            if previous.0 < key.0 {
+                ends.push((key.0, node.hyphenated, node.length));
+            }
             narrowed |= node.narrowed;
             key = previous;
         }
@@ -323,18 +382,17 @@ impl Paragraph<'_> {
         })
     }
 
-    /// The lines that may start at character `start`, with their demerits, the first line and
-    /// the others `rooms` long, at `scale` (see [`Paragraph::compose_in`]): none when its first
-    /// character doesn't fit.
+    /// The lines that may start at character `start`, with their demerits, in a room `room` pixels
+    /// long, at `scale` (see [`Paragraph::compose_in`]): none when its first character doesn't
+    /// fit.
     fn lines_from(
         &self,
         start: usize,
-        rooms: (f64, f64),
+        room: f64,
         scale: Option<f64>,
         ps: &ParagraphStyle,
     ) -> Vec<Candidate> {
         let len = self.blank.len();
-        let room = if start == 0 { rooms.0 } else { rooms.1 };
         let mut out = Vec::new();
         let from = self.measures.partition_point(|m| m.index < start);
         if let Some(m) = self.measures.get(from) {
@@ -360,6 +418,7 @@ impl Paragraph<'_> {
                 hyphenated: hyphen.is_some(),
                 demerits: (cost + penalty).powi(2),
                 narrowed,
+                forced,
             })
         };
         // The line's width, where its text ends, and the flex of its text, as each character
@@ -464,6 +523,11 @@ impl Paragraph<'_> {
         // How far it runs past its room at full size.
         let past = text - room * scale.unwrap_or(1.0);
         let narrowed = narrowable && past > squeeze(flex, text) + FIT_SLACK;
+        // In a shape, a ragged paragraph of one word never runs past its slot.
+        let one_word = last && first && !self.justified && !self.breaks.contains(&true);
+        if self.lengths.len() > 1 && one_word && past > FIT_SLACK {
+            return None;
+        }
         if last && !justify {
             return Some((RUN_OVER * 100.0 * (-slack).max(0.0) / text, narrowed));
         }
@@ -567,7 +631,8 @@ mod tests {
             pushed: &vec![false; blank.len()],
             mojikumi: false,
             hyphens: &hyphens,
-            rooms: (room, room),
+            lengths: &[room],
+            indents: (0.0, 0.0),
             justified: ps.alignment.justified(),
             end_justified: ps.alignment == Alignment::JustifyAll,
             most_hyphens: ps.hyphenation.most_in_a_row(),
@@ -576,7 +641,7 @@ mod tests {
         };
         let mut start = 0;
         let mut out = Vec::new();
-        for (end, hyphenated) in paragraph.compose(ps).unwrap().ends {
+        for (end, hyphenated, _) in paragraph.compose(ps).unwrap().ends {
             let line: String = chars[start..end].iter().collect();
             let line = line.trim_end().to_string();
             out.push(if hyphenated { line + "-" } else { line });
@@ -671,7 +736,8 @@ mod tests {
                 pushed: &vec![false; blank.len()],
                 mojikumi: false,
                 hyphens: &HashMap::new(),
-                rooms: (room, room),
+                lengths: &[room],
+                indents: (0.0, 0.0),
                 justified: false,
                 end_justified: false,
                 most_hyphens: u32::MAX,

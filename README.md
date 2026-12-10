@@ -16,10 +16,10 @@ keeps the two as close as it can, but some layers may come out a little differen
 
 - **Pixels.** Sazba draws glyphs with its own rasterizer and anti-aliasing, so the pixels along
   their edges differ slightly.
-- **Line breaks in Paragraph Type.** Sazba hyphenates US English with built-in patterns, and
-  other languages only with the patterns registered for them, where Photoshop has its own
-  dictionaries. Hyphenation choices, and lines weighed or squeezed a little differently, can
-  break some paragraphs at other places.
+- **Line breaks in Paragraph Type and Area Type.** Sazba hyphenates US English with built-in
+  patterns, and other languages only with the patterns registered for them, where Photoshop has
+  its own dictionaries. Hyphenation choices, and lines weighed or squeezed a little
+  differently, can break some paragraphs at other places.
 - **Upright characters in vertical type.** In a font without vertical metrics, Sazba gives each
   upright character a cell one em tall, where Photoshop spaces them further apart.
 

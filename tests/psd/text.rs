@@ -456,6 +456,33 @@ fn a_first_baseline_is_written_in_txt2_unless_it_is_the_default() {
 }
 
 #[test]
+fn area_type_is_written_with_its_shape() {
+    use sazba::Shape;
+    let corners = [(30.0, 10.0), (130.0, 10.0), (80.0, 90.0)];
+    let shape = Shape::polygon(&corners).unwrap();
+    let t = point("Kiel", &noto(), 24.0).in_shape(shape);
+    let psd = written(vec![Layer::text(t, (50.0, 20.0))]);
+    // The path from the top left corner of its bounds, each side a curve.
+    let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+    let Engine::Array(path) = txt2.at("0/8/0/0/0/1/0") else {
+        panic!("no path");
+    };
+    let side = |a: (f64, f64), b: (f64, f64)| [a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1];
+    let expected = [
+        side((0.0, 0.0), (100.0, 0.0)),
+        side((100.0, 0.0), (50.0, 80.0)),
+        side((50.0, 80.0), (0.0, 0.0)),
+    ];
+    let expected: Vec<Engine> = expected.into_iter().flatten().map(Engine::Real).collect();
+    assert_eq!(path, &expected);
+    let data = txt2.at("0/8/0/0/0/2");
+    assert_eq!(data.at("0"), &Engine::Int(1));
+    let range = Engine::Array(vec![Engine::Real(-3.0), Engine::Real(-3.0)]);
+    assert_eq!(data.at("6"), &range);
+    assert_eq!(data.at("11/4"), &Engine::Int(-3));
+}
+
+#[test]
 fn paragraph_type_is_written_with_its_box() {
     let t = point("Hamburg Bremen Kiel", &noto(), 24.0).in_box(120.0, 30.0);
     let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
