@@ -23,7 +23,7 @@ pub use layout::{
     KashidaWidth, Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation,
     ParagraphStyle, Position, Shape, Span, ambiguous_return, hard_return, soft_return,
 };
-pub use psd::{Canvas, Content, Document, Layer};
+pub use psd::{Canvas, Content, Document, Layer, Lock};
 pub use render::{AntiAlias, Image};
 pub use text::Text;
 pub use units::Unit;

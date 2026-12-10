@@ -67,8 +67,8 @@ pub enum Content {
     Text(Text),
 }
 
-/// A layer: its content, where it sits on the canvas, its name, opacity, visibility and effects:
-/// what Photoshop's Layers panel shows.
+/// A layer: its content, where it sits on the canvas, its name, opacity, visibility, locks and
+/// effects: what Photoshop's Layers panel shows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layer {
     /// What the layer holds.
@@ -86,20 +86,22 @@ pub struct Layer {
     /// Whether the layer is shown (the eye in the Layers panel); a hidden layer is kept but not
     /// in the merged image.
     pub visible: bool,
+    /// The lock buttons that are on in the Layers panel.
+    pub lock: Lock,
     /// The layer's effects (its Layer Style), drawn from its alpha in the merged image and written
     /// for Photoshop to draw (see [`Effect`]).
     pub effects: Vec<Effect>,
 }
 
 impl Layer {
-    /// A visible, fully opaque raster layer of `image` at `position` (see [`Layer::position`]),
-    /// named by default, without effects.
+    /// A visible, fully opaque, unlocked raster layer of `image` at `position` (see
+    /// [`Layer::position`]), named by default, without effects.
     pub fn image(image: Image, position: (f32, f32)) -> Layer {
         Layer::of(Content::Raster(image), position)
     }
 
-    /// A visible, fully opaque type layer of `text` at `position` (see [`Layer::position`]),
-    /// named by default, without effects.
+    /// A visible, fully opaque, unlocked type layer of `text` at `position` (see
+    /// [`Layer::position`]), named by default, without effects.
     pub fn text(text: Text, position: (f32, f32)) -> Layer {
         Layer::of(Content::Text(text), position)
     }
@@ -111,13 +113,49 @@ impl Layer {
             name: None,
             opacity: 1.0,
             visible: true,
+            lock: Lock::default(),
             effects: Vec::new(),
         }
     }
 }
 
+/// Which of a layer's lock buttons are on in the Layers panel. A locked layer is saved with its
+/// pixels and text as they are; Photoshop keeps them from being changed. Type kept as text locks
+/// neither its transparent nor its image pixels, as in Photoshop's panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lock {
+    /// Lock transparent pixels: painting changes only the pixels that aren't transparent.
+    pub transparent_pixels: bool,
+    /// Lock image pixels: the pixels can't be painted on. It covers transparent pixels, which are
+    /// then saved as unlocked, as Photoshop's panel shows them.
+    pub image_pixels: bool,
+    /// Lock position: the layer can't be moved.
+    pub position: bool,
+    /// Prevent auto-nesting into and out of artboards and frames.
+    pub artboards: bool,
+    /// Lock all: the layer can't be changed in any way. It covers the other locks, which are saved
+    /// as they are.
+    pub all: bool,
+}
+
+impl Lock {
+    /// The layer's protection flags, as its `lspf` block holds them: a bit for each lock.
+    fn flags(self) -> u32 {
+        [
+            (self.transparent_pixels && !self.image_pixels, 0x01),
+            (self.image_pixels, 0x02),
+            (self.position, 0x04),
+            (self.artboards, 0x08),
+            (self.all, 0x8000_0000),
+        ]
+        .iter()
+        .filter(|(on, _)| *on)
+        .fold(0, |flags, (_, bit)| flags | bit)
+    }
+}
+
 /// A layer as written: its name, its pixels on the canvas, its text when it keeps it, and its
-/// opacity, visibility and effects.
+/// opacity, visibility, locks and effects.
 #[derive(Clone, Debug)]
 struct Entry {
     name: String,
@@ -125,6 +163,7 @@ struct Entry {
     text: Option<Typed>,
     opacity: f32,
     visible: bool,
+    lock: Lock,
     effects: Vec<Effect>,
 }
 
@@ -250,7 +289,8 @@ impl Document {
     /// unit, set and drawn here, so that a layer that can't be written is refused now, not when
     /// the file is.
     ///
-    /// Fails when the layer's opacity isn't from 0 to 1, its name is over 255 UTF-16 units (an
+    /// Fails when the layer's opacity isn't from 0 to 1, it is type that locks its transparent or
+    /// image pixels (see [`Lock`]), its name is over 255 UTF-16 units (an
     /// emoji counts 2), the document already holds 32,767 layers, an effect is out of
     /// Photoshop's ranges (see [`Effect`]), the position isn't finite (or whole, for an image),
     /// or the content can't be written: an image over 30,000 pixels a side or reaching past
@@ -289,6 +329,13 @@ impl Document {
             return Err(Error::Invalid(format!(
                 "layer {name:?}: the opacity must be from 0 to 1, not {}",
                 layer.opacity
+            )));
+        }
+        let pixels = layer.lock.transparent_pixels || layer.lock.image_pixels;
+        if pixels && !rasterize && matches!(layer.content, Content::Text(_)) {
+            return Err(Error::Invalid(format!(
+                "layer {name:?}: type can't lock its transparent or image pixels, as in \
+                 Photoshop: add it rasterized"
             )));
         }
         if name.encode_utf16().count() > MAX_NAME_UNITS {
@@ -379,6 +426,7 @@ impl Document {
             text,
             opacity,
             visible: layer.visible,
+            lock: layer.lock,
             effects,
         });
         Ok(())
@@ -610,6 +658,9 @@ impl Document {
             out.pad_from(start, 4);
             block(out, b"luni", &unicode_name(&layer.name));
             block(out, b"lyid", &(i as u32 + 1).to_be_bytes());
+            if layer.lock != Lock::default() {
+                block(out, b"lspf", &layer.lock.flags().to_be_bytes());
+            }
             if let Some(typed) = &layer.text {
                 block(out, b"TySh", &typed.tysh);
             }

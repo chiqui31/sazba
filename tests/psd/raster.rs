@@ -3,7 +3,7 @@
 use super::reader::read;
 use super::{layer_image, noto, saved};
 use super::{plane, solid};
-use sazba::{Canvas, CharacterStyle, Document, Image, Layer, Text};
+use sazba::{Canvas, CharacterStyle, Document, Image, Layer, Lock, Text};
 
 #[test]
 fn rendered_type_round_trips_as_a_raster_layer() {
@@ -89,6 +89,66 @@ fn layers_are_composited_bottom_to_top() {
     assert_eq!(psd.layers[2].flags, 0x02);
     assert_eq!(psd.merged[0], [0, 0, 128, 128, 0, 0, 128, 128]);
     assert_eq!(psd.merged[2], [255, 255, 128, 128, 255, 255, 128, 128]);
+}
+
+#[test]
+fn locks_are_kept_as_protection_flags() {
+    let mut doc = Document::new(Canvas::new(2, 2)).unwrap();
+    let locks = [
+        Lock::default(),
+        Lock {
+            transparent_pixels: true,
+            position: true,
+            ..Lock::default()
+        },
+        Lock {
+            transparent_pixels: true,
+            image_pixels: true,
+            artboards: true,
+            ..Lock::default()
+        },
+        Lock {
+            position: true,
+            all: true,
+            ..Lock::default()
+        },
+    ];
+    for lock in locks {
+        doc.add(Layer {
+            lock,
+            ..Layer::image(solid(2, 2, [9, 9, 9, 255]), (0.0, 0.0))
+        })
+        .unwrap();
+    }
+    let psd = read(&saved(&doc, false).unwrap());
+    let flags: Vec<Option<&[u8]>> = psd.layers.iter().map(|l| l.block("lspf")).collect();
+    let expected: [Option<&[u8]>; 4] = [
+        None,
+        Some(&[0, 0, 0, 0x05]),
+        Some(&[0, 0, 0, 0x0a]),
+        Some(&[0x80, 0, 0, 0x04]),
+    ];
+    assert_eq!(flags, expected);
+}
+
+#[test]
+fn type_locks_its_pixels_only_rasterized() {
+    let mut doc = Document::new(Canvas::new(200, 100)).unwrap();
+    let layer = Layer {
+        lock: Lock {
+            transparent_pixels: true,
+            ..Lock::default()
+        },
+        ..Layer::text(
+            Text::new("Locked", CharacterStyle::new(noto(), 24.0)),
+            (10.0, 50.0),
+        )
+    };
+    let err = doc.add(layer.clone()).unwrap_err().to_string();
+    assert!(err.contains("transparent or image pixels"), "{err}");
+    doc.add_rasterized(layer).unwrap();
+    let psd = read(&saved(&doc, false).unwrap());
+    assert_eq!(psd.layers[0].block("lspf"), Some(&[0, 0, 0, 0x01][..]));
 }
 
 #[test]
