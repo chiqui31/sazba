@@ -189,9 +189,9 @@ pub enum Frame {
         /// Where its first line goes (see [`FirstBaseline`]).
         first_baseline: FirstBaseline,
     },
-    /// A closed shape (Area Type), as a box whose lines are as long as the shape is wide there:
-    /// see [`Shape`]. The top left corner of the shape's bounds is where the text is placed.
-    /// Horizontal type only.
+    /// A closed shape (Area Type), as a box whose lines are as long as the shape is wide there,
+    /// or its columns as long as it is high there: see [`Shape`]. The top left corner of the
+    /// shape's bounds is where the text is placed.
     Shape {
         /// The shape.
         shape: Shape,
@@ -302,14 +302,14 @@ pub(crate) fn set_lines(
         Frame::Shape {
             shape,
             first_baseline,
-        } => (*first_baseline, Some(shape.area())),
+        } => (*first_baseline, Some(shape.area(vertical))),
     };
     for l in breaks::lines(spans) {
         let ps = paragraph_style(styles, l.paragraph);
         // In a shape, the sizes of the paragraph's baselines, the last one for every one after it,
         // and the indents, which its slots take in.
         let sized = sizing_spans(&l.spans, l.end);
-        let mut rows = vec![RowSize::of(&sized, &ps, first_baseline)];
+        let mut rows = vec![RowSize::of(&sized, &ps, first_baseline, vertical)];
         let indents = (f64::from(ps.start_indent), f64::from(ps.end_indent));
         let ps = match area {
             Some(_) => ParagraphStyle {
@@ -328,7 +328,8 @@ pub(crate) fn set_lines(
                     true => f64::from(space_after + ps.space_before),
                     false => 0.0,
                 };
-                slots(area, &rows, above_row(&lines), space, indents, &ps)
+                let above = above_row(&lines, vertical);
+                slots(area, &rows, above, space, indents, &ps, vertical)
             });
             // How long its lines are: in a shape, those past its slots are as long as the longest.
             let lengths: Vec<f64> = match (&slots, room) {
@@ -380,7 +381,7 @@ pub(crate) fn set_lines(
                     }
                 };
                 if let Some(slots) = &slots {
-                    found = row_sizes(&pieces, slots, &l, &ps, first_baseline);
+                    found = row_sizes(&pieces, slots, &l, &ps, (first_baseline, vertical));
                 }
                 let above = (lines.last(), space_after);
                 let places = Places {
@@ -430,31 +431,52 @@ pub(crate) fn set_lines(
     })
 }
 
-/// How a baseline of a shape is placed and measured, from the characters on it.
+/// How a baseline (a column's center, in vertical type) of a shape is placed and measured, from
+/// the characters on it, in the shape as its lines see it (see `Shape::area`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct RowSize {
-    /// The leading and the top of the highest em box (see [`line_measures`]).
+    /// Its leading, and the top of its highest em box (see [`line_measures`]), or in a column
+    /// half its widest em, negative.
     leading: f64,
-    em_top: f64,
-    /// The largest height of `d`.
-    d_height: f64,
-    /// Where it goes below the shape's top when it is the first.
+    top: f64,
+    /// How far above and below it its room is measured: from nine tenths of the largest height
+    /// of `d` above it, or in a column across as much, centered on it.
+    band: (f64, f64),
+    /// Where it goes below the shape's top (or left of its right edge) when it is the first.
     first: f64,
 }
 
 impl RowSize {
     /// That of characters of spans `sized` in paragraph style `ps`, `first_baseline` placing the
-    /// first baseline.
-    fn of(sized: &[&Span], ps: &ParagraphStyle, first_baseline: FirstBaseline) -> RowSize {
+    /// first one, on a column when `vertical`.
+    fn of(
+        sized: &[&Span],
+        ps: &ParagraphStyle,
+        first_baseline: FirstBaseline,
+        vertical: bool,
+    ) -> RowSize {
         let (leading, em_top) = line_measures(sized, ps);
+        let (offset, half_cap) = first_offset(sized, ps, first_baseline);
         let d_height = (sized.iter())
             .map(|s| s.style.font.metrics().d_height * s.style.placed_size().0)
             .fold(0.0, f32::max);
+        let band = area::BAND * f64::from(d_height);
+        if vertical {
+            let half = (sized.iter())
+                .map(|s| f64::from(s.style.size) / 2.0)
+                .fold(0.0, f64::max);
+            return RowSize {
+                leading,
+                top: -half,
+                band: (band / 2.0, band / 2.0),
+                first: offset - half_cap,
+            };
+        }
         RowSize {
             leading,
-            em_top,
-            d_height: f64::from(d_height),
-            first: first_offset(sized, ps, first_baseline).0,
+            top: em_top,
+            band: (band, 0.0),
+            first: offset,
         }
     }
 }
@@ -466,7 +488,7 @@ fn row_sizes(
     slots: &[Slot],
     l: &breaks::LineSpans,
     ps: &ParagraphStyle,
-    first_baseline: FirstBaseline,
+    (first_baseline, vertical): (FirstBaseline, bool),
 ) -> Vec<RowSize> {
     let mut out = Vec::new();
     let mut pieces = (pieces.iter())
@@ -477,27 +499,30 @@ fn row_sizes(
         while let Some((_, piece)) = pieces.next_if(|(r, _)| *r == row) {
             sized.extend(sizing_spans(&piece.spans, l.end));
         }
-        out.resize(row + 1, RowSize::of(&sized, ps, first_baseline));
+        out.resize(row + 1, RowSize::of(&sized, ps, first_baseline, vertical));
     }
     out
 }
 
-/// The last baseline of `lines` as a line above another: its baseline, its leading and the top of
-/// its highest em box, the largest of its lines'.
-fn above_row(lines: &[Line]) -> Option<(f64, f64, f64)> {
+/// The last baseline of `lines` (columns, when `vertical`) as a line above another: its baseline,
+/// its leading and its top (see [`RowSize`]), the largest of its lines'.
+fn above_row(lines: &[Line], vertical: bool) -> Option<(f64, f64, f64)> {
     let last = lines.last()?;
+    let top = |line: &Line| if vertical { line.top } else { line.em_top };
     let row = (lines.iter().rev()).take_while(|line| line.baseline == last.baseline);
     Some(row.fold(
-        (last.baseline, last.leading, last.em_top),
-        |(baseline, leading, em_top), line| {
-            (baseline, leading.max(line.leading), em_top.min(line.em_top))
+        (last.baseline, last.leading, top(last)),
+        |(baseline, leading, highest), line| {
+            (baseline, leading.max(line.leading), highest.min(top(line)))
         },
     ))
 }
 
 /// The slots of a paragraph in style `ps` in `area`, down to its bottom: its baselines as high as
 /// `rows`, the last one for every one after it, below the one `above` with `space` between them.
-/// Its slots are `indents` narrower (see [`Area::slots`]).
+/// Its slots are `indents` narrower (see [`Area::slots`]). In vertical type (`vertical`), its
+/// columns, leftward from the one `above`; their slots' baselines are where columns are, left of
+/// the shape's right edge, negative.
 fn slots(
     area: &Area,
     rows: &[RowSize],
@@ -505,26 +530,34 @@ fn slots(
     space: f64,
     indents: (f64, f64),
     ps: &ParagraphStyle,
+    vertical: bool,
 ) -> Vec<Slot> {
-    let rtl = ps.direction == Direction::RightToLeft;
+    let rtl = !vertical && ps.direction == Direction::RightToLeft;
+    // A column's place in the turned area, from its center's.
+    let across = if vertical { area.height } else { 0.0 };
     let mut out = Vec::new();
-    let mut above = above;
+    let mut above = above.map(|(baseline, leading, top)| (baseline + across, leading, top));
     let mut space = space;
     for row in 0..MOST_ROWS {
         let Some(size) = rows.get(row).or(rows.last()) else {
             break;
         };
         let baseline = match above {
-            // At least a pixel below the one above it.
-            Some(above) => next_baseline(above, ps, size.leading, size.em_top).max(above.0 + 1.0),
+            // A column the leading of the one before from its edge; at least a pixel past it.
+            Some(above) if vertical => (above.0 + above.2 + above.1 - size.top).max(above.0 + 1.0),
+            Some(above) => next_baseline(above, ps, size.leading, size.top).max(above.0 + 1.0),
             None => size.first,
         };
         let baseline = baseline + std::mem::take(&mut space);
         if baseline > area.height + OVERFLOW_SLACK {
             break;
         }
-        out.extend(area.slots(row, baseline, size.d_height, indents, rtl));
-        above = Some((baseline, size.leading, size.em_top));
+        let found = area.slots(row, baseline, size.band, indents, rtl);
+        out.extend(found.into_iter().map(|slot| Slot {
+            baseline: slot.baseline - across,
+            ..slot
+        }));
+        above = Some((baseline, size.leading, size.top));
     }
     out
 }

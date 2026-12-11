@@ -16,12 +16,17 @@
 //! * **Mixed sizes.** A baseline goes by the characters on it, in all its slots: the largest of
 //!   their leadings and heights of `d`. They depend on where the lines break, and the breaks on
 //!   them: the paragraph is broken again until they agree (see `set_lines`).
+//! * **Columns.** Vertical type is set as horizontal type would be in the shape turned a quarter
+//!   turn clockwise: columns a leading apart from edge to edge, from the first inside the right
+//!   edge of the shape's bounds, as in a box, leftward. A column has the room that is inside the
+//!   shape across nine tenths of the largest height of `d`, centered on the column; its
+//!   slots go top to bottom, the start indent at the top and the end indent at the bottom.
 
 use crate::curves::{Point, Segment};
 use crate::{Error, Result};
 
 /// How far above its baseline a line's room is measured, as a share of the height of `d`.
-const BAND: f64 = 0.9;
+pub(super) const BAND: f64 = 0.9;
 
 /// How far a shape's curves may be from the straight lines they are measured by, in pixels.
 const FLATNESS: f64 = 1.0 / 128.0;
@@ -127,18 +132,22 @@ impl Shape {
         (right - left, bottom - top)
     }
 
-    /// The shape as the lines that are set in it see it.
-    pub(super) fn area(&self) -> Area {
-        let [left, top, _, bottom] = self.bounds.map(f64::from);
+    /// The shape as the lines that are set in it see it: as it is, or for columns (when
+    /// `vertical`) turned a quarter turn counterclockwise, its right edge on top.
+    pub(super) fn area(&self, vertical: bool) -> Area {
+        let [left, top, right, bottom] = self.bounds.map(f64::from);
         let mut edges = Vec::new();
         for segment in segments(&self.curves) {
             segment
-                .map(|(x, y)| (x - left, y - top))
+                .map(|(x, y)| match vertical {
+                    true => (y - top, right - x),
+                    false => (x - left, y - top),
+                })
                 .flatten(FLATNESS, |a, b| edges.push((a, b)));
         }
         Area {
             edges,
-            height: bottom - top,
+            height: if vertical { right - left } else { bottom - top },
         }
     }
 }
@@ -191,21 +200,18 @@ impl Area {
         out
     }
 
-    /// The slots on `baseline`, its paragraph's `row`th, where the largest `d` is `d_height` high,
-    /// less the paragraph's start and end indents `indents`: from left to right, or from right to
-    /// left when `right_to_left`.
+    /// The slots on `baseline`, its paragraph's `row`th, with the room that is inside from `band`
+    /// above it to `band` below it, less the paragraph's start and end indents `indents`: from left
+    /// to right, or from right to left when `right_to_left`.
     pub(super) fn slots(
         &self,
         row: usize,
         baseline: f64,
-        d_height: f64,
+        (up, down): (f64, f64),
         (start, end): (f64, f64),
         right_to_left: bool,
     ) -> Vec<Slot> {
-        let (above, below) = (
-            self.inside(baseline - BAND * d_height),
-            self.inside(baseline),
-        );
+        let (above, below) = (self.inside(baseline - up), self.inside(baseline + down));
         let mut pieces: Vec<(f64, f64)> = (above.iter())
             .flat_map(|a| below.iter().map(|b| (a.0.max(b.0), a.1.min(b.1))))
             .filter(|(left, right)| right > left)
@@ -249,11 +255,11 @@ mod tests {
 
     /// The slots of a shape as (baseline, left, right).
     fn slots(shape: &Shape, first: f64, leading: f64, d_height: f64) -> Vec<(f64, f64, f64)> {
-        let area = shape.area();
+        let area = shape.area(false);
         (0..)
             .map(|row| (row, first + row as f64 * leading))
             .take_while(|(_, baseline)| *baseline <= area.height)
-            .flat_map(|(row, y)| area.slots(row, y, d_height, (0.0, 0.0), false))
+            .flat_map(|(row, y)| area.slots(row, y, (BAND * d_height, 0.0), (0.0, 0.0), false))
             .map(|s| (s.baseline, s.left, s.left + s.width))
             .map(|(y, left, right)| (y, round(left), round(right)))
             .collect()
@@ -296,7 +302,7 @@ mod tests {
         let expected = [(40.0, 0.0, 30.0), (40.0, 60.0, 100.0), (80.0, 0.0, 100.0)];
         assert_eq!(slots(&u, 40.0, 40.0, 10.0), expected);
         // Right to left, the start indent is on the right, the end indent on the left.
-        let backward = u.area().slots(0, 40.0, 10.0, (7.0, 3.0), true);
+        let backward = u.area(false).slots(0, 40.0, (9.0, 0.0), (7.0, 3.0), true);
         let found = backward.iter().map(|s| (round(s.left), round(s.width)));
         assert_eq!(found.collect::<Vec<_>>(), [(60.0, 33.0), (3.0, 27.0)]);
     }
@@ -310,8 +316,23 @@ mod tests {
         };
         let star = Shape::polygon(&[0, 1, 2, 3, 4].map(corner)).unwrap();
         // Through the pentagon in its middle, then through its two legs.
-        assert_eq!(star.area().inside(100.0).len(), 1);
-        assert_eq!(star.area().inside(160.0).len(), 2);
+        assert_eq!(star.area(false).inside(100.0).len(), 1);
+        assert_eq!(star.area(false).inside(160.0).len(), 2);
+    }
+
+    #[test]
+    fn columns_see_the_shape_turned() {
+        // A triangle, its tip on the left: turned, its tip is at the bottom.
+        let tip_left = Shape::polygon(&[(0.0, 50.0), (100.0, 0.0), (100.0, 100.0)]).unwrap();
+        let area = tip_left.area(true);
+        assert_eq!(area.height, 100.0);
+        // The column whose center is 20 left of the right edge, 10 wide: from 12.5 to 87.5 down.
+        let found = area.slots(0, 20.0, (5.0, 5.0), (0.0, 0.0), false);
+        let found: Vec<_> = found
+            .iter()
+            .map(|s| (round(s.left), round(s.width)))
+            .collect();
+        assert_eq!(found, [(12.5, 75.0)]);
     }
 
     #[test]

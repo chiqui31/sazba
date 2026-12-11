@@ -117,8 +117,8 @@ impl Text {
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
     /// paragraph styles than paragraphs, a style or the warp is out of Photoshop's ranges (see
     /// [`CharacterStyle`], [`ParagraphStyle`] and [`Warp`]), point type is justified, its box
-    /// isn't more than 0 pixels each way, it is vertical in a shape, its first baseline's offset
-    /// is less than 0, or it is warped with faux bold.
+    /// isn't more than 0 pixels each way, its first baseline's offset is less than 0, or it is
+    /// warped with faux bold.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
@@ -130,11 +130,6 @@ impl Text {
                     "a text box needs a width and height over 0 pixels, not {width} by {height}"
                 )));
             }
-        }
-        if matches!(self.frame, Frame::Shape { .. }) && self.orientation == Orientation::Vertical {
-            return Err(Error::Invalid(
-                "text in a shape can't be vertical: set it in a box".into(),
-            ));
         }
         if let Frame::Box { first_baseline, .. } | Frame::Shape { first_baseline, .. } = self.frame
         {
@@ -1454,17 +1449,78 @@ mod tests {
         }
     }
 
-    #[test]
-    fn vertical_type_in_a_shape_is_refused() {
-        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
-        let units = Units {
-            unit: crate::Unit::Pixels,
-            ppi: 72.0,
+    /// The columns of `text` in Noto Sans JP at 20 px in `frame`, each its center, start and
+    /// how many glyphs it has.
+    fn columns(text: &str, composer: crate::Composer, frame: &Frame) -> Vec<(f64, f64, usize)> {
+        let style = CharacterStyle::new(&font("NotoSansJP-Regular.ttf"), 20.0);
+        let ps = crate::ParagraphStyle {
+            composer,
+            ..Default::default()
         };
-        let mut t = Text::new("Kiel", style).in_shape(Shape::ellipse(100.0, 80.0).unwrap());
-        assert!(t.in_pixels(units).is_ok());
-        t.orientation = Orientation::Vertical;
-        assert!(t.in_pixels(units).is_err());
+        let spans = [Span::new(text, style)];
+        let dictionaries = Dictionaries::default();
+        let setting = set_lines(&spans, &[ps], Orientation::Vertical, frame, &dictionaries);
+        let lines = setting.unwrap().lines;
+        (lines.iter())
+            .map(|l| (l.baseline, l.left, l.glyphs.len()))
+            .collect()
+    }
+
+    #[test]
+    fn columns_in_a_rectangle_are_those_of_a_box() {
+        let text = "港は静かだった。古い桟橋に船がゆっくりと揺れていた。";
+        let rectangle = [(0.0, 0.0), (120.0, 0.0), (120.0, 150.0), (0.0, 150.0)];
+        let shape = Frame::Shape {
+            shape: Shape::polygon(&rectangle).unwrap(),
+            first_baseline: Default::default(),
+        };
+        let boxed = Frame::Box {
+            width: 120.0,
+            height: 150.0,
+            first_baseline: Default::default(),
+        };
+        for composer in COMPOSERS {
+            let (a, b) = (
+                columns(text, composer, &shape),
+                columns(text, composer, &boxed),
+            );
+            assert!(a.len() > 1 && a.len() == b.len(), "{a:?} {b:?}");
+            for (a, b) in a.iter().zip(&b) {
+                assert!(
+                    near(a.0, b.0) && near(a.1, b.1) && a.2 == b.2,
+                    "{a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_column_goes_on_past_a_notch_in_the_shape() {
+        // A notch in the left edge, from 70 to 110 down, 60 deep.
+        let notched = [
+            (0.0, 0.0),
+            (120.0, 0.0),
+            (120.0, 180.0),
+            (0.0, 180.0),
+            (0.0, 110.0),
+            (60.0, 110.0),
+            (60.0, 70.0),
+            (0.0, 70.0),
+        ];
+        let frame = Frame::Shape {
+            shape: Shape::polygon(&notched).unwrap(),
+            first_baseline: Default::default(),
+        };
+        let text = "港は静かだった。古い桟橋に船がゆっくりと揺れていた。カモメが空を舞っていた。";
+        for composer in COMPOSERS {
+            let found = columns(text, composer, &frame);
+            // The columns right of the notch are whole; those left of it go on below it.
+            let first = found[0];
+            assert!(near(first.1, 0.0), "{found:?}");
+            let left = (found.iter()).find(|c| -c.0 < 60.0 - 10.0).unwrap();
+            let after = (found.iter()).find(|c| c.0 == left.0 && c.1 > 0.0).unwrap();
+            assert!(near(left.1, 0.0) && after.1 >= 110.0, "{found:?}");
+        }
     }
 
     /// `text` in Noto Sans at 32 px, in a box 400 by 200 px aligned `alignment`, with Roman
