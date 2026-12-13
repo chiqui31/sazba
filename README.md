@@ -20,6 +20,8 @@ keeps the two as close as it can, but some layers may come out a little differen
   patterns, and other languages only with the patterns registered for them, where Photoshop has
   its own dictionaries. Hyphenation choices, and lines weighed or squeezed a little
   differently, can break some paragraphs at other places.
+- **Text cut short on a path.** When text is too long for its path, Photoshop may space the
+  characters it keeps a little closer or wider, and keep one character more or fewer.
 - **Upright characters in vertical type.** In a font without vertical metrics, Sazba gives each
   upright character a cell one em tall, where Photoshop spaces them further apart.
 

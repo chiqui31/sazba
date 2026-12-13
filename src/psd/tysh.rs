@@ -12,7 +12,9 @@ use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
 use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
 use crate::text::{Set, Text};
-use crate::{AntiAlias, CharacterStyle, Orientation, ParagraphStyle, Result, Warp, WarpStyle};
+use crate::{
+    AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result, Warp, WarpStyle,
+};
 
 /// The `TySh` block: version 1, the transform (a move to the point or the box's top left corner),
 /// the text descriptor, the warp descriptor, and the text box the warp bends (zeros without a
@@ -201,9 +203,29 @@ fn engine_data(t: &Text) -> Result<E> {
     // type horizontally.
     let vertical = t.orientation == Orientation::Vertical;
     let direction = E::Int(if vertical { 2 } else { 0 });
-    let (shape, place) = match t.frame.size() {
+    // A path's is a box over its points, control points included, as Photoshop writes it.
+    let bounds = match &t.frame {
+        Frame::Path { path, .. } => {
+            let (left, top) = path.corner();
+            let edges = (path.curves().iter().flatten()).fold(
+                [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ],
+                |[l, t, r, b], &(x, y)| [l.min(x), t.min(y), r.max(x), b.max(y)],
+            );
+            let [l, t, r, b] = edges;
+            Some([l - left, t - top, r - left, b - top].map(f64::from))
+        }
+        frame => frame
+            .size()
+            .map(|(width, height)| [0.0, 0.0, width, height]),
+    };
+    let (shape, place) = match bounds {
         None => (0, ("PointBase", reals(&[0.0, 0.0]))),
-        Some((width, height)) => (1, ("BoxBounds", reals(&[0.0, 0.0, width, height]))),
+        Some(bounds) => (1, ("BoxBounds", reals(&bounds))),
     };
     let frame = dict([
         ("ShapeType", E::Int(shape)),

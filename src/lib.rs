@@ -21,7 +21,7 @@ pub use layout::{
     Alignment, Burasagari, Caps, CharacterAlignment, CharacterStyle, Composer, Digits, Direction,
     FirstBaseline, FirstBaselineMode, Frame, Hyphenation, HyphenationPatterns, JapaneseForms,
     KashidaWidth, Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation,
-    ParagraphStyle, Position, Shape, Span, ambiguous_return, hard_return, soft_return,
+    ParagraphStyle, Path, Position, Shape, Span, ambiguous_return, hard_return, soft_return,
 };
 pub use psd::{Canvas, Content, Document, Layer, Lock};
 pub use render::{AntiAlias, Image};
@@ -98,8 +98,10 @@ pub enum Warning {
         /// The words' language.
         language: Language,
     },
-    /// Type layer `layer`'s box is too small for its text: the lines that don't fit are hidden
-    /// (Photoshop's overflow), and shown again when the box grows.
+    /// Type layer `layer`'s frame is too small for its text: the lines that don't fit in its box
+    /// or shape, or the characters past its path's markers and the lines after the first, are
+    /// hidden (Photoshop's overflow). Photoshop shows them again when the frame grows, all but a
+    /// path's lines after the first.
     Overflow {
         /// The layer's name.
         layer: String,
@@ -133,8 +135,7 @@ impl std::fmt::Display for Warning {
             ),
             Warning::Overflow { layer } => write!(
                 f,
-                "layer {layer:?}: the text box is too small for the text, whose last lines are \
-                 hidden"
+                "layer {layer:?}: the text's frame is too small for the text, whose end is hidden"
             ),
         }
     }

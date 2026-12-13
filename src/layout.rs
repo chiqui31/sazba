@@ -75,6 +75,7 @@ mod justify;
 mod kashida;
 mod language;
 mod paragraph;
+mod path;
 mod shape;
 mod style;
 mod vertical;
@@ -87,6 +88,8 @@ pub use hyphen::{Hyphenation, HyphenationPatterns};
 pub use japanese::{Burasagari, CharacterAlignment, Kinsoku, KinsokuOrder, Mojikumi};
 pub use language::Language;
 pub use paragraph::{Alignment, Composer, Direction, KashidaWidth, LeadingType, ParagraphStyle};
+pub(crate) use path::Along;
+pub use path::Path;
 use shape::shape_in;
 pub(crate) use shape::{Glyph, shape};
 pub(crate) use style::{
@@ -130,6 +133,9 @@ pub(crate) struct Placed {
     pub(crate) x_scale: f64,
     /// Whether it is turned 90° clockwise, its baseline running down a column.
     pub(crate) turned: bool,
+    /// Where its character's advance starts and ends along the line, in text space: type on a
+    /// path places it by its middle.
+    pub(crate) along: (f64, f64),
 }
 
 /// A line of spans, set: a column in vertical type. Its glyphs are in text space; its reaches
@@ -169,8 +175,8 @@ pub(crate) fn paragraph_style(styles: &[ParagraphStyle], i: usize) -> ParagraphS
     styles.get(i).or(styles.last()).cloned().unwrap_or_default()
 }
 
-/// What text is set in: a point, a box or a closed shape, Photoshop's Point Type, Paragraph Type
-/// and Area Type.
+/// What text is set in: a point, a box, a closed shape or a path, Photoshop's Point Type,
+/// Paragraph Type, Area Type and Type on a Path.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub enum Frame {
     /// A point (Point Type): a new line at every return only. The point is the first
@@ -198,13 +204,31 @@ pub enum Frame {
         /// Where its first line goes, below the top of its bounds (see [`FirstBaseline`]).
         first_baseline: FirstBaseline,
     },
+    /// A path (Type on a Path): one line along it, set as from a point and then bent along the
+    /// path, the text after its first return hidden: see [`Path`]. The top left corner of the
+    /// path's bounds is where the text is placed.
+    Path {
+        /// The path.
+        path: Path,
+        /// Where the text starts, in pixels along the path from its first point: 0 or more on an
+        /// open path, anywhere round a closed one.
+        start: f32,
+        /// Where it ends, in pixels along the path from its first point: past `start` on an open
+        /// path, anywhere round a closed one. `None` for the end of an open path, or once round
+        /// a closed one.
+        end: Option<f32>,
+        /// Whether it runs the other way, on the other side of the path: from `end` back toward
+        /// `start`.
+        flip: bool,
+    },
 }
 
 impl Frame {
-    /// Its width and height, in pixels: a shape's are its bounds'. `None` for a point.
+    /// Its width and height, in pixels: a shape's are its bounds'. `None` for a point or a path,
+    /// whose lines don't wrap.
     pub(crate) fn size(&self) -> Option<(f64, f64)> {
         match self {
-            Frame::Point => None,
+            Frame::Point | Frame::Path { .. } => None,
             Frame::Box { width, height, .. } => Some((f64::from(*width), f64::from(*height))),
             Frame::Shape { shape, .. } => {
                 let (width, height) = shape.size();
@@ -297,7 +321,7 @@ pub(crate) fn set_lines(
         false => (width, height),
     });
     let (first_baseline, area) = match frame {
-        Frame::Point => (FirstBaseline::default(), None),
+        Frame::Point | Frame::Path { .. } => (FirstBaseline::default(), None),
         Frame::Box { first_baseline, .. } => (*first_baseline, None),
         Frame::Shape {
             shape,
@@ -305,6 +329,14 @@ pub(crate) fn set_lines(
         } => (*first_baseline, Some(shape.area(vertical))),
     };
     for l in breaks::lines(spans) {
+        // On a path, only the first line is set.
+        if matches!(frame, Frame::Path { .. }) && !lines.is_empty() {
+            return Ok(Setting {
+                lines,
+                overflow: true,
+                unhyphenated,
+            });
+        }
         let ps = paragraph_style(styles, l.paragraph);
         // In a shape, the sizes of the paragraph's baselines, the last one for every one after it,
         // and the indents, which its slots take in.
@@ -362,7 +394,7 @@ pub(crate) fn set_lines(
                         )?
                     }
                     None => {
-                        let (line, _) = set_line(
+                        let (mut line, measures) = set_line(
                             &l.spans,
                             l.end,
                             &ps,
@@ -370,6 +402,17 @@ pub(crate) fn set_lines(
                             &mut optical,
                             vertical,
                         )?;
+                        // On a path, a line a little too long is squeezed.
+                        if let (
+                            Frame::Path {
+                                path, start, end, ..
+                            },
+                            false,
+                        ) = (frame, vertical)
+                        {
+                            let room = path.room(f64::from(*start), end.map(f64::from));
+                            path::squeeze(&mut line, &measures, room);
+                        }
                         let piece = Wrapped {
                             content: (0.0, line.width),
                             line,
@@ -683,6 +726,7 @@ fn place(
         };
         line.left = left;
         for g in &mut line.glyphs {
+            g.along = (g.along.0 + left, g.along.1 + left);
             if vertical {
                 (g.x, g.y) = (g.x - line.baseline, g.y + left);
             } else {
@@ -1730,6 +1774,10 @@ fn set_line(
                         size: c.size,
                         x_scale: hs * widen,
                         turned: false,
+                        along: (
+                            pen + at.min(length - step),
+                            pen + at.min(length - step) + step,
+                        ),
                     });
                     at += step;
                 }
@@ -1757,6 +1805,7 @@ fn set_line(
         }
         pen += space_before * c.size * along;
         let start = pen;
+        let first_glyph = glyphs.len();
         let mut advance = 0.0;
         for (i, g) in c.glyphs.iter().enumerate() {
             let (x, y) = match c.cells.get(i) {
@@ -1787,9 +1836,13 @@ fn set_line(
                 size: c.size,
                 x_scale: hs * widen,
                 turned: vertical && !upright,
+                along: (0.0, 0.0),
             });
             pen += f64::from(g.advance) * c.size * along;
             advance += f64::from(g.advance) * c.size * along;
+        }
+        for g in &mut glyphs[first_glyph..] {
+            g.along = (start, pen);
         }
         if st.faux_bold {
             let upem = f64::from(st.font.font().units_per_em());
@@ -1937,6 +1990,7 @@ fn set_block(
                 size: c.size,
                 x_scale: hs * widen,
                 turned: false,
+                along: (0.0, 0.0),
             });
             across += f64::from(g.advance) * c.size * hs * stretch;
         }
@@ -1953,11 +2007,12 @@ fn set_block(
             across += kerning(spans, c, next, optical);
         }
     }
+    let start = *pen;
     for g in &mut glyphs[first..] {
         g.x -= width / 2.0;
         g.y += *pen + top;
+        g.along = (start, start + size);
     }
-    let start = *pen;
     *pen += size;
     for c in block {
         let r = &mut reach[c.span];

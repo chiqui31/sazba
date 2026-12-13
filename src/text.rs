@@ -1,9 +1,10 @@
 //! Text as a layer holds it: spans in their character styles, paragraphs in their paragraph
-//! styles, set from a point or in a box or a shape (Photoshop's Point Type, Paragraph Type and Area
-//! Type) and drawn.
+//! styles, set from a point, in a box or a shape, or along a path (Photoshop's Point Type,
+//! Paragraph Type, Area Type and Type on a Path) and drawn.
 
 use crate::curves::Path;
-use crate::layout::{Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
+use crate::layout::{Alignment, paragraph_style};
+use crate::layout::{Along, Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
 use crate::layout::{ambiguous_return, paragraphs, sideways, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
@@ -12,11 +13,18 @@ use crate::{
     AntiAlias, CharacterStyle, Error, Image, Orientation, ParagraphStyle, Result, Shape, Span,
 };
 
+/// How far an underline or a strikethrough bent along a path may be from its straight pieces, in
+/// pixels.
+const BENT_TOLERANCE: f64 = 1.0 / 64.0;
+
+/// The longest straight piece of an underline or a strikethrough bent along a path, in pixels.
+const BENT_CHORD: f64 = 2.0;
+
 /// Text: spans of text, each in its own style, one after the other on a baseline, starting a new
 /// line at every return (see [`hard_return`] and [`soft_return`]), and in a box or a shape where a
-/// line would run past it. It is set from a point, in a box or in a shape (see [`Frame`]): the
-/// point, or the top left corner of the box or of the shape's bounds, is where the layer is placed
-/// (see [`Document::add`]).
+/// line would run past it. It is set from a point, in a box or in a shape, or along a path (see
+/// [`Frame`]): the point, or the top left corner of the box or of the shape's or path's bounds, is
+/// where the layer is placed (see [`Document::add`]).
 ///
 /// [`hard_return`]: crate::hard_return
 /// [`soft_return`]: crate::soft_return
@@ -33,7 +41,7 @@ pub struct Text {
     pub anti_alias: AntiAlias,
     /// Lines or columns, horizontal by default.
     pub orientation: Orientation,
-    /// A point, a box or a shape, a point by default.
+    /// A point, a box, a shape or a path, a point by default.
     pub frame: Frame,
     /// How the text is warped (Photoshop's Type > Warp Text); not by default.
     pub warp: Option<Warp>,
@@ -73,6 +81,18 @@ impl Text {
         self.frame = Frame::Shape {
             shape,
             first_baseline: crate::FirstBaseline::default(),
+        };
+        self
+    }
+
+    /// The text along a path (Type on a Path, see [`Frame::Path`]), from its first point to its
+    /// end or once round it.
+    pub fn on_path(mut self, path: crate::Path) -> Text {
+        self.frame = Frame::Path {
+            path,
+            start: 0.0,
+            end: None,
+            flip: false,
         };
         self
     }
@@ -117,8 +137,9 @@ impl Text {
     /// The text with its lengths, given in `units`, in pixels. Fails when it has no span or more
     /// paragraph styles than paragraphs, a style or the warp is out of Photoshop's ranges (see
     /// [`CharacterStyle`], [`ParagraphStyle`] and [`Warp`]), point type is justified, its box
-    /// isn't more than 0 pixels each way, its first baseline's offset is less than 0, or it is
-    /// warped with faux bold.
+    /// isn't more than 0 pixels each way, its first baseline's offset is less than 0, its markers
+    /// on a path aren't finite, or on an open path its start is less than 0 or its end isn't
+    /// past its start, or it is warped on a path or with faux bold.
     pub(crate) fn in_pixels(&self, units: Units) -> Result<Text> {
         if self.spans.is_empty() {
             return Err(Error::Invalid("text needs at least one span".into()));
@@ -138,6 +159,27 @@ impl Text {
                 return Err(Error::Invalid(format!(
                     "a first baseline's offset is 0 pixels or more, not {offset}"
                 )));
+            }
+        }
+        if let Frame::Path {
+            path, start, end, ..
+        } = &self.frame
+        {
+            let open = !path.is_closed();
+            let fine = start.is_finite()
+                && end.is_none_or(f32::is_finite)
+                && !(open && *start < 0.0)
+                && !(open && end.is_some_and(|end| end <= *start));
+            if !fine {
+                return Err(Error::Invalid(format!(
+                    "text on a path needs finite markers, on an open path from 0 pixels or more \
+                     and its end past its start, not {start} to {end:?}"
+                )));
+            }
+            if self.warp.is_some() {
+                return Err(Error::Invalid(
+                    "text on a path can't be warped, as in Photoshop".into(),
+                ));
             }
         }
         if let Some(warp) = &self.warp {
@@ -216,15 +258,46 @@ impl Text {
         let aa = self.anti_alias;
         let warp = self.warp.filter(|warp| !warp.is_flat());
         let (ox, oy) = origin;
+        // On a path, where its one line goes along it: between the markers, as the first
+        // paragraph is aligned.
+        let along = match &self.frame {
+            Frame::Path {
+                path,
+                start,
+                end,
+                flip,
+            } => {
+                let width = lines.first().map_or(0.0, |l| l.width);
+                let anchor = match paragraph_style(&self.paragraphs, 0).alignment.unjustified() {
+                    Alignment::Center => 0.5,
+                    Alignment::Right => 1.0,
+                    _ => 0.0,
+                };
+                let size = self.spans.first().map_or(0.0, |s| f64::from(s.style.size));
+                let markers = (f64::from(*start), end.map(f64::from), *flip);
+                Some(Along::new(path, markers, (width, anchor, size), vertical))
+            }
+            _ => None,
+        };
 
         // The outlines on the canvas (pixels, y down), by span and contrast, each glyph's origin
-        // on the setting's grid, unless a warp then bends them off it. Faux italic slants them;
-        // faux bold grows them by half its widening on every side, and Strong by its own growth.
+        // on the setting's grid, unless a warp then bends them off it or a path moves them along
+        // it. Faux italic slants them; faux bold grows them by half its widening on every side,
+        // and Strong by its own growth.
         let mut by_span: Vec<Vec<Group>> = self.spans.iter().map(|_| Vec::new()).collect();
         let mut hinters = std::collections::HashMap::new();
+        // Whether characters past a path's markers are hidden.
+        let mut cut = false;
         for line in &lines {
             for g in &line.glyphs {
                 let st = &self.spans[g.span].style;
+                let bend = match along.as_ref().map(|along| along.place(g.along)) {
+                    Some(None) => {
+                        cut = true;
+                        continue;
+                    }
+                    found => found.flatten(),
+                };
                 let scale = (g.x_scale, f64::from(st.vertical_scale));
                 let slant = if st.faux_italic {
                     FAUX_ITALIC_DEGREES.to_radians().tan()
@@ -232,15 +305,20 @@ impl Text {
                     0.0
                 };
                 let at = (ox + g.x, oy + g.y);
-                let at = if warp.is_some() { at } else { aa.snap(at) };
+                let at = if warp.is_some() || bend.is_some() {
+                    at
+                } else {
+                    aa.snap(at)
+                };
                 // Hinted at the glyph's height on the canvas: one hinter per span (one font) and
-                // height. A turned or warped glyph isn't: the font's grid no longer meets the
-                // pixels'.
+                // height. A turned, warped or path glyph isn't: the font's grid no longer meets
+                // the pixels'.
                 let height = g.size * scale.1;
                 let hinter = hinters
                     .entry((g.span, height.to_bits()))
                     .or_insert_with(|| aa.hinter(&st.font, height));
-                let hinter = hinter.as_ref().filter(|_| !g.turned && warp.is_none());
+                let hinter =
+                    (hinter.as_ref()).filter(|_| !g.turned && warp.is_none() && bend.is_none());
                 let size = g.size as f32;
                 let placement = Placement {
                     at,
@@ -250,6 +328,13 @@ impl Text {
                 };
                 let Some(path) = outline(&st.font, g.id, size, placement, hinter)? else {
                     continue;
+                };
+                let path = match bend {
+                    Some([a, b, c, d, e, f]) => path.map(|(x, y)| {
+                        let (x, y) = (x - ox, y - oy);
+                        (a * x + c * y + e + ox, b * x + d * y + f + oy)
+                    }),
+                    None => path,
                 };
                 let bold = if st.faux_bold {
                     f64::from(FAUX_BOLD) / 2.0 * g.size
@@ -293,8 +378,13 @@ impl Text {
                 let Some((x0, x1)) = line.reach[i] else {
                     continue;
                 };
+                // On a path, bent along it.
                 let drawn = decorations(&span.style, line, x0, x1, vertical)
                     .iter()
+                    .map(|p| match &along {
+                        Some(along) => p.chords(BENT_TOLERANCE, BENT_CHORD).map(|q| along.bend(q)),
+                        None => p.clone(),
+                    })
                     .map(|p| p.map(|(x, y)| (x + ox, y + oy)))
                     .collect::<Vec<_>>();
                 if drawn.is_empty() {
@@ -332,8 +422,17 @@ impl Text {
         } else {
             [start, first, end, last]
         };
-        let frame = (self.frame.size()).map(|(width, height)| [0.0, 0.0, width, height]);
-        if lines.is_empty() {
+        let frame = match &self.frame {
+            Frame::Path { path, .. } => {
+                let (width, height) = path.size();
+                Some((f64::from(width), f64::from(height)))
+            }
+            frame => frame.size(),
+        };
+        let frame = frame.map(|(width, height)| [0.0, 0.0, width, height]);
+        // On a path, the line is bent away from where it was set: the box covers the path and
+        // the ink.
+        if lines.is_empty() || along.is_some() {
             text_box = frame.unwrap_or(text_box);
         }
         for i in ink.into_iter().chain(frame) {
@@ -358,7 +457,7 @@ impl Text {
         Ok(Set {
             image,
             text_box,
-            overflow: setting.overflow,
+            overflow: setting.overflow || cut,
             unhyphenated: setting.unhyphenated,
             ink: ink.unwrap_or(text_box),
             faux_in_variable_font: self.spans.iter().any(|s| s.style.faux_in_variable_font()),
@@ -614,6 +713,115 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("too far"), "{e}");
+    }
+
+    #[test]
+    fn text_along_a_straight_path_is_point_type_moved() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 30.0);
+        let dictionaries = Dictionaries::default();
+        let point = Text::new("Hamburg", style.clone());
+        let point = point.set((10.0, 50.0), &dictionaries).unwrap().ink;
+        // A straight path, the text 40 px along it.
+        let line = crate::Path::polyline(&[(0.0, 0.0), (300.0, 0.0)], false).unwrap();
+        let mut along = Text::new("Hamburg", style).on_path(line);
+        if let Frame::Path { start, .. } = &mut along.frame {
+            *start = 40.0;
+        }
+        let along = along.set((10.0, 50.0), &dictionaries).unwrap().ink;
+        assert!((along[0] - point[0] - 40.0).abs() < 0.5 && (along[1] - point[1]).abs() < 0.5);
+        assert!((along[2] - point[2] - 40.0).abs() < 0.5 && (along[3] - point[3]).abs() < 0.5);
+    }
+
+    #[test]
+    fn text_runs_the_other_way_flipped() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 30.0);
+        let line = crate::Path::polyline(&[(0.0, 0.0), (300.0, 0.0)], false).unwrap();
+        let mut t = Text::new("Hamburg", style).on_path(line.clone());
+        t.frame = Frame::Path {
+            path: line,
+            start: 0.0,
+            end: None,
+            flip: true,
+        };
+        // From the end back, upside down: the capital below the path, the descender of "g" above.
+        let ink = t.set((0.0, 0.0), &Dictionaries::default()).unwrap().ink;
+        assert!(ink[2] < 300.0 && ink[2] > 290.0, "{ink:?}");
+        assert!(ink[1] < -5.0 && ink[3] > 20.0, "{ink:?}");
+    }
+
+    #[test]
+    fn only_the_first_line_goes_on_a_path() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 30.0);
+        let line = crate::Path::polyline(&[(0.0, 0.0), (300.0, 0.0)], false).unwrap();
+        let dictionaries = Dictionaries::default();
+        let two = Text::new("Hamburg\rKiel", style.clone()).on_path(line.clone());
+        let set = two.set((0.0, 0.0), &dictionaries).unwrap();
+        let alone = Text::new("Hamburg", style).on_path(line);
+        let alone = alone.set((0.0, 0.0), &dictionaries).unwrap();
+        assert!(set.overflow && !alone.overflow);
+        assert_eq!(set.ink, alone.ink);
+    }
+
+    #[test]
+    fn text_a_little_too_long_for_its_path_is_squeezed() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 30.0);
+        let dictionaries = Dictionaries::default();
+        let text = Text::new("Hamburg Kiel", style);
+        let point = set_lines(
+            &text.spans,
+            &[],
+            Orientation::Horizontal,
+            &Frame::Point,
+            &dictionaries,
+        );
+        let width = point.unwrap().lines[0].width as f32;
+        let on = |share: f32| {
+            let line = crate::Path::polyline(&[(0.0, 0.0), (width * share, 0.0)], false).unwrap();
+            text.clone()
+                .on_path(line)
+                .set((0.0, 0.0), &dictionaries)
+                .unwrap()
+        };
+        // At 99 % of its length it is all drawn, short of the path's end by about its return.
+        let squeezed = on(0.99);
+        assert!(!squeezed.overflow, "{:?}", squeezed.ink);
+        assert!(
+            squeezed.ink[2] < f64::from(width * 0.99) - 5.0,
+            "{:?}",
+            squeezed.ink
+        );
+        // At 95 % it is cut.
+        assert!(on(0.95).overflow);
+    }
+
+    #[test]
+    fn markers_off_an_open_path_or_a_warp_are_refused() {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let units = Units {
+            unit: crate::Unit::Pixels,
+            ppi: 72.0,
+        };
+        let line = crate::Path::polyline(&[(0.0, 0.0), (300.0, 0.0)], false).unwrap();
+        let circle = crate::Path::ellipse(100.0, 100.0).unwrap();
+        let on = |path: &crate::Path, start: f32, end: Option<f32>| {
+            let mut t = Text::new("Kiel", style.clone()).on_path(path.clone());
+            t.frame = Frame::Path {
+                path: path.clone(),
+                start,
+                end,
+                flip: false,
+            };
+            t.in_pixels(units)
+        };
+        assert!(on(&line, 10.0, Some(200.0)).is_ok());
+        assert!(on(&line, -10.0, None).is_err());
+        assert!(on(&line, 100.0, Some(50.0)).is_err());
+        assert!(on(&line, f32::NAN, None).is_err());
+        // Round a closed path, anywhere.
+        assert!(on(&circle, -10.0, Some(5.0)).is_ok());
+        let mut warped = Text::new("Kiel", style.clone()).on_path(line);
+        warped.warp = Some(crate::Warp::new(crate::WarpStyle::Arc, 50.0));
+        assert!(warped.in_pixels(units).is_err());
     }
 
     #[test]

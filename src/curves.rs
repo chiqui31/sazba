@@ -40,7 +40,7 @@ impl Segment {
     }
 
     /// The point at `t` (0 at the first point, 1 at the last).
-    fn at(&self, t: f64) -> Point {
+    pub(crate) fn at(&self, t: f64) -> Point {
         let u = 1.0 - t;
         let mix = |ws: &[f64], ps: &[Point]| {
             ws.iter()

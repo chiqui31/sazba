@@ -83,16 +83,31 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
         })
         .collect();
     // A frame: a point's has no path; a box's is marked `/0` 1, and its path is the box from
-    // (0, 0); a shape's is the same with its own path, moved so its bounds start at (0, 0). Then
-    // the orientation (`/1` 2 for vertical type, absent for horizontal), the path
-    // range, the frame's first baseline unless it is the default (`/10`: the mode, 1 Ascent, 2 Cap
-    // Height, 3 Leading, 4 x Height, and the offset) and the path data: -1 for a point, -2 for a
-    // box, -3 for a shape.
+    // (0, 0); a shape's is the same with its own path, moved so its bounds start at (0, 0), and a
+    // path's is marked `/0` 2. Then the orientation (`/1` 2 for vertical type, absent for
+    // horizontal), the path range, the frame's first baseline unless it is the default (`/10`: the
+    // mode, 1 Ascent, 2 Cap Height, 3 Leading, 4 x Height, and the offset) and the path data. The
+    // range and the path data are -1 for a point, -2 for a box and -3 for a shape. On a path, the
+    // range is where the text runs (see `Path::range`), and the path data says whether it is
+    // flipped (`/0`, only when it is).
     let frame = |t: &Text| {
         let mut out = Vec::new();
         let mut data = Vec::new();
-        let (kind, path, first_baseline) = match &t.frame {
-            Frame::Point => (-1, None, FirstBaseline::default()),
+        let moved = |curves: &[[(f32, f32); 4]], (left, top): (f32, f32)| -> Vec<f64> {
+            (curves.iter().flatten())
+                .flat_map(|&(x, y)| [x - left, y - top].map(f64::from))
+                .collect()
+        };
+        let marked = |kind: i64| {
+            let path_data = dict([
+                ("4", E::Int(kind)),
+                ("18", real(kind as f64)),
+                ("22", real(0.025)),
+            ]);
+            (reals(&[kind as f64, kind as f64]), path_data)
+        };
+        let (shape_type, path, (range, path_data), first_baseline) = match &t.frame {
+            Frame::Point => (None, None, marked(-1), FirstBaseline::default()),
             Frame::Box {
                 width,
                 height,
@@ -100,27 +115,40 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
             } => {
                 let (w, h) = (f64::from(*width), f64::from(*height));
                 let path = polygon(&[(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]);
-                (-2, Some(path), *first_baseline)
+                (Some(1), Some(path), marked(-2), *first_baseline)
             }
             Frame::Shape {
                 shape,
                 first_baseline,
             } => {
-                let (left, top) = shape.corner();
-                let path = (shape.curves().iter().flatten())
-                    .flat_map(|&(x, y)| [x - left, y - top].map(f64::from))
-                    .collect();
-                (-3, Some(path), *first_baseline)
+                let path = moved(shape.curves(), shape.corner());
+                (Some(1), Some(path), marked(-3), *first_baseline)
+            }
+            Frame::Path {
+                path,
+                start,
+                end,
+                flip,
+            } => {
+                let (from, to) = path.range(f64::from(*start), end.map(f64::from));
+                let mut path_data = Vec::new();
+                if *flip {
+                    path_data.push(("0", E::Bool(true)));
+                }
+                path_data.extend([("3", E::Int(0)), ("5", real(0.0)), ("22", real(0.025))]);
+                let points = moved(path.curves(), path.corner());
+                let found = (reals(&[from, to]), E::Dict(path_data));
+                (Some(2), Some(points), found, FirstBaseline::default())
             }
         };
-        if let Some(path) = path {
+        if let (Some(path), Some(shape_type)) = (path, shape_type) {
             out.push(("1", dict([("0", reals(&path))])));
-            data.push(("0", E::Int(1)));
+            data.push(("0", E::Int(shape_type)));
         }
         if t.orientation == Orientation::Vertical {
             data.push(("1", E::Int(2)));
         }
-        data.push(("6", reals(&[f64::from(kind), f64::from(kind)])));
+        data.push(("6", range));
         if first_baseline != FirstBaseline::default() {
             let mode = match first_baseline.mode {
                 FirstBaselineMode::Ascent => 1,
@@ -131,14 +159,7 @@ pub(super) fn txt2(texts: &[&Text]) -> Result<Option<Vec<u8>>> {
             let offset = real(f64::from(first_baseline.offset));
             data.push(("10", dict([("0", E::Int(mode)), ("1", offset)])));
         }
-        data.push((
-            "11",
-            dict([
-                ("4", E::Int(i64::from(kind))),
-                ("18", real(f64::from(kind))),
-                ("22", real(0.025)),
-            ]),
-        ));
+        data.push(("11", path_data));
         out.push(("2", E::Dict(data)));
         dict([("0", E::Dict(out))])
     };

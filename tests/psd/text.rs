@@ -483,6 +483,56 @@ fn area_type_is_written_with_its_shape() {
 }
 
 #[test]
+fn type_on_a_path_is_written_with_its_path_and_range() {
+    use sazba::{Frame, Path};
+    let path = Path::polyline(&[(10.0, 30.0), (110.0, 30.0), (110.0, 80.0)], false).unwrap();
+    for flip in [false, true] {
+        let mut t = point("Kiel", &noto(), 24.0).on_path(path.clone());
+        t.frame = Frame::Path {
+            path: path.clone(),
+            start: 50.0,
+            end: None,
+            flip,
+        };
+        let psd = written(vec![Layer::text(t, (10.0, 30.0))]);
+        let txt2 = super::reader::txt2(psd.txt2.as_ref().unwrap());
+        let Engine::Array(points) = txt2.at("0/8/0/0/0/1/0") else {
+            panic!("no path");
+        };
+        let side = |a: (f64, f64), b: (f64, f64)| [a.0, a.1, a.0, a.1, b.0, b.1, b.0, b.1];
+        let expected = [
+            side((0.0, 0.0), (100.0, 0.0)),
+            side((100.0, 0.0), (100.0, 50.0)),
+        ];
+        let expected: Vec<Engine> = expected.into_iter().flatten().map(Engine::Real).collect();
+        assert_eq!(points, &expected);
+        // A path (`/0` 2), the text from halfway along the first side to just short of the end.
+        let data = txt2.at("0/8/0/0/0/2");
+        assert_eq!(data.at("0"), &Engine::Int(2));
+        let Engine::Array(range) = data.at("6") else {
+            panic!("no range");
+        };
+        let range: Vec<f64> = (range.iter())
+            .map(|v| match v {
+                Engine::Real(v) => *v,
+                _ => f64::NAN,
+            })
+            .collect();
+        assert!(
+            (range[0] - 0.5).abs() < 1e-3 && (range[1] - 1.999).abs() < 1e-6,
+            "{range:?}"
+        );
+        let Engine::Dict(path_data) = data.at("11") else {
+            panic!("no path data");
+        };
+        let flipped = path_data
+            .iter()
+            .any(|(k, v)| k == "0" && *v == Engine::Bool(true));
+        assert_eq!(flipped, flip);
+    }
+}
+
+#[test]
 fn paragraph_type_is_written_with_its_box() {
     let t = point("Hamburg Bremen Kiel", &noto(), 24.0).in_box(120.0, 30.0);
     let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
