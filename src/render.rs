@@ -182,6 +182,19 @@ impl Image {
         })
     }
 
+    /// The column of the canvas its left edge is on, once placed: 0 until then. A layer's
+    /// pixels are placed (see [`Document::layer_pixels`]).
+    ///
+    /// [`Document::layer_pixels`]: crate::Document::layer_pixels
+    pub fn left(&self) -> i32 {
+        self.left
+    }
+
+    /// The row of the canvas its top edge is on, once placed: 0 until then.
+    pub fn top(&self) -> i32 {
+        self.top
+    }
+
     /// The width, in pixels.
     pub fn width(&self) -> u32 {
         self.width

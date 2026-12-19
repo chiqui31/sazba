@@ -1,0 +1,79 @@
+"""Sazba: Photoshop-compatible text layout and rendering, with layered PSD export.
+
+Fonts, paths, shapes, hyphenation patterns, images and documents are held in Rust; the settings
+are plain Python classes (see their docstrings), read when a layer is added to a document.
+
+    import sazba as sb
+
+    font = sb.Font("Garamond.ttf")
+    text = sb.Text("Hello", sb.CharacterStyle(font, 48)).in_box(300, 200)
+    document = sb.Document(sb.Canvas(800, 600))
+    document.add(sb.Layer(text, (40, 80), name="Title"))
+    document.save("hello.psd")
+"""
+
+from ._core import (
+    LANGUAGES,
+    Document,
+    Font,
+    FontError,
+    HyphenationPatterns,
+    Image,
+    Instance,
+    Path,
+    Shape,
+)
+from ._model import (
+    Canvas,
+    CharacterStyle,
+    Contour,
+    ContourPoint,
+    DropShadow,
+    Effect,
+    FirstBaseline,
+    Frame,
+    GlobalLight,
+    Hyphenation,
+    Layer,
+    Lock,
+    Metrics,
+    OuterGlow,
+    ParagraphStyle,
+    Span,
+    Stroke,
+    Text,
+    Warning,
+    Warp,
+)
+
+__all__ = [
+    "LANGUAGES",
+    "Canvas",
+    "CharacterStyle",
+    "Contour",
+    "ContourPoint",
+    "Document",
+    "DropShadow",
+    "Effect",
+    "FirstBaseline",
+    "Font",
+    "FontError",
+    "Frame",
+    "GlobalLight",
+    "Hyphenation",
+    "HyphenationPatterns",
+    "Image",
+    "Instance",
+    "Layer",
+    "Lock",
+    "Metrics",
+    "OuterGlow",
+    "ParagraphStyle",
+    "Path",
+    "Shape",
+    "Span",
+    "Stroke",
+    "Text",
+    "Warning",
+    "Warp",
+]

@@ -67,9 +67,9 @@ impl From<std::io::Error> for Error {
 }
 
 /// Something in a layer that the PSD doesn't keep as given: a setting Photoshop treats
-/// differently from Sazba, or text Sazba had to interpret. The file is still written; the warning
-/// names the layer and says what happens. A document collects them as its layers are added (see
-/// [`Document::warnings`]).
+/// differently from Sazba, text Sazba had to interpret, or a font that lacks what its text needs.
+/// The file is still written; the warning names the layer and says what happens. A document
+/// collects them as its layers are added (see [`Document::warnings`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Warning {
@@ -98,6 +98,33 @@ pub enum Warning {
         /// The words' language.
         language: Language,
     },
+    /// Characters of layer `layer` that their font has no glyph for: each is drawn as the font's
+    /// missing-glyph box (often an empty rectangle), as Photoshop draws it.
+    MissingGlyphs {
+        /// The layer's name.
+        layer: String,
+        /// Each character with its byte offset in the layer's text.
+        characters: Vec<(usize, char)>,
+    },
+    /// Latin letters or digits of layer `layer` that their font gives no width: each is drawn
+    /// where the next character starts, overlapping it, as Photoshop draws it. The font is likely
+    /// broken.
+    ZeroWidth {
+        /// The layer's name.
+        layer: String,
+        /// Each character with its byte offset in the layer's text.
+        characters: Vec<(usize, char)>,
+    },
+    /// Characters of vertical type layer `layer`, set upright, that their font gives no vertical
+    /// advance though it has vertical metrics. Sazba gives each a one-em cell, as in a font
+    /// without vertical metrics; Photoshop, once the text is edited, draws them on top of the
+    /// next character.
+    ZeroVerticalAdvance {
+        /// The layer's name.
+        layer: String,
+        /// Each character with its byte offset in the layer's text.
+        characters: Vec<(usize, char)>,
+    },
     /// Type layer `layer`'s frame is too small for its text: the lines that don't fit in its box
     /// or shape, or the characters past its path's markers and the lines after the first, are
     /// hidden (Photoshop's overflow). Photoshop shows them again when the frame grows, all but a
@@ -122,22 +149,88 @@ impl std::fmt::Display for Warning {
                     "layer {layer:?}: characters that don't say whether they end a paragraph or \
                      only a line, written as paragraph ends:"
                 )?;
-                for (i, (at, c)) in returns.iter().enumerate() {
-                    let separator = if i == 0 { " " } else { ", " };
-                    write!(f, "{separator}U+{:04X} at byte {at}", u32::from(*c))?;
-                }
-                Ok(())
+                list(f, returns)
             }
             Warning::Unhyphenated { layer, language } => write!(
                 f,
                 "layer {layer:?}: no hyphenation patterns for {language:?}, whose words weren't \
                  hyphenated (see Document::set_hyphenation)"
             ),
+            Warning::MissingGlyphs { layer, characters } => {
+                write!(f, "layer {layer:?}: characters the font has no glyph for:")?;
+                list(f, characters)
+            }
+            Warning::ZeroWidth { layer, characters } => {
+                write!(
+                    f,
+                    "layer {layer:?}: letters or digits the font gives no width:"
+                )?;
+                list(f, characters)
+            }
+            Warning::ZeroVerticalAdvance { layer, characters } => {
+                write!(
+                    f,
+                    "layer {layer:?}: upright characters the font gives no vertical advance, \
+                     which Photoshop stacks when the text is edited:"
+                )?;
+                list(f, characters)
+            }
             Warning::Overflow { layer } => write!(
                 f,
                 "layer {layer:?}: the text's frame is too small for the text, whose end is hidden"
             ),
         }
+    }
+}
+
+/// Writes each character with its byte offset: ` 'A' U+0041 at byte 0, U+000C at byte 1` (see
+/// [`character_name`]).
+fn list(f: &mut std::fmt::Formatter<'_>, characters: &[(usize, char)]) -> std::fmt::Result {
+    for (i, &(at, c)) in characters.iter().enumerate() {
+        let separator = if i == 0 { " " } else { ", " };
+        write!(f, "{separator}{} at byte {at}", character_name(c))?;
+    }
+    Ok(())
+}
+
+/// A character as a warning names it: its code point, after the character in quotes unless it is
+/// a control, a space or another character that draws nothing (`'A' U+0041`, `U+000C`).
+pub fn character_name(c: char) -> String {
+    let code = format!("U+{:04X}", u32::from(c));
+    let blank = c.is_control()
+        || c.is_whitespace()
+        || matches!(c, '\u{ad}' | '\u{200b}'..='\u{200f}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    match blank {
+        true => code,
+        false => format!("'{c}' {code}"),
+    }
+}
+
+impl Warning {
+    /// The characters the warning lists, each with its byte offset in the layer's text: empty
+    /// for a warning that lists none.
+    pub fn characters(&self) -> &[(usize, char)] {
+        match self {
+            Warning::AmbiguousReturns { returns: c, .. }
+            | Warning::MissingGlyphs { characters: c, .. }
+            | Warning::ZeroWidth { characters: c, .. }
+            | Warning::ZeroVerticalAdvance { characters: c, .. } => c,
+            _ => &[],
+        }
+    }
+
+    /// The message without the list of characters, ending in a colon for a warning that lists
+    /// some (see [`Warning::characters`]).
+    pub fn headline(&self) -> String {
+        let mut bare = self.clone();
+        match &mut bare {
+            Warning::AmbiguousReturns { returns: c, .. }
+            | Warning::MissingGlyphs { characters: c, .. }
+            | Warning::ZeroWidth { characters: c, .. }
+            | Warning::ZeroVerticalAdvance { characters: c, .. } => c.clear(),
+            _ => {}
+        }
+        bare.to_string()
     }
 }
 

@@ -5,7 +5,7 @@
 use crate::curves::Path;
 use crate::layout::{Alignment, paragraph_style};
 use crate::layout::{Along, Dictionaries, FAUX_BOLD, FAUX_ITALIC_DEGREES, Frame, Line, set_lines};
-use crate::layout::{ambiguous_return, paragraphs, sideways, written};
+use crate::layout::{ambiguous_return, paragraphs, sideways, vertical, written};
 use crate::render::{Group, Placement, ink, outline, paint};
 use crate::units::Units;
 use crate::warp::{Patch, WARPED_GROWTH, Warp};
@@ -45,9 +45,26 @@ pub struct Text {
     pub frame: Frame,
     /// How the text is warped (Photoshop's Type > Warp Text); not by default.
     pub warp: Option<Warp>,
+    /// How the text is turned, scaled, skewed or flipped about where the layer is placed, as
+    /// Photoshop's Free Transform does: `[xx, xy, yx, yy]`, the point `(x, y)` of the text, from
+    /// the layer's position, drawn at `(xx·x + yx·y, xy·x + yy·y)` from it. The text is set as
+    /// without it, then drawn through it; a warp bends the text first. [`Text::IDENTITY`] by
+    /// default. Each value is at most [`Text::MAX_TRANSFORM`] either way, and the determinant
+    /// `xx·yy − xy·yx` at least [`Text::MIN_TRANSFORM_AREA`] either way.
+    pub transform: [f64; 4],
 }
 
 impl Text {
+    /// The transform that leaves the text as it is set (see [`Text::transform`]).
+    pub const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+
+    /// The largest value of a transform either way (see [`Text::transform`]): 100 times larger.
+    pub const MAX_TRANSFORM: f64 = 100.0;
+
+    /// The smallest determinant of a transform either way (see [`Text::transform`]), which is
+    /// how much it scales an area: a hundredth of a hundredth.
+    pub const MIN_TRANSFORM_AREA: f64 = 1e-4;
+
     /// `text` in `style`, every paragraph in the default paragraph style.
     pub fn new(text: impl Into<String>, style: CharacterStyle) -> Text {
         Text {
@@ -57,6 +74,7 @@ impl Text {
             orientation: Orientation::default(),
             frame: Frame::default(),
             warp: None,
+            transform: Text::IDENTITY,
         }
     }
 
@@ -97,6 +115,21 @@ impl Text {
         self
     }
 
+    /// The text turned `degrees` clockwise about where the layer is placed, after its transform
+    /// (see [`Text::transform`]).
+    pub fn rotated(mut self, degrees: f64) -> Text {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let [xx, xy, yx, yy] = self.transform;
+        // The turn after the transform: each column of the matrix turned.
+        self.transform = [
+            cos * xx - sin * xy,
+            sin * xx + cos * xy,
+            cos * yx - sin * yy,
+            sin * yx + cos * yy,
+        ];
+        self
+    }
+
     /// The text with every paragraph in `style`.
     pub fn paragraph(mut self, style: ParagraphStyle) -> Text {
         self.paragraphs = vec![style];
@@ -118,6 +151,42 @@ impl Text {
             .char_indices()
             .filter(|&(_, c)| ambiguous_return(c))
             .collect()
+    }
+
+    /// What the fonts lack for the text's characters, each as `(byte offset in the text,
+    /// character)`.
+    pub(crate) fn font_gaps(&self) -> FontGaps {
+        let mut gaps = FontGaps::default();
+        let vertical = self.orientation == Orientation::Vertical;
+        let mut start = 0;
+        let mut previous = None;
+        for span in &self.spans {
+            let instance = &span.style.font;
+            let font = instance.font();
+            let missing = font.missing(&span.text);
+            for (at, c) in span.text.char_indices() {
+                let found = (start + at, c);
+                if missing.iter().any(|&(m, _)| m == at) {
+                    gaps.missing.push(found);
+                    continue;
+                }
+                if latin_letter_or_digit(c) && zero_width(instance, c) {
+                    gaps.zero_width.push(found);
+                }
+                // In a column, as the layout tells upright characters from turned ones; a
+                // Tate-Chu-Yoko block is set across.
+                if vertical && !span.style.tate_chu_yoko && !c.is_whitespace() {
+                    let rotate = !span.style.standard_vertical_roman;
+                    let up = vertical::upright(c, instance, rotate, previous);
+                    previous = Some(up);
+                    if up && vertical::zero_vertical_advance(instance, c) {
+                        gaps.zero_height.push(found);
+                    }
+                }
+            }
+            start += span.text.len();
+        }
+        gaps
     }
 
     /// The name Photoshop gives a type layer: its text, with a space for each return.
@@ -171,9 +240,10 @@ impl Text {
                 && !(open && *start < 0.0)
                 && !(open && end.is_some_and(|end| end <= *start));
             if !fine {
+                let end = end.map_or("its end".to_string(), |end| end.to_string());
                 return Err(Error::Invalid(format!(
                     "text on a path needs finite markers, on an open path from 0 pixels or more \
-                     and its end past its start, not {start} to {end:?}"
+                     and its end past its start, not {start} to {end}"
                 )));
             }
             if self.warp.is_some() {
@@ -181,6 +251,22 @@ impl Text {
                     "text on a path can't be warped, as in Photoshop".into(),
                 ));
             }
+        }
+        let [xx, xy, yx, yy] = self.transform;
+        let determinant = xx * yy - xy * yx;
+        if !(self
+            .transform
+            .iter()
+            .all(|v| v.abs() <= Text::MAX_TRANSFORM)
+            && determinant.abs() >= Text::MIN_TRANSFORM_AREA)
+        {
+            return Err(Error::Invalid(format!(
+                "a transform's values must be at most {} either way and its \
+                 determinant at least {} either way, not {:?}",
+                Text::MAX_TRANSFORM,
+                Text::MIN_TRANSFORM_AREA,
+                self.transform
+            )));
         }
         if let Some(warp) = &self.warp {
             warp.check()?;
@@ -204,18 +290,22 @@ impl Text {
         }
         let count = paragraphs(&self.spans);
         if self.paragraphs.len() > count {
+            let paragraphs = if count == 1 {
+                "paragraph"
+            } else {
+                "paragraphs"
+            };
             return Err(Error::Invalid(format!(
-                "{} paragraph styles for {count} paragraphs",
+                "{} paragraph styles for {count} {paragraphs}",
                 self.paragraphs.len()
             )));
         }
         for style in &self.paragraphs {
             style.check(units)?;
             if self.frame == Frame::Point && style.alignment.justified() {
-                return Err(Error::Invalid(format!(
-                    "point type can't be justified ({:?}): set it in a box",
-                    style.alignment
-                )));
+                return Err(Error::Invalid(
+                    "point type can't be justified: set it in a box".into(),
+                ));
             }
         }
         let px = |v: f32| units.to_pixels(v);
@@ -257,6 +347,7 @@ impl Text {
         let vertical = self.orientation == Orientation::Vertical;
         let aa = self.anti_alias;
         let warp = self.warp.filter(|warp| !warp.is_flat());
+        let transformed = self.transform != Text::IDENTITY;
         let (ox, oy) = origin;
         // On a path, where its one line goes along it: between the markers, as the first
         // paragraph is aligned.
@@ -305,20 +396,16 @@ impl Text {
                     0.0
                 };
                 let at = (ox + g.x, oy + g.y);
-                let at = if warp.is_some() || bend.is_some() {
-                    at
-                } else {
-                    aa.snap(at)
-                };
+                let free = warp.is_some() || bend.is_some() || transformed;
+                let at = if free { at } else { aa.snap(at) };
                 // Hinted at the glyph's height on the canvas: one hinter per span (one font) and
-                // height. A turned, warped or path glyph isn't: the font's grid no longer meets
-                // the pixels'.
+                // height. A turned, warped, transformed or path glyph isn't: the font's grid no
+                // longer meets the pixels'.
                 let height = g.size * scale.1;
                 let hinter = hinters
                     .entry((g.span, height.to_bits()))
                     .or_insert_with(|| aa.hinter(&st.font, height));
-                let hinter =
-                    (hinter.as_ref()).filter(|_| !g.turned && warp.is_none() && bend.is_none());
+                let hinter = (hinter.as_ref()).filter(|_| !g.turned && !free);
                 let size = g.size as f32;
                 let placement = Placement {
                     at,
@@ -452,6 +539,16 @@ impl Text {
                 *path = patch.apply(path).embolden(WARPED_GROWTH);
             }
         }
+        // Then the transform, about the origin.
+        if transformed {
+            let [xx, xy, yx, yy] = self.transform;
+            for path in groups.iter_mut().flat_map(|group| &mut group.paths) {
+                *path = path.map(|(x, y)| {
+                    let (x, y) = (x - ox, y - oy);
+                    (xx * x + yx * y + ox, xy * x + yy * y + oy)
+                });
+            }
+        }
         // Painted span after span in their colors.
         let image = paint(&groups, aa.bilevel())?;
         Ok(Set {
@@ -463,6 +560,39 @@ impl Text {
             faux_in_variable_font: self.spans.iter().any(|s| s.style.faux_in_variable_font()),
         })
     }
+}
+
+/// What the fonts lack for a text's characters (see [`Text::font_gaps`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FontGaps {
+    /// The characters their font has no glyph for, drawn as its missing-glyph box.
+    pub(crate) missing: Vec<(usize, char)>,
+    /// The Latin letters and digits their font gives no width.
+    pub(crate) zero_width: Vec<(usize, char)>,
+    /// In a column, the upright characters their font gives no vertical advance though it has
+    /// vertical metrics.
+    pub(crate) zero_height: Vec<(usize, char)>,
+}
+
+/// Whether `c` is a Latin letter or a digit.
+fn latin_letter_or_digit(c: char) -> bool {
+    let latin =
+        matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}' | '\u{2c60}'..='\u{2c7f}');
+    c.is_ascii_alphanumeric() || (latin && c.is_alphabetic())
+}
+
+/// Whether the font maps `c` to a glyph with no horizontal advance.
+fn zero_width(instance: &crate::Instance, c: char) -> bool {
+    use skrifa::MetadataProvider;
+    let Ok(face) = instance.font().face() else {
+        return false;
+    };
+    face.charmap().map(c).is_some_and(|id| {
+        let location = skrifa::instance::LocationRef::new(instance.coords());
+        face.glyph_metrics(skrifa::instance::Size::unscaled(), location)
+            .advance_width(id)
+            .is_some_and(|advance| advance == 0.0)
+    })
 }
 
 /// Text set and drawn.

@@ -1,3 +1,7 @@
 /target
 *.psd
 /tests/samples/
+/python/sazba/*.pyd
+/python/sazba/*.so
+__pycache__/
+.pytest_cache/

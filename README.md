@@ -7,6 +7,40 @@ with Photoshop-compatible typography (baseline, kerning, etc.) and PSD export
 
 Early development.
 
+## Python
+
+The `sazba` Python package wraps the library, with the same classes and fields. Choices are
+snake_case strings, colors `(red, green, blue)` tuples, and settings immutable (`replace` gives
+a changed copy):
+
+```python
+import sazba as sb
+
+font = sb.Font("Garamond.ttf")
+style = sb.CharacterStyle(font, 48, color=(40, 40, 40), tracking=20)
+text = sb.Text("Hello", style).in_box(300, 200).paragraph(sb.ParagraphStyle(alignment="center"))
+document = sb.Document(sb.Canvas(800, 600))
+document.add(sb.Layer(text, (40, 80), name="Title", effects=[sb.DropShadow()]))
+document.save("hello.psd")
+```
+
+`document.layer_pixels(i)` gives layer `i`'s pixels as the composite draws them, with its effects
+and opacity, and their place on the canvas. Copied into an empty image, they make the composite
+of a document holding that layer alone:
+
+```python
+import numpy as np
+
+drawn = document.layer_pixels(0)
+canvas = np.zeros((600, 800, 4), np.uint8)
+canvas[drawn.top:drawn.top + drawn.height, drawn.left:drawn.left + drawn.width] = (
+    np.frombuffer(drawn.pixels, np.uint8).reshape(drawn.height, drawn.width, 4)
+)
+```
+
+To build it from this repository, install [maturin](https://www.maturin.rs) and run
+`maturin develop --release` in a virtual environment.
+
 ## When Photoshop updates a text layer
 
 Sazba saves each type layer with the pixels it draws, and Photoshop shows those pixels until it

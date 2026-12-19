@@ -257,16 +257,16 @@ impl Effect {
     /// Checks every setting is in Photoshop's range (see each field).
     fn check(&self) -> Result<()> {
         let (kind, opacity) = match self {
-            Effect::DropShadow(s) => ("drop shadow", s.opacity),
-            Effect::OuterGlow(g) => ("outer glow", g.opacity),
-            Effect::Stroke(s) => ("stroke", s.opacity),
+            Effect::DropShadow(s) => ("a drop shadow", s.opacity),
+            Effect::OuterGlow(g) => ("an outer glow", g.opacity),
+            Effect::Stroke(s) => ("a stroke", s.opacity),
         };
         let fraction = |what: &str, v: f32| {
             if (0.0..=1.0).contains(&v) {
                 Ok(())
             } else {
                 Err(Error::Invalid(format!(
-                    "a {kind}'s {what} must be from 0 to 1, not {v}"
+                    "{kind}'s {what} must be from 0 to 1, not {v}"
                 )))
             }
         };
@@ -275,7 +275,7 @@ impl Effect {
                 Ok(())
             } else {
                 Err(Error::Invalid(format!(
-                    "a {kind}'s {what} must be {} to {}{unit}, not {v}",
+                    "{kind}'s {what} must be {} to {}{unit}, not {v}",
                     range.start(),
                     range.end()
                 )))
@@ -308,14 +308,15 @@ impl Effect {
     }
 }
 
-/// Checks a contour as [`Contour::Custom`] says it must be.
+/// Checks a contour as [`Contour::Custom`] says it must be, naming the effect `kind` with its
+/// article ("a drop shadow").
 fn check_contour(kind: &str, contour: &Contour) -> Result<()> {
     let Contour::Custom { points, .. } = contour else {
         return Ok(());
     };
     if !(2..=MAX_CONTOUR_POINTS).contains(&points.len()) {
         return Err(Error::Invalid(format!(
-            "a {kind}'s contour must have 2 to {MAX_CONTOUR_POINTS} points, not {}",
+            "{kind}'s contour must have 2 to {MAX_CONTOUR_POINTS} points, not {}",
             points.len()
         )));
     }
@@ -325,7 +326,8 @@ fn check_contour(kind: &str, contour: &Contour) -> Result<()> {
         .find(|p| !(unit.contains(&p.input) && unit.contains(&p.output)))
     {
         return Err(Error::Invalid(format!(
-            "a {kind}'s contour points must be from 0 to 1, not {p:?}"
+            "{kind}'s contour points must be from 0 to 1, not ({}, {})",
+            p.input, p.output
         )));
     }
     let mut steps: Vec<u32> = points
@@ -335,7 +337,7 @@ fn check_contour(kind: &str, contour: &Contour) -> Result<()> {
     steps.sort_unstable();
     if steps.windows(2).any(|w| w[0] == w[1]) {
         return Err(Error::Invalid(format!(
-            "a {kind}'s contour has two points less than 1/255 apart"
+            "{kind}'s contour has two points less than 1/255 apart"
         )));
     }
     Ok(())

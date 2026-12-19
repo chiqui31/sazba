@@ -279,6 +279,22 @@ pub(crate) fn has_vertical_metrics(instance: &Instance) -> bool {
     instance.font().face().is_ok_and(|face| face.vmtx().is_ok())
 }
 
+/// Whether the font has vertical metrics (`vmtx`) but gives `c`'s glyph no vertical advance while
+/// giving it a width: missing data, set upright as in a font without vertical metrics.
+pub(crate) fn zero_vertical_advance(instance: &Instance, c: char) -> bool {
+    let Ok(face) = instance.font().face() else {
+        return false;
+    };
+    let (Ok(vmtx), Some(id)) = (face.vmtx(), face.charmap().map(c)) else {
+        return false;
+    };
+    let width = face
+        .glyph_metrics(Size::unscaled(), LocationRef::new(instance.coords()))
+        .advance_width(id)
+        .unwrap_or(0.0);
+    vmtx.advance(id) == Some(0) && width > 0.0
+}
+
 /// The glyph's ink across, left and right of its origin, in font units; `None` without ink.
 pub(crate) fn ink_across(instance: &Instance, id: u32) -> Option<(f32, f32, f32, f32)> {
     let face = instance.font().face().ok()?;

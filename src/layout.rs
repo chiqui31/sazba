@@ -78,7 +78,7 @@ mod paragraph;
 mod path;
 mod shape;
 mod style;
-mod vertical;
+pub(crate) mod vertical;
 
 pub use area::Shape;
 pub use breaks::{ambiguous_return, hard_return, soft_return};

@@ -303,7 +303,8 @@ impl Document {
     /// does: type loses its text, and disabled effects are dropped. Enabled ones are drawn in
     /// with the canvas's global light, faded by the layer's opacity, which becomes 100 %; without
     /// them, the opacity is kept. Type edges then blend over the layers below as any pixels do,
-    /// without the text gamma.
+    /// without the text gamma. Type raises only the warnings about what its fonts lack
+    /// ([`Warning::MissingGlyphs`] and [`Warning::ZeroWidth`]).
     ///
     /// Fails as [`Document::add`] does, or when the effects would be drawn over more than 64
     /// megapixels.
@@ -373,6 +374,19 @@ impl Document {
                 let text = text.in_pixels(self.canvas.units()).map_err(in_layer)?;
                 let set = text.set((x, y), &self.dictionaries).map_err(in_layer)?;
                 check_image(&name, &set.image)?;
+                let gaps = text.font_gaps();
+                if !gaps.missing.is_empty() {
+                    self.warnings.push(Warning::MissingGlyphs {
+                        layer: name.clone(),
+                        characters: gaps.missing,
+                    });
+                }
+                if !gaps.zero_width.is_empty() {
+                    self.warnings.push(Warning::ZeroWidth {
+                        layer: name.clone(),
+                        characters: gaps.zero_width,
+                    });
+                }
                 if rasterize {
                     (set.image, None)
                 } else {
@@ -392,6 +406,12 @@ impl Document {
                     if set.faux_in_variable_font {
                         self.warnings.push(Warning::FauxStyleInVariableFont {
                             layer: name.clone(),
+                        });
+                    }
+                    if !gaps.zero_height.is_empty() {
+                        self.warnings.push(Warning::ZeroVerticalAdvance {
+                            layer: name.clone(),
+                            characters: gaps.zero_height,
                         });
                     }
                     let returns = text.ambiguous_returns();
@@ -474,6 +494,83 @@ impl Document {
             }
         }
         Ok(merged)
+    }
+
+    /// Layer `index`'s pixels as [`Document::composite`] draws them, visible or not: with its
+    /// effects, faded by its opacity, type edges mixed as over other layers. Only the part on
+    /// the canvas is kept, cropped to the pixels that aren't transparent, and the image's
+    /// [`left`](Image::left) and [`top`](Image::top) say where it goes: copied into a
+    /// transparent canvas there, it makes the document's composite when the layer is its only
+    /// visible one. Empty when nothing is drawn on the canvas. Layers count from the bottom, in
+    /// the order they were added.
+    ///
+    /// Fails when there is no layer `index`, or when its effects would be drawn over more than
+    /// 64 megapixels.
+    pub fn layer_pixels(&self, index: usize) -> Result<Image> {
+        let Some(entry) = self.entries.get(index) else {
+            return Err(Error::Invalid(format!(
+                "no layer {index} in a document of {} layers",
+                self.entries.len()
+            )));
+        };
+        if entry.opacity <= 0.0 {
+            return Ok(Image::default());
+        }
+        let gamma = if entry.text.is_some() {
+            TEXT_GAMMA
+        } else {
+            1.0
+        };
+        // Drawn over nothing, each pixel as the composite draws it over a transparent canvas.
+        let drawn = if entry.effects.iter().any(Effect::enabled) {
+            let light = &self.canvas.global_light;
+            effects::render::bake(&entry.image, &entry.effects, light, entry.opacity, gamma)?
+        } else {
+            let mut drawn = Image {
+                pixels: vec![0; entry.image.pixels.len()],
+                ..entry.image.clone()
+            };
+            let pairs = drawn
+                .pixels
+                .chunks_exact_mut(4)
+                .zip(entry.image.pixels.chunks_exact(4));
+            for (d, s) in pairs {
+                over(d, s, entry.opacity, gamma);
+            }
+            drawn
+        };
+        // The part on the canvas.
+        let (cw, ch) = (i64::from(self.canvas.width), i64::from(self.canvas.height));
+        let (left, top) = (i64::from(drawn.left), i64::from(drawn.top));
+        let (w, h) = (i64::from(drawn.width), i64::from(drawn.height));
+        let (x0, y0, x1, y1) = (
+            left.max(0),
+            top.max(0),
+            (left + w).min(cw),
+            (top + h).min(ch),
+        );
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(Image::default());
+        }
+        let pixels = (y0..y1)
+            .flat_map(|y| {
+                let row = ((y - top) * w + (x0 - left)) as usize * 4;
+                let end = row + (x1 - x0) as usize * 4;
+                drawn
+                    .pixels
+                    .get(row..end)
+                    .unwrap_or_default()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        Ok(effects::render::cropped(&Image {
+            left: x0 as i32,
+            top: y0 as i32,
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+            pixels,
+        }))
     }
 
     /// Composites `image` over `canvas`, the part on the canvas, mixing colors with `gamma`

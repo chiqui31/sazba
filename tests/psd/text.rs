@@ -621,3 +621,136 @@ fn a_warp_is_written_with_the_text_box_it_bends() {
     assert_eq!(percents, [0.0; 3].map(|v| Some(Value::Double(v))));
     assert_eq!(t.warped_box, [0.0; 4]);
 }
+
+/// The font `name` with the advance of `c`'s glyph in table `tag` (`hmtx` or `vmtx`) set to 0.
+fn without_advance(name: &str, tag: &[u8; 4], c: char) -> Instance {
+    use skrifa::MetadataProvider;
+    let path = format!("{}/tests/fonts/{name}", env!("CARGO_MANIFEST_DIR"));
+    let mut data = std::fs::read(path).unwrap();
+    let (offset, id) = {
+        let face = skrifa::FontRef::new(&data).unwrap();
+        let record = (face.table_directory.table_records().iter())
+            .find(|r| r.tag() == skrifa::Tag::new(tag))
+            .unwrap();
+        (
+            record.offset() as usize,
+            face.charmap().map(c).unwrap().to_u32() as usize,
+        )
+    };
+    data[offset + 4 * id..offset + 4 * id + 2].fill(0);
+    Instance::from(&Font::from_bytes(data).unwrap())
+}
+
+#[test]
+fn characters_a_font_lacks_are_drawn_with_a_warning() {
+    let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
+    // Japanese in a Latin font: drawn as its missing-glyph box, in a rasterized layer too.
+    let text = point("Kiel 東京", &noto(), 30.0);
+    doc.add(Layer::text(text.clone(), (10.0, 40.0))).unwrap();
+    doc.add_rasterized(Layer::text(text, (10.0, 80.0))).unwrap();
+    let missing = |layer: &str| Warning::MissingGlyphs {
+        layer: layer.into(),
+        characters: vec![(5, '東'), (8, '京')],
+    };
+    assert_eq!(doc.warnings(), [missing("Kiel 東京"), missing("Kiel 東京")]);
+    let message = missing("x").to_string();
+    assert!(message.ends_with(": '東' U+6771 at byte 5, '京' U+4EAC at byte 8"));
+    assert_eq!(
+        missing("x").headline() + " '東' U+6771 at byte 5, '京' U+4EAC at byte 8",
+        message
+    );
+    assert_eq!(missing("x").characters(), [(5, '東'), (8, '京')]);
+    // A letter without width.
+    let broken = without_advance("NotoSans-Regular.ttf", b"hmtx", 'e');
+    doc.add(Layer::text(point("Kiel", &broken, 30.0), (10.0, 40.0)))
+        .unwrap();
+    // Upright in a column, a kanji without height; turned, Latin is never checked.
+    let broken = without_advance("NotoSansJP-Regular.ttf", b"vmtx", '本');
+    let mut column = point("日本 Kiel", &broken, 30.0);
+    column.orientation = Orientation::Vertical;
+    doc.add(Layer::text(column.clone(), (200.0, 10.0))).unwrap();
+    doc.add_rasterized(Layer::text(column, (300.0, 10.0)))
+        .unwrap();
+    assert_eq!(
+        doc.warnings()[2..],
+        [
+            Warning::ZeroWidth {
+                layer: "Kiel".into(),
+                characters: vec![(2, 'e')],
+            },
+            Warning::ZeroVerticalAdvance {
+                layer: "日本 Kiel".into(),
+                characters: vec![(3, '本')],
+            },
+        ]
+    );
+}
+
+#[test]
+fn transformed_type_is_drawn_through_its_matrix_and_writes_it() {
+    let t = point("Hamburg", &noto(), 40.0);
+    let psd = written(vec![
+        Layer::text(t.clone(), (100.0, 60.0)),
+        Layer::text(t.clone().rotated(90.0), (300.0, 10.0)),
+        Layer::text(
+            Text {
+                transform: [-1.0, 0.0, 0.0, 1.0],
+                ..t.clone()
+            },
+            (250.0, 110.0),
+        ),
+    ]);
+    let size = |i: usize| {
+        let [top, left, bottom, right] = psd.layers[i].bounds;
+        (right - left, bottom - top)
+    };
+    // A quarter turn clockwise: down the canvas from the point, the letters' tops to its right
+    // and the descenders to its left.
+    let ((w, h), (w90, h90)) = (size(0), size(1));
+    assert!(
+        (w90 - h).abs() <= 1 && (h90 - w).abs() <= 1,
+        "{:?}",
+        (w, h, w90, h90)
+    );
+    let [top, left, _, right] = psd.layers[1].bounds;
+    assert!(
+        top >= 10 && left < 300 && right - 300 > 300 - left,
+        "{:?}",
+        psd.layers[1].bounds
+    );
+    // Flipped: as wide, left of the point.
+    assert!((size(2).0 - w).abs() <= 1 && psd.layers[2].bounds[3] <= 251);
+    let (xx, xy) = (90f64.to_radians().cos(), 90f64.to_radians().sin());
+    assert_eq!(type_of(&psd, 1).0.transform, [xx, xy, -xy, xx, 300.0, 10.0]);
+    assert_eq!(
+        type_of(&psd, 2).0.transform,
+        [-1.0, 0.0, 0.0, 1.0, 250.0, 110.0]
+    );
+    // The text box stays in text space.
+    assert_eq!(
+        rect(type_of(&psd, 1).0.text.get("bounds")),
+        rect(type_of(&psd, 0).0.text.get("bounds"))
+    );
+}
+
+#[test]
+fn transforms_that_flatten_the_text_or_blow_it_up_are_refused() {
+    let mut doc = Document::new(Canvas::new(400, 120)).unwrap();
+    let t = point("Kiel", &noto(), 30.0);
+    for transform in [
+        [1.0, 0.0, 0.0, 0.0],
+        [1.0, 2.0, 0.5, 1.0],
+        [101.0, 0.0, 0.0, 1.0],
+        [f64::NAN, 0.0, 0.0, 1.0],
+    ] {
+        let layer = Layer::text(
+            Text {
+                transform,
+                ..t.clone()
+            },
+            (10.0, 40.0),
+        );
+        let error = doc.add(layer).unwrap_err().to_string();
+        assert!(error.contains("transform"), "{error}");
+    }
+}

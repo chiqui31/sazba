@@ -16,7 +16,7 @@ use crate::{
     AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result, Warp, WarpStyle,
 };
 
-/// The `TySh` block: version 1, the transform (a move to the point or the box's top left corner),
+/// The `TySh` block: version 1, the transform (the text's, then a move to where it is placed),
 /// the text descriptor, the warp descriptor, and the text box the warp bends (zeros without a
 /// warp).
 pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Result<Vec<u8>> {
@@ -50,7 +50,8 @@ pub(super) fn tysh(t: &Text, origin: (f64, f64), index: i32, set: &Set) -> Resul
     let mut out = Out::default();
     out.u16(1);
     let (x, y) = origin;
-    for v in [1.0, 0.0, 0.0, 1.0, x, y] {
+    let [xx, xy, yx, yy] = t.transform;
+    for v in [xx, xy, yx, yy, x, y] {
         out.f64(v);
     }
     out.u16(50);

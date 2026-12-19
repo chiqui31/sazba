@@ -468,3 +468,62 @@ fn effects_outside_photoshops_ranges_are_refused() {
         contour(&[0.0, 0.5, 1.0]),
     ]));
 }
+
+#[test]
+fn a_layers_pixels_copied_into_an_empty_canvas_make_its_composite() {
+    let style = CharacterStyle {
+        color: [30, 90, 200],
+        ..CharacterStyle::new(noto(), 36.0)
+    };
+    let shadow = Effect::DropShadow(DropShadow {
+        distance: 6.0,
+        size: 4.0,
+        ..DropShadow::default()
+    });
+    let stroke = Effect::Stroke(Stroke {
+        color: [255, 0, 0],
+        size: 3.0,
+        position: StrokePosition::Outside,
+        ..Stroke::default()
+    });
+    let layers = [
+        // Plain type, half faded.
+        Layer {
+            opacity: 0.5,
+            ..Layer::text(Text::new("Hamburg", style.clone()), (10.5, 50.0))
+        },
+        // Turned, with effects, partly off the canvas.
+        Layer {
+            effects: vec![shadow, stroke],
+            ..Layer::text(
+                Text::new("Bremen Kiel", style.clone()).rotated(-20.0),
+                (-20.0, 90.0),
+            )
+        },
+        // Pixels.
+        Layer {
+            opacity: 0.8,
+            ..Layer::image(solid(30, 20, [10, 200, 60, 128]), (150.0, 70.0))
+        },
+    ];
+    for layer in layers {
+        let mut doc = Document::new(Canvas::new(200, 120)).unwrap();
+        doc.add(layer).unwrap();
+        let composite = doc.composite().unwrap();
+        let drawn = doc.layer_pixels(0).unwrap();
+        assert!(drawn.left() >= 0 && drawn.top() >= 0 && drawn.width() > 0);
+        let mut pasted = vec![0; 200 * 120 * 4];
+        let (left, top, width) = (
+            drawn.left() as usize,
+            drawn.top() as usize,
+            drawn.width() as usize,
+        );
+        for (y, row) in drawn.pixels().chunks_exact(width * 4).enumerate() {
+            let at = ((top + y) * 200 + left) * 4;
+            pasted[at..at + row.len()].copy_from_slice(row);
+        }
+        assert!(pasted == composite.pixels(), "layer at ({left}, {top})");
+    }
+    let doc = Document::new(Canvas::new(200, 120)).unwrap();
+    assert!(doc.layer_pixels(0).is_err());
+}

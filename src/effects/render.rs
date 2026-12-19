@@ -719,7 +719,7 @@ pub(crate) fn bake(
 }
 
 /// `image` cropped to its pixels that aren't transparent; empty when none are.
-fn cropped(image: &Image) -> Image {
+pub(crate) fn cropped(image: &Image) -> Image {
     let w = image.width as usize;
     let mut ink = (usize::MAX, usize::MAX, 0, 0);
     for (i, p) in image.pixels.chunks_exact(4).enumerate() {

@@ -1,0 +1,24 @@
+[package]
+name = "sazba-python"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+description = "Python bindings of Sazba"
+publish = false
+
+[lib]
+name = "_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+sazba = { path = ".." }
+pyo3 = { version = "0.30", features = ["extension-module", "abi3-py310"] }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
