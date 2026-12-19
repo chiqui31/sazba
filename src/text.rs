@@ -166,22 +166,23 @@ impl Text {
             let missing = font.missing(&span.text);
             for (at, c) in span.text.char_indices() {
                 let found = (start + at, c);
-                if missing.iter().any(|&(m, _)| m == at) {
+                // In a column, as the layout tells upright characters from turned ones; a
+                // Tate-Chu-Yoko block is set across.
+                let up = vertical && !span.style.tate_chu_yoko && {
+                    let rotate = !span.style.standard_vertical_roman;
+                    let up = vertical::upright(c, instance, rotate, previous);
+                    previous = Some(up);
+                    up
+                };
+                if missing.binary_search_by_key(&at, |&(m, _)| m).is_ok() {
                     gaps.missing.push(found);
                     continue;
                 }
                 if latin_letter_or_digit(c) && zero_width(instance, c) {
                     gaps.zero_width.push(found);
                 }
-                // In a column, as the layout tells upright characters from turned ones; a
-                // Tate-Chu-Yoko block is set across.
-                if vertical && !span.style.tate_chu_yoko && !c.is_whitespace() {
-                    let rotate = !span.style.standard_vertical_roman;
-                    let up = vertical::upright(c, instance, rotate, previous);
-                    previous = Some(up);
-                    if up && vertical::zero_vertical_advance(instance, c) {
-                        gaps.zero_height.push(found);
-                    }
+                if up && !c.is_whitespace() && vertical::zero_vertical_advance(instance, c) {
+                    gaps.zero_height.push(found);
                 }
             }
             start += span.text.len();
@@ -2416,6 +2417,62 @@ mod tests {
             .iter()
             .map(|l| l.glyphs.iter().map(|g| g.x).collect())
             .collect()
+    }
+
+    /// How many glyphs each line of `spans` has, in Noto Sans at 20 px, the flagged ones in No
+    /// Break, broken by `composer` in a box as wide as `fits`.
+    fn unbroken(spans: &[(&str, bool)], fits: &str, composer: crate::Composer) -> Vec<usize> {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let frame = Frame::Box {
+            width: natural(fits, &style) as f32 + 0.5,
+            height: 500.0,
+            first_baseline: Default::default(),
+        };
+        let spans: Vec<Span> = spans
+            .iter()
+            .map(|&(text, no_break)| {
+                let style = CharacterStyle {
+                    no_break,
+                    ..style.clone()
+                };
+                Span::new(text, style)
+            })
+            .collect();
+        let paragraph = crate::ParagraphStyle {
+            composer,
+            ..Default::default()
+        };
+        let dictionaries = Dictionaries::default();
+        let horizontal = Orientation::Horizontal;
+        let setting = set_lines(&spans, &[paragraph], horizontal, &frame, &dictionaries).unwrap();
+        setting.lines.iter().map(|l| l.glyphs.len()).collect()
+    }
+
+    #[test]
+    fn a_line_doesnt_end_between_characters_in_no_break() {
+        for composer in [crate::Composer::SingleLine, crate::Composer::EveryLine] {
+            let lines = |spans: &[(&str, bool)], fits: &str| unbroken(spans, fits, composer);
+            // The line ends before the run instead of inside it.
+            let run = |set| lines(&[("aaaa ", false), ("bbb ccc", set)], "aaaa bbb");
+            assert_eq!(run(false), [9, 3], "{composer:?}");
+            assert_eq!(run(true), [5, 7], "{composer:?}");
+            // Two runs side by side are kept together; a character without it parts them.
+            let two = [("aaaa ", false), ("bbb ", true), ("ccc", true)];
+            assert_eq!(lines(&two, "aaaa bbb"), [5, 7], "{composer:?}");
+            let parted = [("aaaa ", false), ("bbb", true), (" ", false), ("ccc", true)];
+            assert_eq!(lines(&parted, "aaaa bbb"), [9, 3], "{composer:?}");
+            // A word in it isn't hyphenated: too long for a line, it is hidden, and the text
+            // after it with it.
+            let word = |set| lines(&[("aaaa ", false), ("hyphenation", set)], "hyphen-");
+            assert_eq!(word(false), [5, 7, 5], "{composer:?}");
+            assert_eq!(word(true), [5], "{composer:?}");
+            // Only its characters are kept together: a hyphen may part the rest of the word.
+            let half = [("hyphen", true), ("ation is", false)];
+            assert_eq!(lines(&half, "hyphen-"), [7, 8], "{composer:?}");
+            // Nor is it cut from what a line can't end after.
+            let tied = [("aaaa bbb", false), (" ccc", true), (" d", false)];
+            assert_eq!(lines(&tied, "aaaa b"), [5], "{composer:?}");
+        }
     }
 
     #[test]

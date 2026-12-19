@@ -840,16 +840,16 @@ struct Wrapped {
 /// `lengths`, the last one for every line after it, in paragraph style `ps`, as its composer breaks
 /// them. The every-line composer chooses every break at once, for at most `most_lines` lines, and
 /// may squeeze a ragged line or set the paragraph at 98 % or 101 % (see `compose.rs`); it leaves a
-/// paragraph with a character wider than a line to the single-line composer. The second value says
-/// whether text is left that doesn't fit.
+/// paragraph with a character, or a No Break run, wider than a line to the single-line composer.
+/// The second value says whether text is left that doesn't fit.
 ///
 /// The single-line composer takes as many characters on each line as fit between its indents,
 /// and ends it at the last place it may break before the first one that doesn't fit (see
 /// [`breaks::may_break`], [`breaks::word_breaks`], [`breaks::ellipsis_breaks`] and
 /// [`Kinsoku`]), or before that character when there is none: a ragged line never runs past its
 /// edge. A character fits without the space after it. Breaking spaces where a line wraps stay at
-/// its end and take no room. A line whose first character doesn't fit isn't set: it and the text
-/// after it don't fit in the box.
+/// its end and take no room. A line whose first character doesn't fit isn't set, nor one that
+/// would end between two characters in No Break: it and the text after it don't fit in the box.
 ///
 /// In a shape, a line that neither a word nor a hyphenated part of one fits is left empty; a word
 /// that fits none of the lines left is cut in the first that one of its characters fits.
@@ -887,13 +887,14 @@ fn wrap(
     let block = |i: usize| vertical && l.spans[span_of[i]].style.tate_chu_yoko;
     let words = breaks::word_breaks(&chars);
     let ellipses = breaks::ellipsis_breaks(&chars);
-    // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block, nor where
-    // the paragraph's kinsoku set forbids it.
+    // Whether a line may end before character `i`: never inside a Tate-Chu-Yoko block or between
+    // two characters set in No Break, nor where the paragraph's kinsoku set forbids it.
     let breakable = |i: usize| {
         i > 0
             && i < chars.len()
             && (breaks::may_break(chars[i - 1], chars[i]) || words[i] || ellipses[i])
             && !(block(i - 1) && block(i))
+            && !unbroken(&l.spans, &span_of, i)
             && !ps.kinsoku.forbids(chars[i - 1], chars[i])
     };
     let blank = |i: usize| chars.get(i).is_some_and(|&c| breaks::breaking_space(c));
@@ -1046,7 +1047,8 @@ fn wrap(
             let word = at
                 .and_then(|at| hyphen::word_at(&chars, at))
                 .filter(|_| allowed)
-                .filter(|w| hyphen::hyphenable(&chars, w, settings));
+                .filter(|w| hyphen::hyphenable(&chars, w, settings))
+                .filter(|w| cuttable(&l.spans, &span_of, w));
             if let (Some(word), Some(at)) = (word, at) {
                 let language = l.spans[span_of[at]].style.language;
                 match dictionaries.get(language) {
@@ -1059,6 +1061,7 @@ fn wrap(
                                 .into_iter()
                                 .rev()
                                 .filter(|&p| p > after && p <= over && cluster(p).is_ok())
+                                .filter(|&p| !unbroken(&l.spans, &span_of, p))
                                 .map(|p| (p, true)),
                         );
                     }
@@ -1081,6 +1084,10 @@ fn wrap(
             continue;
         }
         let end = match (over, last) {
+            // Characters kept together that no line fits: they and the text after them are hidden.
+            (Some(over), None) if ends.is_empty() && unbroken(&l.spans, &span_of, over) => {
+                return Ok((out, true));
+            }
             (None, _) => chars.len(),
             (Some(_), Some((b, _))) => b,
             (Some(over), None) => over,
@@ -1119,6 +1126,20 @@ fn wrap(
             break;
         }
     }
+}
+
+/// Whether characters `i - 1` and `i`, each in the span of `spans` that `span_of` says, are both
+/// set in No Break: a line doesn't end between them.
+fn unbroken(spans: &[Span], span_of: &[usize], i: usize) -> bool {
+    let set = |i: usize| spans[span_of[i]].style.no_break;
+    i > 0 && i < span_of.len() && set(i - 1) && set(i)
+}
+
+/// Whether No Break leaves a place in `word` for a hyphen (see [`unbroken`]).
+fn cuttable(spans: &[Span], span_of: &[usize], word: &hyphen::Word) -> bool {
+    let (first, last) = (word.parts.first(), word.parts.last());
+    let whole = first.map_or(0, |p| p.start)..last.map_or(0, |p| p.end);
+    whole.skip(1).any(|i| !unbroken(spans, span_of, i))
 }
 
 /// What sets the lines of a paragraph wrapped in a box: the paragraph (`l`, its characters, and
@@ -1349,7 +1370,8 @@ impl Setter<'_> {
 /// The every-line composer's lines of the paragraph `setter` sets, whose characters `measures`
 /// measure on one line, in at most `most_lines` lines, where `breakable` says a line may end (see
 /// `compose.rs`): where each line ends and whether with a hyphen, and the scale the paragraph is
-/// set at; `None` when a character is wider than a line.
+/// set at; `None` when a character, or characters kept together by No Break, are wider than a
+/// line.
 /// `hyphenation` holds the patterns of each language, and gathers the languages without patterns
 /// of words that a line wraps before or cuts, which might have been hyphenated.
 fn every_line(
@@ -1376,13 +1398,13 @@ fn every_line(
             continue;
         };
         let end = word.parts.last().map_or(i + 1, |p| p.end);
-        if hyphen::hyphenable(chars, &word, settings) {
+        if hyphen::hyphenable(chars, &word, settings) && cuttable(&l.spans, setter.span_of, &word) {
             let language = l.spans[setter.span_of[i]].style.language;
             match dictionaries.get(language) {
                 Some(patterns) => {
                     let last_word = l.last && !chars[end..].iter().any(|&c| hyphen::in_word(c));
                     for p in hyphen::points(chars, &word, settings, patterns) {
-                        if !cluster(p) {
+                        if !cluster(p) || unbroken(&l.spans, setter.span_of, p) {
                             continue;
                         }
                         let span = setter.span_of[p - 1];
@@ -1411,6 +1433,9 @@ fn every_line(
         i = end;
     }
     let breaks: Vec<bool> = (0..chars.len()).map(breakable).collect();
+    let kept: Vec<bool> = (0..chars.len())
+        .map(|i| unbroken(&l.spans, setter.span_of, i))
+        .collect();
     let hanging: Vec<bool> = chars
         .iter()
         .map(|&c| ps.kinsoku.hangs(ps.burasagari, c))
@@ -1425,6 +1450,7 @@ fn every_line(
         pushed: &pushed,
         mojikumi: ps.mojikumi != Mojikumi::None,
         breaks: &breaks,
+        kept: &kept,
         hyphens: &hyphens,
         lengths: setter.lengths,
         indents: (setter.indents(0), setter.indents(1)),

@@ -74,7 +74,8 @@
 //! **Penalties.** A hyphen costs 32.5 pixels, twice that in the paragraph's last word; with a
 //! limit of hyphens in a row, each place a line may end is reached once per number of hyphens
 //! before it. Where no line may end without a hyphen, one may end before the character that
-//! doesn't fit, at a penalty above any line's cost.
+//! doesn't fit, at a penalty above any line's cost, but not between two characters set in No
+//! Break.
 //!
 //! **Lines shown.** A paragraph whose box shows only some of its lines is broken for those lines
 //! alone: the cheapest path through that many lines, or fewer that reach its end. Its last shown
@@ -152,6 +153,9 @@ pub(super) struct Paragraph<'a> {
     pub(super) blank: &'a [bool],
     /// For each character, whether a line may end before it without a hyphen.
     pub(super) breaks: &'a [bool],
+    /// For each character, whether No Break keeps it on the line of the one before it: a line
+    /// is never cut there, even when it can't end elsewhere.
+    pub(super) kept: &'a [bool],
     /// For each character, whether it may hang past the end of the line it ends (see
     /// [`Burasagari`](crate::Burasagari)): it needs no room there, and the line's text is
     /// measured to its start.
@@ -219,7 +223,8 @@ struct Node {
 
 impl Paragraph<'_> {
     /// Its lines, in order; the last ends at the paragraph's end, or where the most lines it may
-    /// have end. `None` when no way of breaking it fits: a character is wider than a line.
+    /// have end. `None` when no way of breaking it fits: a character is wider than a line, or
+    /// characters kept together by No Break are.
     pub(super) fn compose(&self, ps: &ParagraphStyle) -> Option<Composed> {
         if !self.widenable {
             return self.compose_in(None, ps);
@@ -383,8 +388,8 @@ impl Paragraph<'_> {
     }
 
     /// The lines that may start at character `start`, with their demerits, in a room `room` pixels
-    /// long, at `scale` (see [`Paragraph::compose_in`]): none when its first character doesn't
-    /// fit.
+    /// long, at `scale` (see [`Paragraph::compose_in`]): none when its first character, or the
+    /// characters No Break keeps with it, don't fit.
     fn lines_from(
         &self,
         start: usize,
@@ -483,9 +488,9 @@ impl Paragraph<'_> {
             out.extend(line(len, text_end, text_flex, None, false, text_lost));
         }
         // No place to end without a hyphen fits: the line may end before the character that
-        // doesn't fit.
+        // doesn't fit, unless No Break keeps it there.
         if !out.iter().any(|c| !c.hyphenated) {
-            if let Some((i, text, flex)) = over.or(unshrunk) {
+            if let Some((i, text, flex)) = over.or(unshrunk).filter(|o| !self.kept[o.0]) {
                 out.extend(line(i, text, flex, None, true, 0.0));
             }
         }
@@ -627,6 +632,7 @@ mod tests {
             measures: &measures,
             blank: &blank,
             breaks: &breaks,
+            kept: &vec![false; blank.len()],
             hanging: &vec![false; blank.len()],
             pushed: &vec![false; blank.len()],
             mojikumi: false,
@@ -732,6 +738,7 @@ mod tests {
                 measures: &measures,
                 blank: &blank,
                 breaks: &breaks,
+                kept: &vec![false; blank.len()],
                 hanging: &vec![false; blank.len()],
                 pushed: &vec![false; blank.len()],
                 mojikumi: false,

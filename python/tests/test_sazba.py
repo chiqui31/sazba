@@ -237,3 +237,19 @@ def test_layer_pixels_pasted_into_an_empty_canvas_make_the_composite(noto):
     assert bytes(pasted) == document.composite().pixels
     with pytest.raises(IndexError):
         document.layer_pixels(1)
+
+
+def test_no_break_keeps_words_on_one_line(noto):
+    def pixels(no_break):
+        style = sb.CharacterStyle(noto, 20)
+        text = sb.Text("aaaa ", style).then("bbb ccc", style.replace(no_break=no_break))
+        document = sb.Document(sb.Canvas(120, 80))
+        document.add(sb.Layer(text.in_box(100, 80)))
+        return document.composite().pixels
+
+    assert pixels(True) != pixels(False)
+
+
+def test_equal_paths_hash_alike():
+    a, b = (sb.Path.polyline([(zero, 0), (10, 5)]) for zero in (0.0, -0.0))
+    assert a == b and hash(a) == hash(b)

@@ -10,8 +10,8 @@
 //! * **Indents** are measured from the outer edges: the start indent in the first slot of each
 //!   baseline, the end indent in the last.
 //! * **Empty slots.** A slot too narrow for the next word, and for any part of it that may end
-//!   with a hyphen, stays empty when a later slot fits it. A word that fits none of the slots left is
-//!   cut, in the first that one of its characters fits. With the every-line composer, a ragged
+//!   with a hyphen, stays empty when a later slot fits it. A word that fits none of the slots left
+//!   is cut, in the first that one of its characters fits. With the every-line composer, a ragged
 //!   paragraph of one word never runs past its slot, as other lines may (see `compose.rs`).
 //! * **Mixed sizes.** A baseline goes by the characters on it, in all its slots: the largest of
 //!   their leadings and heights of `d`. They depend on where the lines break, and the breaks on

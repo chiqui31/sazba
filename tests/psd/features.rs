@@ -202,3 +202,17 @@ fn digits_and_diacritics_are_written_in_txt2() {
         assert_eq!(txt2.at("88"), &Engine::Bool(false));
     }
 }
+
+#[test]
+fn no_break_is_written_in_both_places() {
+    for no_break in [false, true] {
+        let style = CharacterStyle {
+            no_break,
+            ..CharacterStyle::new(noto(), 20.0)
+        };
+        let w = one("New York", style);
+        let set = &Engine::Bool(no_break);
+        assert_eq!(runs(&w)[0].1.at("NoBreak"), set);
+        assert_eq!(w.model.at("6/0/0/0/0/6").at("52"), set);
+    }
+}

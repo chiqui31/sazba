@@ -182,6 +182,11 @@ pub struct CharacterStyle {
     pub color: [u8; 3],
     /// The language, which picks the font's forms for it.
     pub language: Language,
+    /// No Break: consecutive characters with it are kept on one line, in a box or a shape, and
+    /// their words aren't hyphenated. When no line fits them, with the characters no line may
+    /// part them from, they and all the text after them are hidden, as in Photoshop, and the
+    /// layer raises [`crate::Warning::Overflow`].
+    pub no_break: bool,
     // Type options.
     /// Faux bold: the outlines grown and the advances widened. Photoshop doesn't apply it to a
     /// variable font: such a layer raises [`crate::Warning::FauxStyleInVariableFont`].
@@ -294,6 +299,7 @@ impl CharacterStyle {
             baseline_shift: 0.0,
             color: [0, 0, 0],
             language: Language::EnglishUsa,
+            no_break: false,
             faux_bold: false,
             faux_italic: false,
             caps: Caps::Normal,

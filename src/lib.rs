@@ -126,9 +126,10 @@ pub enum Warning {
         characters: Vec<(usize, char)>,
     },
     /// Type layer `layer`'s frame is too small for its text: the lines that don't fit in its box
-    /// or shape, or the characters past its path's markers and the lines after the first, are
-    /// hidden (Photoshop's overflow). Photoshop shows them again when the frame grows, all but a
-    /// path's lines after the first.
+    /// or shape (or, once a run in No Break fits no line, that run and the text after it), or the
+    /// characters past its path's markers and the lines after the first, are hidden (Photoshop's
+    /// overflow). Photoshop shows them again when the frame grows, all but a path's lines after
+    /// the first.
     Overflow {
         /// The layer's name.
         layer: String,

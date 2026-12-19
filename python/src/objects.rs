@@ -21,12 +21,17 @@ fn hashed(value: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
+/// A number's bits, to hash it by: the same for 0 and -0, which are equal.
+fn bits(v: f32) -> u32 {
+    (v + 0.0).to_bits()
+}
+
 /// A hash of `curves`, by their points' bits.
 fn curves_hash(curves: &[Curve]) -> u64 {
-    let bits: Vec<(u32, u32)> = (curves.iter().flatten())
-        .map(|(x, y)| (x.to_bits(), y.to_bits()))
+    let points: Vec<(u32, u32)> = (curves.iter().flatten())
+        .map(|&(x, y)| (bits(x), bits(y)))
         .collect();
-    hashed(bits)
+    hashed(points)
 }
 
 /// A font file's face: a .ttf or .otf file, a face of a .ttc or .otc collection, or their bytes.
@@ -256,7 +261,7 @@ impl Instance {
 
     fn __hash__(&self) -> u64 {
         let values: Vec<(&str, u32)> = (self.0.values().iter())
-            .map(|(tag, v)| (tag.as_str(), v.to_bits()))
+            .map(|(tag, v)| (tag.as_str(), bits(*v)))
             .collect();
         hashed((font_hash(self.0.font()), values))
     }

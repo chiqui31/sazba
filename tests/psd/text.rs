@@ -754,3 +754,22 @@ fn transforms_that_flatten_the_text_or_blow_it_up_are_refused() {
         assert!(error.contains("transform"), "{error}");
     }
 }
+
+#[test]
+fn a_layer_refused_once_its_text_is_set_leaves_no_warning() {
+    // Its shadow would be drawn over more than 64 megapixels.
+    let mut layer = Layer::text(
+        Text::new("\u{65e5}", CharacterStyle::new(noto(), 20.0)),
+        (9.0, 40.0),
+    );
+    layer.effects = vec![sazba::Effect::DropShadow(sazba::DropShadow {
+        distance: 30_000.0,
+        ..Default::default()
+    })];
+    let mut doc = Document::new(Canvas::new(100, 100)).unwrap();
+    assert!(doc.add_rasterized(layer.clone()).is_err());
+    assert!(doc.names().is_empty() && doc.warnings().is_empty());
+    layer.effects.clear();
+    doc.add_rasterized(layer).unwrap();
+    assert_eq!(doc.warnings().len(), 1);
+}

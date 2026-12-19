@@ -88,8 +88,9 @@ class CharacterStyle(_Replace):
     `"optical"` or a manual amount in 1/1000 em (-1000 to 10,000); `tracking` is in 1/1000 em
     (-1000 to 10,000). The scales are 1 as designed, 0 to 10; `baseline_shift` is -1296 to 1296
     points, up when positive. `stylistic_sets` lists set numbers, 1 for `ss01` to 20 for `ss20`.
-    `tsume` is 0 to 1; `diacritics` moves Arabic marks right and away from the baseline, in
-    1/1000 em, each -1000 to 1000.
+    `no_break` keeps consecutive characters with it on one line; when no line fits them, they and
+    the text after them are hidden, with an `"overflow"` warning. `tsume` is 0 to 1; `diacritics`
+    moves Arabic marks right and away from the baseline, in 1/1000 em, each -1000 to 1000.
     """
 
     font: Union[Font, Instance]
@@ -102,6 +103,7 @@ class CharacterStyle(_Replace):
     baseline_shift: float = 0.0
     color: Color = (0, 0, 0)
     language: str = "english_usa"
+    no_break: bool = False
     faux_bold: bool = False
     faux_italic: bool = False
     caps: str = "normal"
@@ -427,7 +429,12 @@ class Text(_Replace):
         transform."""
         sin, cos = math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
         xx, xy, yx, yy = self.transform
-        turned = (cos * xx - sin * xy, sin * xx + cos * xy, cos * yx - sin * yy, sin * yx + cos * yy)
+        turned = (
+            cos * xx - sin * xy,
+            sin * xx + cos * xy,
+            cos * yx - sin * yy,
+            sin * yx + cos * yy,
+        )
         return self.replace(transform=turned)
 
 

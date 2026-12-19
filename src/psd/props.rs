@@ -191,7 +191,7 @@ pub(super) fn character(
         ),
         txt2("38", E::Int(style.language.number())),
         txt2("39", E::Int(style.japanese_forms.feature().1)),
-        both("NoBreak", "52", E::Bool(false)),
+        both("NoBreak", "52", E::Bool(style.no_break)),
         engine("FillColor", paint([1.0, r, g, b])),
         txt2("53", simple_paint([1.0, r, g, b])),
         engine("StrokeColor", paint([1.0, 0.0, 0.0, 0.0])),

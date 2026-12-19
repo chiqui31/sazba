@@ -212,13 +212,7 @@ impl Document {
         })
         .map_err(error)?;
         for warning in &self.document.warnings()[self.characters.len()..] {
-            let found = match warning {
-                sazba::Warning::AmbiguousReturns { returns: c, .. }
-                | sazba::Warning::MissingGlyphs { characters: c, .. }
-                | sazba::Warning::ZeroWidth { characters: c, .. }
-                | sazba::Warning::ZeroVerticalAdvance { characters: c, .. } => c.clone(),
-                _ => Vec::new(),
-            };
+            let found = warning.characters().to_vec();
             self.characters.push(offsets(&text, found));
         }
         Ok(())

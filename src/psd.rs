@@ -357,6 +357,8 @@ impl Document {
                 layer.position
             )));
         }
+        // Kept only once the layer is.
+        let mut warnings = Vec::new();
         let (mut image, text) = match layer.content {
             Content::Raster(mut image) => {
                 let whole = |v: f64| v.fract() == 0.0 && v.abs() <= f64::from(i32::MAX);
@@ -376,13 +378,13 @@ impl Document {
                 check_image(&name, &set.image)?;
                 let gaps = text.font_gaps();
                 if !gaps.missing.is_empty() {
-                    self.warnings.push(Warning::MissingGlyphs {
+                    warnings.push(Warning::MissingGlyphs {
                         layer: name.clone(),
                         characters: gaps.missing,
                     });
                 }
                 if !gaps.zero_width.is_empty() {
-                    self.warnings.push(Warning::ZeroWidth {
+                    warnings.push(Warning::ZeroWidth {
                         layer: name.clone(),
                         characters: gaps.zero_width,
                     });
@@ -393,30 +395,30 @@ impl Document {
                     let index = self.entries.iter().filter(|e| e.text.is_some()).count();
                     let tysh = tysh::tysh(&text, (x, y), index as i32, &set).map_err(in_layer)?;
                     for &language in &set.unhyphenated {
-                        self.warnings.push(Warning::Unhyphenated {
+                        warnings.push(Warning::Unhyphenated {
                             layer: name.clone(),
                             language,
                         });
                     }
                     if set.overflow {
-                        self.warnings.push(Warning::Overflow {
+                        warnings.push(Warning::Overflow {
                             layer: name.clone(),
                         });
                     }
                     if set.faux_in_variable_font {
-                        self.warnings.push(Warning::FauxStyleInVariableFont {
+                        warnings.push(Warning::FauxStyleInVariableFont {
                             layer: name.clone(),
                         });
                     }
                     if !gaps.zero_height.is_empty() {
-                        self.warnings.push(Warning::ZeroVerticalAdvance {
+                        warnings.push(Warning::ZeroVerticalAdvance {
                             layer: name.clone(),
                             characters: gaps.zero_height,
                         });
                     }
                     let returns = text.ambiguous_returns();
                     if !returns.is_empty() {
-                        self.warnings.push(Warning::AmbiguousReturns {
+                        warnings.push(Warning::AmbiguousReturns {
                             layer: name.clone(),
                             returns,
                         });
@@ -440,6 +442,7 @@ impl Document {
             }
             effects.clear();
         }
+        self.warnings.extend(warnings);
         self.entries.push(Entry {
             name,
             image,
@@ -497,8 +500,8 @@ impl Document {
     }
 
     /// Layer `index`'s pixels as [`Document::composite`] draws them, visible or not: with its
-    /// effects, faded by its opacity, type edges mixed as over other layers. Only the part on
-    /// the canvas is kept, cropped to the pixels that aren't transparent, and the image's
+    /// effects, faded by its opacity, type edges mixed with the text gamma. Only the part on the
+    /// canvas is kept, cropped to the pixels that aren't transparent, and the image's
     /// [`left`](Image::left) and [`top`](Image::top) say where it goes: copied into a
     /// transparent canvas there, it makes the document's composite when the layer is its only
     /// visible one. Empty when nothing is drawn on the canvas. Layers count from the bottom, in

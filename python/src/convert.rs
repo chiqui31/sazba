@@ -105,6 +105,7 @@ pub(crate) fn character_style(o: &Bound<'_, PyAny>) -> PyResult<CharacterStyle> 
     style.baseline_shift = get(o, "baseline_shift")?;
     style.color = color(o, "color")?;
     style.language = named(o, "language")?;
+    style.no_break = get(o, "no_break")?;
     style.faux_bold = get(o, "faux_bold")?;
     style.faux_italic = get(o, "faux_italic")?;
     style.caps = named(o, "caps")?;
