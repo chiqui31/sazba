@@ -13,7 +13,7 @@ use pyo3::prelude::*;
 use pyo3::types::PyList;
 
 use crate::names::Named;
-use crate::objects::{Font, HyphenationPatterns, Image, Instance, Path, Shape};
+use crate::objects::{Font, GroupId, HyphenationPatterns, Image, Instance, Path, Shape};
 
 pyo3::create_exception!(
     sazba,
@@ -82,7 +82,7 @@ impl Document {
         Ok(())
     }
 
-    /// The layers' names, bottom to top.
+    /// The layers' names, in the order they were added, without the groups'.
     #[getter]
     fn names(&self) -> Vec<String> {
         self.document
@@ -129,13 +129,42 @@ impl Document {
         Ok(out)
     }
 
-    /// Adds `layer` on top of the others. Its text is set and drawn here, so that a layer that
-    /// can't be written is refused now, not when the file is.
+    /// Where the lines of `text`, a `Text`, go when a layer added now holds it, as a `Layout`,
+    /// without drawing it or changing the document.
+    fn layout<'py>(&self, text: &Bound<'py, PyAny>) -> PyResult<Bound<'py, PyAny>> {
+        let py = text.py();
+        let text = convert::text(text)?;
+        let document = &self.document;
+        let layout = py.detach(|| document.layout(&text)).map_err(error)?;
+        let module = py.import("sazba")?;
+        let class = module.getattr("LayoutLine")?;
+        let lines = (layout.lines.into_iter())
+            .map(|l| class.call1((l.text, l.hyphenated, l.start, l.end, l.baseline)))
+            .collect::<PyResult<Vec<_>>>()?;
+        module.getattr("Layout")?.call1((lines, layout.overflow))
+    }
+
+    /// Adds `group`, a `Group`, empty, on top of the document or of the group it is in. A layer or
+    /// another group goes in it, on top of what it holds, with the returned `GroupId` as its
+    /// `group`:
+    ///
+    ///     texts = document.add_group(sb.Group("Texts"))
+    ///     document.add(sb.Layer(text, (40, 80), group=texts))
+    ///
+    /// At most ten groups go inside each other.
+    fn add_group(&mut self, group: &Bound<'_, PyAny>) -> PyResult<GroupId> {
+        (self.document.add_group(convert::group(group)?))
+            .map(GroupId)
+            .map_err(error)
+    }
+
+    /// Adds `layer` on top of the others, or of those in its group. Its text is set and drawn here,
+    /// so that a layer that can't be written is refused now, not when the file is.
     fn add(&mut self, py: Python<'_>, layer: &Bound<'_, PyAny>) -> PyResult<()> {
         self.push(py, layer, false)
     }
 
-    /// Adds `layer` on top of the others as plain pixels, as Photoshop's Rasterize Layer Style
+    /// Adds `layer` as `add` does, but as plain pixels, as Photoshop's Rasterize Layer Style
     /// does: type loses its text, and disabled effects are dropped.
     fn add_rasterized(&mut self, py: Python<'_>, layer: &Bound<'_, PyAny>) -> PyResult<()> {
         self.push(py, layer, true)
@@ -149,11 +178,12 @@ impl Document {
             .map_err(error)
     }
 
-    /// Layer `index`'s pixels as `composite` draws them, visible or not: with its effects, faded
-    /// by its opacity. Only the part on the canvas is kept, cropped to the pixels that aren't
-    /// transparent; the image's `left` and `top` say where it goes. Copied there into a
+    /// Layer `index`'s pixels as `composite` draws them, visible or not: with its effects, faded by
+    /// its opacity and its groups'. Only the part on the canvas is kept, cropped to the pixels that
+    /// aren't transparent; the image's `left` and `top` say where it goes. Copied there into a
     /// transparent canvas, it makes the composite when the layer is the only visible one. Layers
-    /// count from the bottom, in the order they were added; a negative index counts from the top.
+    /// count from 0 in the order they were added, as in `names`; a negative index counts from the
+    /// last.
     fn layer_pixels(&self, py: Python<'_>, index: isize) -> PyResult<Image> {
         let count = self.document.names().len();
         let at = if index < 0 {
@@ -228,6 +258,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Shape>()?;
     m.add_class::<HyphenationPatterns>()?;
     m.add_class::<Image>()?;
+    m.add_class::<GroupId>()?;
     m.add_class::<Document>()?;
     m.add("FontError", m.py().get_type::<FontError>())?;
     let languages: Vec<&str> = sazba::Language::NAMES.iter().map(|(n, _)| *n).collect();

@@ -38,6 +38,17 @@ canvas[drawn.top:drawn.top + drawn.height, drawn.left:drawn.left + drawn.width] 
 )
 ```
 
+`document.layout(text)` gives a text's lines without adding a layer: each line's characters, where
+it starts and ends, its baseline, and whether some of the text doesn't fit. A script can use it to
+try sizes and shapes until a text fits.
+
+Layers go in groups, which may hold other groups:
+
+```python
+texts = document.add_group(sb.Group("Texts"))
+document.add(sb.Layer(text, (40, 300), group=texts))
+```
+
 To build it from this repository, install [maturin](https://www.maturin.rs) and run
 `maturin develop --release` in a virtual environment.
 

@@ -453,6 +453,23 @@ impl HyphenationPatterns {
     }
 }
 
+/// A group of a document, as `Document.add_group` returns it: the `group` of the layers and groups
+/// in it.
+#[pyclass(module = "sazba", name = "GroupId", frozen, eq, hash, from_py_object)]
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct GroupId(pub(crate) sazba::GroupId);
+
+#[pymethods]
+impl GroupId {
+    fn __copy__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __deepcopy__(slf: Py<Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
+        slf
+    }
+}
+
 /// An RGBA image: `width` × `height` pixels and, per pixel row by row from the top, red, green,
 /// blue and alpha, 0 to 255 each, not multiplied by the alpha. Fails when `pixels` doesn't hold
 /// 4 values per pixel.

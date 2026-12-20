@@ -4,7 +4,7 @@
 //! so a damaged or implausible file is refused with a cause instead of drawing `.notdef` later.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use skrifa::raw::types::Tag;
 use skrifa::raw::{FileRef, FontRef, ReadError, TableProvider};
@@ -43,6 +43,8 @@ struct Inner {
     kind: OutlineKind,
     axes: Vec<Axis>,
     named_instances: Vec<NamedInstance>,
+    /// The metrics at the default location, once measured.
+    metrics: Arc<OnceLock<Metrics>>,
 }
 
 /// How a font's glyphs are drawn.
@@ -199,6 +201,7 @@ impl Font {
             kind,
             axes,
             named_instances,
+            metrics: Arc::default(),
             data,
         };
         Ok(Font {

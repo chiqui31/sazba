@@ -6,11 +6,11 @@ use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use sazba::{
     CharacterStyle, Contour, ContourPoint, DropShadow, Effect, FirstBaseline, Frame, GlobalLight,
-    Hyphenation, Kerning, Layer, Lock, OuterGlow, ParagraphStyle, Span, Stroke, Text, Warp,
+    Group, Hyphenation, Kerning, Layer, Lock, OuterGlow, ParagraphStyle, Span, Stroke, Text, Warp,
 };
 
 use crate::names::Named;
-use crate::objects::{Font, Image, Instance, Path, Shape};
+use crate::objects::{Font, GroupId, Image, Instance, Path, Shape};
 
 /// Attribute `name` of `object`. Fails, naming the class and the attribute, when it can't be
 /// read as a `T`.
@@ -340,7 +340,20 @@ pub(crate) fn layer(o: &Bound<'_, PyAny>) -> PyResult<Layer> {
     layer.visible = get(o, "visible")?;
     layer.lock = lock(&o.getattr("lock")?)?;
     layer.effects = each(o, "effects", effect)?;
+    layer.group = get::<Option<GroupId>>(o, "group")?.map(|id| id.0);
     Ok(layer)
+}
+
+/// A `Group`.
+pub(crate) fn group(o: &Bound<'_, PyAny>) -> PyResult<Group> {
+    Ok(Group {
+        name: get(o, "name")?,
+        opacity: get(o, "opacity")?,
+        visible: get(o, "visible")?,
+        open: get(o, "open")?,
+        lock: lock(&o.getattr("lock")?)?,
+        group: get::<Option<GroupId>>(o, "group")?.map(|id| id.0),
+    })
 }
 
 /// A `Canvas`.

@@ -773,3 +773,46 @@ fn a_layer_refused_once_its_text_is_set_leaves_no_warning() {
     doc.add_rasterized(layer).unwrap();
     assert_eq!(doc.warnings().len(), 1);
 }
+
+#[test]
+fn a_layout_gives_the_lines_of_a_layer() {
+    let mut doc = Document::new(Canvas::new(400, 400)).unwrap();
+    let style = CharacterStyle::new(noto(), 20.0);
+    let set = |text: Text| doc.layout(&text).unwrap();
+    // From a point, a line runs from it; the spaces it ends on don't count.
+    let layout = set(Text::new("Kiel  \nUlm", style.clone()));
+    assert!(!layout.overflow);
+    let [kiel, ulm] = &layout.lines[..] else {
+        panic!("{layout:?}");
+    };
+    assert_eq!((kiel.text.as_str(), kiel.start), ("Kiel  ", 0.0));
+    let bare = set(Text::new("Kiel", style.clone()));
+    assert!((kiel.end - bare.lines[0].end).abs() < 1e-9);
+    assert!((ulm.baseline - kiel.baseline - 24.0).abs() < 1e-4);
+    // Centered in a box, each line is as far from both sides.
+    let centered = sazba::ParagraphStyle {
+        alignment: sazba::Alignment::Center,
+        ..Default::default()
+    };
+    let text = Text::new("Under the internationalization", style.clone()).paragraph(centered);
+    let layout = set(text.clone().in_box(120.0, 300.0));
+    assert!(layout.lines.iter().any(|l| l.hyphenated));
+    assert!(layout.lines.iter().all(|l| !l.text.ends_with('-')));
+    for l in &layout.lines {
+        assert!((l.start + l.end - 120.0).abs() < 0.02, "{l:?}");
+    }
+    // Columns go left from the box's right edge, each down from its top.
+    let mut columns = Text::new("Kiel\nUlm", style.clone()).in_box(100.0, 200.0);
+    columns.orientation = sazba::Orientation::Vertical;
+    let layout = set(columns);
+    let (a, b) = (&layout.lines[0], &layout.lines[1]);
+    assert!(b.baseline < a.baseline && a.baseline < 100.0 && a.start == 0.0);
+    // Text past the end of its box or its path is hidden, as the layer warns.
+    let path = sazba::Path::polyline(&[(0.0, 0.0), (60.0, 0.0)], false).unwrap();
+    let long = Text::new("Under the bridge", style);
+    for text in [long.clone().in_box(60.0, 30.0), long.on_path(path)] {
+        assert!(doc.layout(&text).unwrap().overflow);
+        doc.add(Layer::text(text, (5.0, 5.0))).unwrap();
+    }
+    assert_eq!(doc.warnings().len(), 2);
+}

@@ -3,11 +3,13 @@
 //! A variable font is used at one location, an *instance*: what is shaped, measured and drawn is
 //! the font with its axes set there. A static font has a single instance, its default.
 
+use std::sync::{Arc, OnceLock};
+
 use skrifa::MetadataProvider;
 use skrifa::instance::{LocationRef, NormalizedCoord, Size};
 use skrifa::raw::types::Tag;
 
-use super::{Font, postscript_name as checked_postscript_name, string};
+use super::{Font, Metrics, postscript_name as checked_postscript_name, string};
 use crate::{Error, Result};
 use skrifa::string::StringId;
 
@@ -23,6 +25,9 @@ pub struct Instance {
     values: Vec<(String, f32)>,
     /// The location, one normalized value per axis; empty for the default location.
     coords: Vec<NormalizedCoord>,
+    /// The metrics at this location, once measured; shared by its clones, and by every instance
+    /// at the font's default location.
+    pub(super) metrics: Arc<OnceLock<Metrics>>,
 }
 
 impl Font {
@@ -80,11 +85,17 @@ impl Font {
                 .normalized_coords(coords.iter().copied())
                 .build()
         };
+        let metrics = if coords.is_empty() {
+            self.inner.metrics.clone()
+        } else {
+            Arc::default()
+        };
         Instance {
             font: self.clone(),
             shaper,
             values,
             coords,
+            metrics,
         }
     }
 }

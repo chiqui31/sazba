@@ -17,7 +17,7 @@ import math
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Optional, Sequence, Tuple, Union
 
-from ._core import LANGUAGES, Font, Image, Instance, Path, Shape
+from ._core import LANGUAGES, Font, GroupId, Image, Instance, Path, Shape
 
 Color = Tuple[int, int, int]
 
@@ -536,13 +536,32 @@ Effect = Union[DropShadow, OuterGlow, Stroke]
 @dataclass(frozen=True)
 class Lock(_Replace):
     """Which of a layer's lock buttons are on in the Layers panel. Type kept as text can't lock
-    its transparent or image pixels."""
+    its transparent or image pixels, and a group can lock only `artboards` and `all`."""
 
     transparent_pixels: bool = False
     image_pixels: bool = False
     position: bool = False
     artboards: bool = False
     all: bool = False
+
+
+@dataclass(frozen=True)
+class Group(_Replace):
+    """A layer group (a folder in the Layers panel): its name, opacity (0 to 1), visibility,
+    whether it is `open`, showing its layers in the panel, and its locks. Its opacity fades its
+    layers together.
+
+    `Document.add_group` adds it, empty, and returns the `GroupId` that a layer, or another
+    group, takes as its `group` to be in it. Without a name, it is named "Group" and its number. A
+    group can lock only `artboards` and `all`, as in Photoshop.
+    """
+
+    name: Optional[str] = None
+    opacity: float = 1.0
+    visible: bool = True
+    open: bool = True
+    lock: Lock = field(default_factory=Lock)
+    group: Optional[GroupId] = None
 
 
 @dataclass(frozen=True)
@@ -572,7 +591,7 @@ class Canvas(_Replace):
 @dataclass(frozen=True)
 class Layer(_Replace):
     """A layer: its content (an `Image` or a `Text`), where it sits, its name, opacity (0 to 1),
-    visibility, locks and effects.
+    visibility, locks, effects and the `group` it is in (see `Document.add_group`).
 
     `position` is in pixels from the canvas's top left corner: an image's top left corner, in
     whole pixels, or text's point, or the top left corner of its box or of its shape's or path's
@@ -587,6 +606,7 @@ class Layer(_Replace):
     visible: bool = True
     lock: Lock = field(default_factory=Lock)
     effects: Tuple[Effect, ...] = ()
+    group: Optional[GroupId] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, (Image, Text)):
@@ -603,6 +623,38 @@ class Layer(_Replace):
     def text(text: Text, position: Tuple[float, float] = (0.0, 0.0), **settings) -> "Layer":
         """A type layer of `text` at `position`."""
         return Layer(text, position, **settings)
+
+
+@dataclass(frozen=True)
+class LayoutLine:
+    """A line of a `Layout`, placed in pixels from the layer's position, before the text's warp and
+    transform; on a path, as from a point, before it is bent.
+
+    `text` holds its characters, with the spaces it ends on, without the return that ends it or
+    the hyphen it was broken with, which `hyphenated` tells. Its text goes from `start` to `end`,
+    left to right or down the column, by its characters' advances, without the spaces it ends on.
+    `baseline` is how far its baseline is below the position or, in vertical type, how far the
+    column's center is right of it.
+    """
+
+    text: str
+    hyphenated: bool
+    start: float
+    end: float
+    baseline: float
+
+
+@dataclass(frozen=True)
+class Layout:
+    """A text's lines as a layer holding it sets them (see `Document.layout`): the `lines` shown,
+    in the order of the text (columns, in vertical type), and whether text is hidden for not
+    fitting in its frame (`overflow`)."""
+
+    lines: Tuple[LayoutLine, ...]
+    overflow: bool
+
+    def __post_init__(self) -> None:
+        _tuple(self, "lines")
 
 
 @dataclass(frozen=True)

@@ -333,6 +333,60 @@ impl Text {
         Ok(text)
     }
 
+    /// Where the text's lines go, its lengths in pixels (see [`Text::in_pixels`]), hyphenated with
+    /// `dictionaries`. Fails when the text can't be shaped.
+    pub(crate) fn layout(&self, dictionaries: &Dictionaries) -> Result<Layout> {
+        let setting = set_lines(
+            &self.spans,
+            &self.paragraphs,
+            self.orientation,
+            &self.frame,
+            dictionaries,
+        )?;
+        let vertical = self.orientation == Orientation::Vertical;
+        let cut = self.along(&setting.lines).is_some_and(|along| {
+            let mut glyphs = setting.lines.iter().flat_map(|l| &l.glyphs);
+            glyphs.any(|g| along.place(g.along).is_none())
+        });
+        let lines = (setting.lines.into_iter())
+            .map(|l| LayoutLine {
+                start: l.left + l.content.0,
+                end: l.left + l.content.1,
+                baseline: if vertical { -l.baseline } else { l.baseline },
+                text: l.text,
+                hyphenated: l.hyphenated,
+            })
+            .collect();
+        Ok(Layout {
+            lines,
+            overflow: setting.overflow || cut,
+        })
+    }
+
+    /// On a path, where its one line, the first of `lines`, goes along it: between the markers,
+    /// as the first paragraph is aligned. `None` in another frame.
+    fn along(&self, lines: &[Line]) -> Option<Along> {
+        let Frame::Path {
+            path,
+            start,
+            end,
+            flip,
+        } = &self.frame
+        else {
+            return None;
+        };
+        let width = lines.first().map_or(0.0, |l| l.width);
+        let anchor = match paragraph_style(&self.paragraphs, 0).alignment.unjustified() {
+            Alignment::Center => 0.5,
+            Alignment::Right => 1.0,
+            _ => 0.0,
+        };
+        let size = self.spans.first().map_or(0.0, |s| f64::from(s.style.size));
+        let markers = (f64::from(*start), end.map(f64::from), *flip);
+        let vertical = self.orientation == Orientation::Vertical;
+        Some(Along::new(path, markers, (width, anchor, size), vertical))
+    }
+
     /// Sets and draws the text, its lengths in pixels (see [`Text::in_pixels`]), from `origin`
     /// on the canvas (see [`Frame`]), hyphenated with `dictionaries`, fitted to the pixels as its
     /// anti-aliasing says. Fails when the text can't be shaped or drawn.
@@ -350,27 +404,7 @@ impl Text {
         let warp = self.warp.filter(|warp| !warp.is_flat());
         let transformed = self.transform != Text::IDENTITY;
         let (ox, oy) = origin;
-        // On a path, where its one line goes along it: between the markers, as the first
-        // paragraph is aligned.
-        let along = match &self.frame {
-            Frame::Path {
-                path,
-                start,
-                end,
-                flip,
-            } => {
-                let width = lines.first().map_or(0.0, |l| l.width);
-                let anchor = match paragraph_style(&self.paragraphs, 0).alignment.unjustified() {
-                    Alignment::Center => 0.5,
-                    Alignment::Right => 1.0,
-                    _ => 0.0,
-                };
-                let size = self.spans.first().map_or(0.0, |s| f64::from(s.style.size));
-                let markers = (f64::from(*start), end.map(f64::from), *flip);
-                Some(Along::new(path, markers, (width, anchor, size), vertical))
-            }
-            _ => None,
-        };
+        let along = self.along(&lines);
 
         // The outlines on the canvas (pixels, y down), by span and contrast, each glyph's origin
         // on the setting's grid, unless a warp then bends them off it or a path moves them along
@@ -561,6 +595,39 @@ impl Text {
             faux_in_variable_font: self.spans.iter().any(|s| s.style.faux_in_variable_font()),
         })
     }
+}
+
+/// A text's lines as a layer holding it sets them (see [`Document::layout`]).
+///
+/// [`Document::layout`]: crate::Document::layout
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct Layout {
+    /// The lines shown, in the order of the text; in vertical type, the columns.
+    pub lines: Vec<LayoutLine>,
+    /// Whether text is hidden for not fitting in its frame (see
+    /// [`Warning::Overflow`](crate::Warning::Overflow)).
+    pub overflow: bool,
+}
+
+/// A line of a [`Layout`], placed in pixels from the layer's position, before the text's warp and
+/// transform. On a path, it is placed as from a point, before it is bent.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct LayoutLine {
+    /// Its characters, with the spaces it ends on, without the return that ends it or the hyphen
+    /// it was broken with.
+    pub text: String,
+    /// Whether it was broken inside a word, with a hyphen.
+    pub hyphenated: bool,
+    /// Where its text starts and ends, by its characters' advances, without the spaces it ends
+    /// on: from left to right, or down the column.
+    pub start: f64,
+    /// See [`LayoutLine::start`].
+    pub end: f64,
+    /// How far its baseline is below the layer's position; in vertical type, how far the column's
+    /// center is right of it.
+    pub baseline: f64,
 }
 
 /// What the fonts lack for a text's characters (see [`Text::font_gaps`]).

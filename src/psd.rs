@@ -1,13 +1,13 @@
 //! A layered RGB document written as an 8-bit PSD, the format of Adobe's *Photoshop File Formats
-//! Specification*: raster and type layers, and the merged image of them all.
+//! Specification*: raster and type layers, in groups or not, and the merged image of them all.
 //!
 //! A PSD file is, in order:
 //! * **the header**: the signature `8BPS`, version 1, channels, canvas size, 8 bits, RGB;
 //! * **color mode data**: none for RGB;
 //! * **image resources**: the resolution, the global light and the version info;
 //! * **layer and mask information**: a record per layer, bottom to top (its box, channels,
-//!   opacity, flags, name, and its type and effects when it has them), then each layer's
-//!   channels: transparency, red, green and blue;
+//!   opacity, flags, name, and its type and effects when it has them), two for a group (see
+//!   `group.rs`), then each layer's channels: transparency, red, green and blue;
 //! * **the merged image**: the layers composited on white, which Photoshop shows as the file
 //!   opens and other readers (previews, file browsers) show instead of the layers. A minified file
 //!   holds a white placeholder instead, marked as not real, and Photoshop composites the layers
@@ -18,6 +18,7 @@
 mod descriptor;
 mod engine_data;
 mod fonts;
+mod group;
 mod lfx2;
 mod props;
 mod runs;
@@ -27,11 +28,15 @@ mod write;
 
 use crate::effects::{self, Effect, GlobalLight, linear_to_srgb, srgb_to_linear};
 use crate::layout::Dictionaries;
-use crate::text::Text;
+use crate::text::{Layout, Text};
 use crate::units::{Unit, Units};
 use crate::{Error, HyphenationPatterns, Image, Language, Result, Warning};
+use group::{GroupEntry, Node};
+use std::sync::atomic::{AtomicU64, Ordering};
 use txt2::txt2;
 use write::{Out, rle};
+
+pub use group::{Group, GroupId};
 
 /// The largest width or height of a canvas or a layer: PSD's limit (beyond it, Photoshop writes
 /// the PSB format).
@@ -47,7 +52,8 @@ const MAX_NAME_UNITS: usize = 255;
 /// The longest legacy layer name (the ASCII one before `luni`), in characters: Photoshop's.
 const MAX_ASCII_NAME_CHARS: usize = 31;
 
-/// The most layers a document holds: a PSD stores their count in 16 bits.
+/// The most layers a document holds, a group counting for two: a PSD stores the count of their
+/// records in 16 bits.
 const MAX_LAYERS: usize = i16::MAX as usize;
 
 /// The default resolution, in pixels per inch: Photoshop's for screen documents.
@@ -78,8 +84,8 @@ pub struct Layer {
     /// [`Frame`](crate::Frame)).
     pub position: (f32, f32),
     /// The name in the Layers panel. Without one, a type layer is named by its text as Photoshop
-    /// names one, with a space for each return, and a raster layer "Layer" and its number from
-    /// the bottom, from 1.
+    /// names one, with a space for each return, and a raster layer "Layer" and its number in
+    /// the order the layers are added, from 1.
     pub name: Option<String>,
     /// From 0, transparent, to 1, as opaque as the pixels are.
     pub opacity: f32,
@@ -91,6 +97,8 @@ pub struct Layer {
     /// The layer's effects (its Layer Style), drawn from its alpha in the merged image and written
     /// for Photoshop to draw (see [`Effect`]).
     pub effects: Vec<Effect>,
+    /// The group the layer is in (see [`Document::add_group`]); `None` outside of any.
+    pub group: Option<GroupId>,
 }
 
 impl Layer {
@@ -115,6 +123,7 @@ impl Layer {
             visible: true,
             lock: Lock::default(),
             effects: Vec::new(),
+            group: None,
         }
     }
 }
@@ -155,7 +164,7 @@ impl Lock {
 }
 
 /// A layer as written: its name, its pixels on the canvas, its text when it keeps it, and its
-/// opacity, visibility, locks and effects.
+/// opacity, visibility, locks, effects and group.
 #[derive(Clone, Debug)]
 struct Entry {
     name: String,
@@ -165,6 +174,8 @@ struct Entry {
     visible: bool,
     lock: Lock,
     effects: Vec<Effect>,
+    /// The index of the group it is in.
+    group: Option<usize>,
 }
 
 /// A type layer's text and its `TySh` block.
@@ -219,11 +230,17 @@ impl Canvas {
 }
 
 /// A document: a canvas and layers, stacked in the order they are added, the first at the
-/// bottom.
+/// bottom, each in its group.
 #[derive(Clone, Debug)]
 pub struct Document {
+    /// A number of its own in the program, which its groups carry (see [`GroupId`]).
+    number: u64,
     canvas: Canvas,
+    /// The layers and the groups, each in the order they were added.
     entries: Vec<Entry>,
+    groups: Vec<GroupEntry>,
+    /// The layers and groups outside of any group, bottom to top.
+    stack: Vec<Node>,
     warnings: Vec<Warning>,
     dictionaries: Dictionaries,
 }
@@ -254,9 +271,13 @@ impl Document {
             )));
         }
         canvas.global_light.check()?;
+        static COUNT: AtomicU64 = AtomicU64::new(0);
         Ok(Document {
+            number: COUNT.fetch_add(1, Ordering::Relaxed),
             canvas,
             entries: Vec::new(),
+            groups: Vec::new(),
+            stack: Vec::new(),
             warnings: Vec::new(),
             dictionaries: Dictionaries::default(),
         })
@@ -274,7 +295,7 @@ impl Document {
         &self.canvas
     }
 
-    /// The layers' names, bottom to top.
+    /// The layers' names, in the order they were added, without the groups'.
     pub fn names(&self) -> Vec<&str> {
         self.entries.iter().map(|e| e.name.as_str()).collect()
     }
@@ -285,22 +306,132 @@ impl Document {
         &self.warnings
     }
 
-    /// Adds `layer` on top of the others. Text is converted to pixels from the canvas's type
-    /// unit, set and drawn here, so that a layer that can't be written is refused now, not when
-    /// the file is.
+    /// Where the lines of `text` go when a layer added now holds it, without drawing it or changing
+    /// the document: in pixels from the layer's position, its lengths converted from the canvas's
+    /// type unit and its words hyphenated as in that layer.
+    ///
+    /// Fails when the text can't be set: see [`Text`].
+    pub fn layout(&self, text: &Text) -> Result<Layout> {
+        text.in_pixels(self.canvas.units())?
+            .layout(&self.dictionaries)
+    }
+
+    /// Adds `group`, empty, on top of the document or of the group it is in. A layer or another
+    /// group goes in it, on top of what it holds, with the returned [`GroupId`] as its `group`:
+    ///
+    /// ```
+    /// # fn main() -> sazba::Result<()> {
+    /// use sazba::{Canvas, Document, Group, Image, Layer};
+    ///
+    /// let mut document = Document::new(Canvas::new(100, 100))?;
+    /// let dots = document.add_group(Group::new("Dots"))?;
+    /// document.add(Layer {
+    ///     group: Some(dots),
+    ///     ..Layer::image(Image::new(1, 1, vec![0, 0, 0, 255])?, (50.0, 50.0))
+    /// })?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// Fails when the group's opacity isn't from 0 to 1, it has a lock other than
+    /// [`Lock::artboards`] and [`Lock::all`], its name is over 255 UTF-16 units (an
+    /// emoji counts 2), the group it is in is another document's or already inside nine others, or
+    /// the document is full: 32,767 layers, a group counting for two.
+    pub fn add_group(&mut self, group: Group) -> Result<GroupId> {
+        let index = self.groups.len();
+        let name = (group.name).unwrap_or_else(|| format!("Group {}", index + 1));
+        let label = format!("group {name:?}");
+        let parent = self.check(&label, &name, group.opacity, group.group, 2)?;
+        let lock = group.lock;
+        if lock.transparent_pixels || lock.image_pixels || lock.position {
+            return Err(Error::Invalid(format!(
+                "{label}: a group can't lock its pixels or its position, as in Photoshop: \
+                 lock all, or lock its layers"
+            )));
+        }
+        let above = parent.and_then(|p| self.groups.get(p));
+        let depth = above.map_or(1, |p| p.depth + 1);
+        if depth > group::MAX_DEPTH {
+            return Err(Error::Invalid(format!(
+                "{label}: at most {} groups go inside each other",
+                group::MAX_DEPTH
+            )));
+        }
+        self.stack_in(parent).push(Node::Group(index));
+        self.groups.push(GroupEntry {
+            name,
+            opacity: group.opacity,
+            visible: group.visible,
+            open: group.open,
+            lock: group.lock,
+            parent,
+            depth,
+            stack: Vec::new(),
+        });
+        Ok(GroupId {
+            document: self.number,
+            index,
+        })
+    }
+
+    /// Checks what a layer and a group have in common, `label` naming it: its `name`, its
+    /// `opacity`, the `group` it is in, whose index it returns, and that the document has room for
+    /// its `records`.
+    fn check(
+        &self,
+        label: &str,
+        name: &str,
+        opacity: f32,
+        group: Option<GroupId>,
+        records: usize,
+    ) -> Result<Option<usize>> {
+        if !(0.0..=1.0).contains(&opacity) {
+            return Err(Error::Invalid(format!(
+                "{label}: the opacity must be from 0 to 1, not {opacity}"
+            )));
+        }
+        if name.encode_utf16().count() > MAX_NAME_UNITS {
+            return Err(Error::Invalid(format!(
+                "{label}: the name is over {MAX_NAME_UNITS} UTF-16 units (an emoji counts 2)"
+            )));
+        }
+        if self.entries.len() + 2 * self.groups.len() + records > MAX_LAYERS {
+            return Err(Error::Invalid(format!(
+                "a document holds at most {MAX_LAYERS} layers, a group counting for two"
+            )));
+        }
+        match group {
+            Some(id) if id.document != self.number || id.index >= self.groups.len() => Err(
+                Error::Invalid(format!("{label}: its group isn't one of this document")),
+            ),
+            group => Ok(group.map(|id| id.index)),
+        }
+    }
+
+    /// What `group` holds, or the document outside of any group.
+    fn stack_in(&mut self, group: Option<usize>) -> &mut Vec<Node> {
+        match group.and_then(|g| self.groups.get_mut(g)) {
+            Some(group) => &mut group.stack,
+            None => &mut self.stack,
+        }
+    }
+
+    /// Adds `layer` on top of the others, or of those in its group. Text is converted to pixels
+    /// from the canvas's type unit, set and drawn here, so that a layer that can't be written is
+    /// refused now, not when the file is.
     ///
     /// Fails when the layer's opacity isn't from 0 to 1, it is type that locks its transparent or
-    /// image pixels (see [`Lock`]), its name is over 255 UTF-16 units (an
-    /// emoji counts 2), the document already holds 32,767 layers, an effect is out of
-    /// Photoshop's ranges (see [`Effect`]), the position isn't finite (or whole, for an image),
-    /// or the content can't be written: an image over 30,000 pixels a side or reaching past
-    /// ±2³¹, or text that [`Text`] refuses.
+    /// image pixels (see [`Lock`]), its name is over 255 UTF-16 units (an emoji counts 2), its
+    /// group is another document's, the document already holds 32,767 layers (a group counting for
+    /// two), an effect is out of Photoshop's ranges (see [`Effect`]), the position isn't finite (or
+    /// whole, for an image), or the content can't be written: an image over 30,000 pixels a side or
+    /// reaching past ±2³¹, or text that [`Text`] refuses.
     pub fn add(&mut self, layer: Layer) -> Result<()> {
         self.push(layer, false)
     }
 
-    /// Adds `layer` on top of the others as plain pixels, as Photoshop's Rasterize Layer Style
-    /// does: type loses its text, and disabled effects are dropped. Enabled ones are drawn in
+    /// Adds `layer` as [`Document::add`] does, but as plain pixels, as Photoshop's Rasterize Layer
+    /// Style does: type loses its text, and disabled effects are dropped. Enabled ones are drawn in
     /// with the canvas's global light, faded by the layer's opacity, which becomes 100 %; without
     /// them, the opacity is kept. Type edges then blend over the layers below as any pixels do,
     /// without the text gamma. Type raises only the warnings about what its fonts lack
@@ -326,27 +457,13 @@ impl Document {
             Error::Invalid(m) => Error::Invalid(format!("layer {name:?}: {m}")),
             e => e,
         };
-        if !(0.0..=1.0).contains(&layer.opacity) {
-            return Err(Error::Invalid(format!(
-                "layer {name:?}: the opacity must be from 0 to 1, not {}",
-                layer.opacity
-            )));
-        }
+        let label = format!("layer {name:?}");
+        let group = self.check(&label, &name, layer.opacity, layer.group, 1)?;
         let pixels = layer.lock.transparent_pixels || layer.lock.image_pixels;
         if pixels && !rasterize && matches!(layer.content, Content::Text(_)) {
             return Err(Error::Invalid(format!(
                 "layer {name:?}: type can't lock its transparent or image pixels, as in \
                  Photoshop: add it rasterized"
-            )));
-        }
-        if name.encode_utf16().count() > MAX_NAME_UNITS {
-            return Err(Error::Invalid(format!(
-                "layer {name:?}: the name is over {MAX_NAME_UNITS} UTF-16 units (an emoji counts 2)"
-            )));
-        }
-        if self.entries.len() >= MAX_LAYERS {
-            return Err(Error::Invalid(format!(
-                "a document holds at most {MAX_LAYERS} layers"
             )));
         }
         effects::check(&layer.effects).map_err(in_layer)?;
@@ -443,6 +560,8 @@ impl Document {
             effects.clear();
         }
         self.warnings.extend(warnings);
+        let index = self.entries.len();
+        self.stack_in(group).push(Node::Layer(index));
         self.entries.push(Entry {
             name,
             image,
@@ -451,21 +570,19 @@ impl Document {
             visible: layer.visible,
             lock: layer.lock,
             effects,
+            group,
         });
         Ok(())
     }
 
-    /// The visible layers composited bottom to top on the transparent canvas, each over those
-    /// below it as its opacity and alpha say ("normal" blending), with its effects: the merged
-    /// image before it is put on white. Fails when a layer's effects would be computed over more
-    /// than 64 megapixels.
+    /// The visible layers composited bottom to top on the transparent canvas, each over those below
+    /// it as its opacity and alpha say ("normal" blending), with its effects, and each group faded
+    /// by its opacity: the merged image before it is put on white. Fails when a layer's effects
+    /// would be computed over more than 64 megapixels.
     pub fn composite(&self) -> Result<Image> {
         let (width, height) = (self.canvas.width, self.canvas.height);
         let len = width as usize * height as usize * 4;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(len)
-            .map_err(|_| Error::Invalid(format!("not enough memory for a {len}-byte image")))?;
+        let mut pixels = reserved(len)?;
         pixels.resize(len, 0);
         let mut merged = Image {
             left: 0,
@@ -474,10 +591,26 @@ impl Document {
             height,
             pixels,
         };
-        for entry in &self.entries {
-            if !entry.visible || entry.opacity <= 0.0 {
+        self.composite_stack(&self.stack, &mut merged)?;
+        Ok(merged)
+    }
+
+    /// Composites the visible layers and groups of `stack` over `merged`, bottom to top.
+    fn composite_stack(&self, stack: &[Node], merged: &mut Image) -> Result<()> {
+        for &node in stack {
+            let entry = match node {
+                Node::Layer(i) => self.entries.get(i),
+                Node::Group(g) => {
+                    let shown = |g: &&GroupEntry| g.visible && g.opacity > 0.0;
+                    if let Some(group) = self.groups.get(g).filter(shown) {
+                        self.composite_group(group, merged)?;
+                    }
+                    continue;
+                }
+            };
+            let Some(entry) = entry.filter(|e| e.visible && e.opacity > 0.0) else {
                 continue;
-            }
+            };
             let gamma = if entry.text.is_some() {
                 TEXT_GAMMA
             } else {
@@ -490,22 +623,35 @@ impl Document {
                     &self.canvas.global_light,
                     entry.opacity,
                     gamma,
-                    &mut merged,
+                    merged,
                 )?;
             } else {
                 self.draw(&mut merged.pixels, &entry.image, entry.opacity, gamma);
             }
         }
-        Ok(merged)
+        Ok(())
+    }
+
+    /// Composites the layers of `group` over `merged`, faded together by its opacity.
+    fn composite_group(&self, group: &GroupEntry, merged: &mut Image) -> Result<()> {
+        if group.opacity >= 1.0 || group.stack.is_empty() {
+            return self.composite_stack(&group.stack, merged);
+        }
+        let mut pixels = reserved(merged.pixels.len())?;
+        pixels.extend_from_slice(&merged.pixels);
+        let below = Image { pixels, ..*merged };
+        self.composite_stack(&group.stack, merged)?;
+        group::fade(&below, merged, group.opacity);
+        Ok(())
     }
 
     /// Layer `index`'s pixels as [`Document::composite`] draws them, visible or not: with its
-    /// effects, faded by its opacity, type edges mixed with the text gamma. Only the part on the
-    /// canvas is kept, cropped to the pixels that aren't transparent, and the image's
-    /// [`left`](Image::left) and [`top`](Image::top) say where it goes: copied into a
+    /// effects, faded by its opacity and its groups', type edges mixed with the text gamma. Only
+    /// the part on the canvas is kept, cropped to the pixels that aren't transparent, and the
+    /// image's [`left`](Image::left) and [`top`](Image::top) say where it goes: copied into a
     /// transparent canvas there, it makes the document's composite when the layer is its only
-    /// visible one. Empty when nothing is drawn on the canvas. Layers count from the bottom, in
-    /// the order they were added.
+    /// visible one. Empty when nothing is drawn on the canvas. Layers count from 0 in the order
+    /// they were added, as in [`Document::names`].
     ///
     /// Fails when there is no layer `index`, or when its effects would be drawn over more than
     /// 64 megapixels.
@@ -525,7 +671,7 @@ impl Document {
             1.0
         };
         // Drawn over nothing, each pixel as the composite draws it over a transparent canvas.
-        let drawn = if entry.effects.iter().any(Effect::enabled) {
+        let mut drawn = if entry.effects.iter().any(Effect::enabled) {
             let light = &self.canvas.global_light;
             effects::render::bake(&entry.image, &entry.effects, light, entry.opacity, gamma)?
         } else {
@@ -542,6 +688,15 @@ impl Document {
             }
             drawn
         };
+        let mut parent = entry.group;
+        while let Some(group) = parent.and_then(|g| self.groups.get(g)) {
+            if group.opacity < 1.0 {
+                for p in drawn.pixels.chunks_exact_mut(4) {
+                    p[3] = (f32::from(p[3]) * group.opacity).round() as u8;
+                }
+            }
+            parent = group.parent;
+        }
         // The part on the canvas.
         let (cw, ch) = (i64::from(self.canvas.width), i64::from(self.canvas.height));
         let (left, top) = (i64::from(drawn.left), i64::from(drawn.top));
@@ -693,13 +848,50 @@ impl Document {
         Ok(out.into_inner())
     }
 
-    /// The layer info: the layer count, each layer's record, then each layer's channels.
+    /// The records of `stack`, bottom to top: a group's are the marker under its layers, theirs,
+    /// then its own.
+    fn records(&self, stack: &[Node], out: &mut Vec<Record>) {
+        for &node in stack {
+            match node {
+                Node::Layer(i) => out.push(Record::Layer(i)),
+                Node::Group(g) => {
+                    out.push(Record::GroupEnd);
+                    if let Some(group) = self.groups.get(g) {
+                        self.records(&group.stack, out);
+                    }
+                    out.push(Record::Group(g));
+                }
+            }
+        }
+    }
+
+    /// The layer info: the record count, the records, then each one's channels.
     fn layer_info(&self, out: &mut Out) -> Result<()> {
+        let mut records = Vec::new();
+        self.records(&self.stack, &mut records);
         let info = out.begin_len();
-        out.i16(self.entries.len() as i16);
+        out.i16(records.len() as i16);
+        let nothing = Image::default();
         let mut channels = Vec::new();
-        for (i, layer) in self.entries.iter().enumerate() {
-            let image = &layer.image;
+        for (i, record) in records.iter().enumerate() {
+            // Its settings, its layer, and its kind of section for a group: open, closed, or the
+            // marker under its layers.
+            let (name, opacity, visible, lock, layer, section) = match *record {
+                Record::Layer(i) => match self.entries.get(i) {
+                    Some(l) => (l.name.as_str(), l.opacity, l.visible, l.lock, Some(l), None),
+                    None => continue,
+                },
+                Record::Group(g) => match self.groups.get(g) {
+                    Some(g) => {
+                        let section = if g.open { 1 } else { 2 };
+                        let name = g.name.as_str();
+                        (name, g.opacity, g.visible, g.lock, None, Some(section))
+                    }
+                    None => continue,
+                },
+                Record::GroupEnd => (group::END_NAME, 1.0, true, Lock::default(), None, Some(3)),
+            };
+            let image = layer.map_or(&nothing, |l| &l.image);
             // Transparency (-1), red (0), green (1) and blue (2); an empty image has none.
             let data = if image.pixels.is_empty() {
                 vec![None; 4]
@@ -722,14 +914,18 @@ impl Document {
                 out.i16(*id);
                 let len = plane.as_ref().map_or(0, |(c, r)| c.len() + r.len());
                 let len = u32::try_from(len + 2).map_err(|_| {
-                    Error::Invalid(format!("layer {:?} is too large for a PSD", layer.name))
+                    Error::Invalid(format!("layer {name:?} is too large for a PSD"))
                 })?;
                 out.u32(len);
             }
+            // Normal, a group's too: its own mode is in its `lsct` block.
             out.bytes(b"8BIMnorm");
-            out.u8((layer.opacity * 255.0).round() as u8);
+            out.u8((opacity * 255.0).round() as u8);
             out.u8(0); // not clipped
-            out.u8(if layer.visible { 0 } else { 0x02 });
+            // Hidden, or, for a group and its marker, without pixels (a bit, and the one that says
+            // it means something).
+            let hidden = if visible { 0 } else { 0x02 };
+            out.u8(hidden | if section.is_some() { 0x18 } else { 0 });
             out.u8(0);
             let extra = out.begin_len();
             out.u32(0); // no layer mask
@@ -740,8 +936,7 @@ impl Document {
             }
             // The name's start in a Pascal string of ASCII, padded to 4 bytes, as Photoshop writes
             // it; the full name in `luni`.
-            let ascii: Vec<u8> = layer
-                .name
+            let ascii: Vec<u8> = name
                 .chars()
                 .map(|c| {
                     if c.is_ascii_graphic() || c == ' ' {
@@ -756,15 +951,23 @@ impl Document {
             out.u8(ascii.len() as u8);
             out.bytes(&ascii);
             out.pad_from(start, 4);
-            block(out, b"luni", &unicode_name(&layer.name));
+            block(out, b"luni", &unicode_name(name));
             block(out, b"lyid", &(i as u32 + 1).to_be_bytes());
-            if layer.lock != Lock::default() {
-                block(out, b"lspf", &layer.lock.flags().to_be_bytes());
+            if lock != Lock::default() {
+                block(out, b"lspf", &lock.flags().to_be_bytes());
             }
-            if let Some(typed) = &layer.text {
+            if let Some(section) = section {
+                let mut data = Out::default();
+                data.u32(section);
+                if section != 3 {
+                    data.bytes(b"8BIMpass");
+                }
+                block(out, b"lsct", &data.into_inner());
+            }
+            if let Some(typed) = layer.and_then(|l| l.text.as_ref()) {
                 block(out, b"TySh", &typed.tysh);
             }
-            if let Some(fx) = lfx2::lfx2(&layer.effects) {
+            if let Some(fx) = layer.and_then(|l| lfx2::lfx2(&l.effects)) {
                 block(out, b"lfx2", &fx);
             }
             out.end_len(extra)?;
@@ -783,6 +986,21 @@ impl Document {
         out.pad_from(info, 4);
         out.end_len(info)
     }
+}
+
+/// A record of the layer info: a layer's, a group's, or the marker under a group's layers.
+enum Record {
+    Layer(usize),
+    Group(usize),
+    GroupEnd,
+}
+
+/// An empty buffer with room for an image of `len` bytes; fails when there isn't enough memory.
+fn reserved(len: usize) -> Result<Vec<u8>> {
+    let mut pixels = Vec::new();
+    (pixels.try_reserve_exact(len))
+        .map_err(|_| Error::Invalid(format!("not enough memory for a {len}-byte image")))?;
+    Ok(pixels)
 }
 
 /// `src` over `dst`, straight RGBA, `src`'s alpha scaled by `opacity`. With a `gamma` other than

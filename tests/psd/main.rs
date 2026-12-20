@@ -6,6 +6,7 @@
 
 mod effects;
 mod features;
+mod groups;
 mod kerning;
 mod paragraphs;
 mod raster;

@@ -168,6 +168,13 @@ pub(crate) struct Line {
     /// The top of its highest em box above the baseline (negative), its characters' baseline
     /// shift left out (see [`vertical::em_top`]).
     pub(crate) em_top: f64,
+    /// Its characters, without the return that ends it or the hyphen it was broken with, and
+    /// whether it was.
+    pub(crate) text: String,
+    pub(crate) hyphenated: bool,
+    /// Where its text starts and ends along it, from its start, without the breaking spaces it
+    /// ends on (see [`content`]).
+    pub(crate) content: (f64, f64),
 }
 
 /// The style of paragraph `i`: its own in `styles`, else the last one there, else the default.
@@ -412,6 +419,11 @@ pub(crate) fn set_lines(
                         {
                             let room = path.room(f64::from(*start), end.map(f64::from));
                             path::squeeze(&mut line, &measures, room);
+                        }
+                        line.text = l.spans.iter().map(|s| s.text.as_str()).collect();
+                        if line.text.ends_with(breaks::breaking_space) {
+                            let chars: Vec<char> = line.text.chars().collect();
+                            line.content = content(&measures, &chars, false, 1.0);
                         }
                         let piece = Wrapped {
                             content: (0.0, line.width),
@@ -1357,6 +1369,8 @@ impl Setter<'_> {
                 .sum();
             line.width = extent.1 + trailing;
         }
+        line.text = self.chars[start..end].iter().collect();
+        (line.hyphenated, line.content) = (hyphenated, extent);
         Ok(Some(Wrapped {
             line,
             spans,
@@ -1968,6 +1982,9 @@ fn set_line(
         gaps: gaps.len(),
         leading: 0.0,
         em_top: 0.0,
+        text: String::new(),
+        hyphenated: false,
+        content: (0.0, width),
     };
     Ok((line, measures))
 }

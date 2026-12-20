@@ -125,12 +125,12 @@ impl Font {
 }
 
 impl Instance {
-    /// The metrics of the font at this location.
+    /// The metrics of the font at this location, measured the first time they are asked for.
     pub fn metrics(&self) -> Metrics {
-        match self.font().face() {
+        *self.metrics.get_or_init(|| match self.font().face() {
             Ok(face) => measure(&face, self.coords(), self.font().kind()),
             Err(_) => FALLBACK,
-        }
+        })
     }
 }
 

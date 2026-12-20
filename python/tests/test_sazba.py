@@ -253,3 +253,45 @@ def test_no_break_keeps_words_on_one_line(noto):
 def test_equal_paths_hash_alike():
     a, b = (sb.Path.polyline([(zero, 0), (10, 5)]) for zero in (0.0, -0.0))
     assert a == b and hash(a) == hash(b)
+
+
+def test_layout_gives_the_lines_a_layer_sets(noto):
+    document = sb.Document(sb.Canvas(400, 200))
+    style = sb.CharacterStyle(noto, 20)
+    text = sb.Text("Under the bridge\nInternationalization", style)
+    layout = document.layout(text.in_box(130, 200))
+    assert not layout.overflow and document.names == []
+    assert [line.text for line in layout.lines][:2] == ["Under the ", "bridge"]
+    assert any(line.hyphenated for line in layout.lines)
+    assert "".join(line.text for line in layout.lines) == text.text.replace("\n", "")
+    assert all(0 <= line.start < line.end <= 130 * 1.02 for line in layout.lines)
+    steps = [b.baseline - a.baseline for a, b in zip(layout.lines, layout.lines[1:])]
+    assert steps == pytest.approx([24] * len(steps))
+    assert document.layout(text.in_box(130, 30)).overflow
+
+
+def test_layers_go_in_groups(noto, tmp_path):
+    psd_tools = pytest.importorskip("psd_tools")
+    document = sb.Document(sb.Canvas(200, 100))
+    document.add(sb.Layer(white(200, 100), name="Page"))
+    texts = document.add_group(sb.Group("Texts", opacity=0.5))
+    notes = document.add_group(sb.Group(open=False, visible=False, group=texts))
+    assert notes != texts and len({texts, notes, texts}) == 2
+    style = sb.CharacterStyle(noto, 40)
+    document.add(sb.Layer(sb.Text("Kiel", style), (20, 60), group=texts))
+    document.add(sb.Layer(sb.Text("note", style), (20, 60), group=notes))
+    assert document.names == ["Page", "Kiel", "note"]
+    # The group's opacity fades its layer.
+    assert max(document.layer_pixels(1).pixels[3::4]) == 128
+    path = tmp_path / "groups.psd"
+    document.save(path)
+    page, group = psd_tools.PSDImage.open(path)
+    assert (page.name, group.name, group.opacity) == ("Page", "Texts", 128)
+    inner, kiel = group
+    assert (inner.name, inner.visible, kiel.name) == ("Group 2", False, "Kiel")
+    assert [layer.name for layer in inner] == ["note"]
+    other = sb.Document(sb.Canvas(10, 10))
+    with pytest.raises(ValueError, match="isn't one of this document"):
+        other.add(sb.Layer(white(1, 1), group=texts))
+    with pytest.raises(TypeError, match="Layer.group"):
+        document.add(sb.Layer(white(1, 1), group="Texts"))

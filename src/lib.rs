@@ -23,9 +23,9 @@ pub use layout::{
     KashidaWidth, Kerning, Kinsoku, KinsokuOrder, Language, LeadingType, Mojikumi, Orientation,
     ParagraphStyle, Path, Position, Shape, Span, ambiguous_return, hard_return, soft_return,
 };
-pub use psd::{Canvas, Content, Document, Layer, Lock};
+pub use psd::{Canvas, Content, Document, Group, GroupId, Layer, Lock};
 pub use render::{AntiAlias, Image};
-pub use text::Text;
+pub use text::{Layout, LayoutLine, Text};
 pub use units::Unit;
 pub use warp::{Warp, WarpStyle};
 
