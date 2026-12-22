@@ -6,6 +6,11 @@
 //! (`vert`). Without Standard Vertical Roman Alignment, Latin, digits and most symbols turn 90°
 //! clockwise ([`class`]). Right-to-left and complex scripts always turn, whole words
 //! ([`sideways`]).
+//!
+//! In a font with vertical metrics, these give an upright character's advance and its place in its
+//! cell; in a font without, the cell is one em, from the em box's top. Turned characters and
+//! whitespace keep their horizontal advances, their baseline half the em box from the column's
+//! center.
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::raw::TableProvider;

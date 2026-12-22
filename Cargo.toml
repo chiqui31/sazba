@@ -31,7 +31,6 @@ unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
 
-# The Python package's bindings (see `pyproject.toml`) build with the library.
 [workspace]
 members = ["python"]
 

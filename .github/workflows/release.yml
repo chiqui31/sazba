@@ -1,18 +1,5 @@
-# Publishes a release when a version tag is pushed:
-#
-#     git tag v0.1.0
-#     git push origin v0.1.0
-#
-# After the checks of ci.yml, it builds the wheels and the source distribution, tests each wheel,
-# uploads them to PyPI and makes a GitHub release with them. A wheel serves every Python from 3.10
-# on its platform. Run by hand (Actions > Release > Run workflow), it builds and tests the same
-# files, to download from the run, and publishes nothing.
-#
-# To set up once:
-# - on GitHub, an environment named `pypi` (Settings > Environments); with a required reviewer,
-#   a release waits for approval before it is uploaded;
-# - on PyPI, a trusted publisher for the project `sazba`: this repository, the workflow
-#   `release.yml` and the environment `pypi`. No password or token is stored.
+# Publishes to PyPI and GitHub when a version tag is pushed. Run by hand, it builds and tests the
+# same files without publishing them.
 name: Release
 
 on:

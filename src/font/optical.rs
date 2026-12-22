@@ -256,10 +256,10 @@ fn closest(a: &Glyph, b: &Glyph) -> f32 {
 /// mark).
 fn clearance(a: &Glyph, b: &Glyph) -> f32 {
     let mut m = f32::INFINITY;
-    for i in 0..ROWS {
+    for (i, right) in a.right.iter().enumerate() {
         let rows = i.saturating_sub(CJK_CLEARANCE_REACH)..(i + CJK_CLEARANCE_REACH + 1).min(ROWS);
         for j in rows {
-            m = m.min(a.right[i] + b.left[j] + CJK_CLEARANCE_SLOPE * i.abs_diff(j) as f32 * ROW);
+            m = m.min(right + b.left[j] + CJK_CLEARANCE_SLOPE * i.abs_diff(j) as f32 * ROW);
         }
     }
     m

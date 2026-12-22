@@ -1,4 +1,3 @@
-# Checks every push to main and every pull request, and each release (see release.yml).
 name: CI
 
 on:

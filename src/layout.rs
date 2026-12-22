@@ -1,78 +1,20 @@
-//! Setting spans on lines: each glyph's place and size in text space (pixels, y down), each span's
-//! reach along its line, and each line's box. The origin is the point of Point Type, where the
-//! first baseline starts, or the top left corner of Paragraph Type's box or of the bounds of Area
-//! Type's shape (see [`Frame`]).
-//! Vertical type sets columns instead (see [`Orientation`]), which follow each other right to
-//! left; there the point is the top of the first column's center.
+//! Setting spans on lines, or in columns: each glyph's place and size in text space (pixels, y
+//! down), each span's reach along its line, and each line's box. The origin is the point of Point
+//! Type, or the top left corner of the frame's bounds (see [`Frame`]).
 //!
-//! * **Runs.** Consecutive spans in the same font with the same shaping features are shaped
-//!   together, so kerning, ligatures and joining carry across a change of color, size or
-//!   spacing. A new font or new features start a new run.
-//! * **Directions.** Each line is cut where its bidi direction changes (Unicode's algorithm, from
-//!   the paragraph's direction): each part is shaped in its own direction and the parts are put
-//!   in visual order, trailing spaces at the paragraph's end. Columns are left to right. Digits
-//!   are drawn and ordered by their language or as set (`digits.rs`).
-//! * **Characters drawn.** All caps draws capitals; small caps draws the font's small capitals,
-//!   or lowercase letters as capitals at 70 % in a font without them.
-//! * **Sizes.** Superscripts and subscripts are 58.3 % of the size, raised or lowered by a third
-//!   of it.
-//! * **Advances.** A glyph's advance is the font's (rounded to whole font units by the shaper),
-//!   times its size and the horizontal scale. The paragraph's desired glyph scaling widens every
-//!   character but tabs, and its desired word spacing widens spaces further. Faux bold adds
-//!   0.027 em to each character's advance, rounded to whole font units and scaled the same way,
-//!   but not upright in a column.
-//! * **Space after each character.** Tracking and the paragraph's desired letter spacing (a
-//!   fraction of the font's space) are added after each character but tabs; the line's last
-//!   character doesn't count its tracking in the line's width. Then comes the kerning of the pair
-//!   it starts: the font's, measured from the outlines, or a fixed amount (see [`Kerning`]).
-//!   All are multiplied by the horizontal scale, down a column too, except a fixed amount of
-//!   kerning there, by the vertical one.
-//! * **Japanese spacing.** The paragraph's mojikumi set widens or narrows Japanese punctuation
-//!   and puts a quarter em next to Western characters; tsume trims side bearings (see
-//!   `japanese.rs`).
-//! * **Scales and shift.** The horizontal scale widens glyphs and advances, the vertical scale
-//!   heightens glyphs from the baseline, and the baseline shift moves a span up. Character
-//!   alignment moves a smaller span across the line (see [`CharacterAlignment`]).
-//! * **Tabs.** A tab draws nothing and ends at the first tab stop past the text before it, so it
-//!   is as long as it takes to get there; stops are 36 pixels apart from the frame's edge,
-//!   indents counted in, at any resolution (see [`Tabs`]). In a box or shape, only what follows a
-//!   line's last tab is aligned or justified, between that tab's stop and the line's end: the
-//!   rest stays at the line's start, set as an unjustified line, and so does a whole line that
-//!   ends with a tab. At a point, the line is aligned whole; on a path, a line with a tab starts
-//!   at the path's start.
-//! * **Lines.** Text is cut into lines at every return (`breaks.rs`), and in a box where a line
-//!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box a measure
-//!   of the first line below its top (see [`FirstBaseline`]); each next one is lower by its
-//!   line's leading, the largest of its characters' (see [`CharacterStyle::leading`]).
-//!   Top-to-top leading measures the previous line's leading from its highest em box's top to
-//!   this line's instead (see [`LeadingType`]); columns are always the previous column's leading
-//!   apart, from right edge to right edge. A paragraph's first line is also lower by the space
-//!   after the previous paragraph and the space before its own. An empty line takes the leading
-//!   of the return that ends it. In a box, lines below it are hidden.
-//! * **Shapes.** In a shape, each line has a place of its own, as long as the shape is wide there
-//!   (`area.rs`); all else is as in a box.
-//! * **Hyphenation.** In a box, a word that doesn't fit may break with a hyphen, at a point of
-//!   its language's patterns, as the paragraph's settings allow (`hyphen.rs`).
-//! * **Justification.** In a box, a justified line is set again at the spacing that fills it
-//!   (`justify.rs`).
-//! * **Hanging punctuation.** Under Roman hanging punctuation, the marks at the ends of a box's
-//!   lines hang past its sides, needing no room there (`hanging.rs`).
-//! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
-//!   [`Alignment`]); in a column, left is top and right is bottom.
-//! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
-//!   (`vertical.rs`). Upright characters are shaped top to bottom in a font with vertical metrics,
-//!   which give their advances and where each sits in its cell; in a font without, each takes one
-//!   em from the em box's top; the paragraph's glyph scaling widens them across the column, not
-//!   down it. The horizontal scale widens every glyph across the column, turned or not, and the
-//!   vertical scale stretches it and its advance down it. Upright text takes the font's vertical
-//!   forms and kerning (`vert`, `vkrn`, `vpal` with metrics kerning), without ligatures, contextual
-//!   alternates or horizontal kerning. Turned glyphs keep their horizontal advances, as whitespace
-//!   does, their baseline half the em box from the column's center; a space between two turned
-//!   characters turns with them, so a right-to-left phrase reads down the column as its horizontal
-//!   line does, turned.
-//! * **Tate-Chu-Yoko.** In a column, consecutive characters with
-//!   [`CharacterStyle::tate_chu_yoko`] are shaped as horizontal type and set across the column
-//!   in one upright block, one em of their largest size tall, times its vertical scale.
+//! 1. The text is cut into lines at its returns (`breaks.rs`), and each is wrapped to the frame's
+//!    room ([`wrap`]) by the single-line or the every-line composer (`compose.rs`), which may
+//!    hyphenate words (`hyphen.rs`). In a shape, the room changes from line to line (`area.rs`).
+//! 2. Each line is shaped in runs of one font and one set of features ([`shape_runs`]), so
+//!    kerning, ligatures and joining carry across a change of color, size or spacing.
+//! 3. Its characters are spaced ([`set_line`]): their advances, tracking, letter spacing and
+//!    kerning, the space Japanese punctuation takes (`japanese.rs`), then what fills a justified
+//!    line (`justify.rs`, `kashida.rs`).
+//! 4. The line is placed ([`place`]): aligned in its room, its marks hanging past it
+//!    (`hanging.rs`), a leading below the line before.
+//!
+//! Columns are set the same way, along y, from right to left (`vertical.rs`). A line on a path is
+//! set straight, then bent along it (`path.rs`).
 
 mod area;
 mod breaks;
@@ -903,7 +845,11 @@ impl Room {
 }
 
 /// The tab stops of a line, or of a part of it between tabs: every [`TAB_STOPS`] from the frame's
-/// edge.
+/// edge, indents counted in.
+///
+/// In a box or a shape, only what follows a line's last tab is aligned or justified, between that
+/// tab's stop and the line's end; the rest, or all of a line that ends with a tab, stays at the
+/// line's start. At a point the line is aligned whole; on a path it starts at the path's start.
 #[derive(Clone, Copy, Debug)]
 struct Tabs {
     /// How far from that edge the line starts.

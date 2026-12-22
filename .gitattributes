@@ -1,7 +1,6 @@
 * text=auto eol=lf
 *.rs diff=rust
 
-# Binary font files
 *.ttf binary
 *.otf binary
 *.ttc binary
