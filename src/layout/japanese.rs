@@ -21,7 +21,7 @@
 //!     closing mark at a full em; it takes the other characters' widths as they are shaped, so
 //!     with metrics kerning the font's proportional widths (`palt`, `vpal`) apply to them.
 //!   * How a justified line widens that spacing, and how a line that takes in a character its
-//!     kinsoku set keeps off the next line narrows it, is told at [`Aki`].
+//!     kinsoku set keeps off the next line narrows it, is described at [`Aki`].
 //! * **Tsume** removes a share of each character's side bearings, in horizontal type.
 //! * **Character alignment** moves a run smaller than the line's largest across the line, so that
 //!   a point of its em box (or of its ideographic character face, the ICF box) meets the same

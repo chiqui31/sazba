@@ -8,7 +8,7 @@
 use super::Lock;
 use crate::Image;
 
-/// The most groups inside each other: Photoshop opens a file with deeper ones as damaged.
+/// The most groups inside each other: Photoshop's limit.
 pub(super) const MAX_DEPTH: usize = 10;
 
 /// The name of the hidden marker under a group's layers, as Photoshop writes it.

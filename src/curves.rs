@@ -223,6 +223,44 @@ impl Path {
         out
     }
 
+    /// The signed area within its points, on and off the curves, holes taken off: positive when it
+    /// runs as [`Path::rectangle`] does, negative the other way round.
+    fn area(&self) -> f64 {
+        let doubled: f64 = (self.segments.iter())
+            .map(|segment| {
+                let (mut from, rest) = segment.points();
+                rest.into_iter()
+                    .map(|to| {
+                        let cross = from.0 * to.1 - to.0 * from.1;
+                        from = to;
+                        cross
+                    })
+                    .sum::<f64>()
+            })
+            .sum();
+        doubled / 2.0
+    }
+
+    /// The outline run as [`Path::rectangle`] runs, whichever way round it was, so that the two
+    /// add up where they overlap: run opposite ways, they would cancel out. Fonts draw their
+    /// glyphs either way round.
+    pub(crate) fn wound(mut self) -> Path {
+        if self.area() < 0.0 {
+            for range in self.contour_ranges().collect::<Vec<_>>() {
+                let contour = &mut self.segments[range];
+                contour.reverse();
+                for segment in contour {
+                    *segment = match *segment {
+                        Segment::Line(a, b) => Segment::Line(b, a),
+                        Segment::Quad(a, b, c) => Segment::Quad(c, b, a),
+                        Segment::Cubic(a, b, c, d) => Segment::Cubic(d, c, b, a),
+                    };
+                }
+            }
+        }
+        self
+    }
+
     /// The outline grown by `radius` on every side, as FreeType's `FT_Outline_EmboldenXY` grows
     /// one: each point, on or off the curve, moves outward along the bisector of the edges to its
     /// neighbors, so straight edges move by the radius and curves stay curves. Outward is told
@@ -258,16 +296,8 @@ impl Path {
                 (range, points)
             })
             .collect();
-        // Twice the outline's signed area: its sign tells which side is outside.
-        let area: f64 = contours
-            .iter()
-            .map(|(_, p)| {
-                p.iter()
-                    .zip(p.iter().cycle().skip(1))
-                    .map(|(a, b)| a.0 * b.1 - b.0 * a.1)
-                    .sum::<f64>()
-            })
-            .sum();
+        // Its sign tells which side is outside.
+        let area = self.area();
         if !(area.is_finite() && area != 0.0) {
             return out;
         }
@@ -493,6 +523,25 @@ mod tests {
             ..Path::default()
         };
         assert_eq!(inner.bounds(), Some([3.5, 3.5, 6.5, 6.5]));
+    }
+
+    #[test]
+    fn an_outline_is_wound_as_a_rectangle_is() {
+        let square = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
+        let mut reversed = square;
+        reversed.reverse();
+        let (kept, turned) = (polygon(&square), polygon(&reversed));
+        assert!(close(kept.area().abs(), 100.0) && close(turned.area(), -kept.area()));
+        assert!(Path::rectangle(0.0, 0.0, 10.0, 10.0).area() > 0.0);
+        for path in [kept, turned] {
+            let wound = path.wound();
+            assert!(close(wound.area(), 100.0));
+            // Each segment still starts where the one before it ends.
+            let segments = wound.segments();
+            for (a, b) in segments.iter().zip(segments.iter().cycle().skip(1)) {
+                assert_eq!(a.at(1.0), b.at(0.0));
+            }
+        }
     }
 
     #[test]

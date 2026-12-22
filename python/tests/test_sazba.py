@@ -1,9 +1,10 @@
 """The Python package: its classes, their checks, and documents written from them."""
 
+import warnings
+from importlib.metadata import version
 from pathlib import Path as FilePath
 
 import pytest
-
 import sazba as sb
 
 FONTS = FilePath(__file__).resolve().parents[2] / "tests" / "fonts"
@@ -16,6 +17,10 @@ def noto() -> sb.Font:
 
 def white(width: int, height: int) -> sb.Image:
     return sb.Image(width, height, b"\xff" * (4 * width * height))
+
+
+def test_the_version_is_the_installed_package_s():
+    assert sb.__version__ == version("sazba")
 
 
 def test_fonts_are_read_from_files_or_bytes(noto):
@@ -115,6 +120,7 @@ def test_the_composite_is_the_layers_merged(noto):
     assert min(image.pixels[0::4]) < 50 and image.pixels[:4] == b"\xff\xff\xff\xff"
 
 
+@pytest.mark.filterwarnings("ignore::sazba.SazbaWarning")
 def test_warnings_name_the_layer_and_what_happens(noto):
     document = sb.Document(sb.Canvas(100, 100))
     style = sb.CharacterStyle(noto, 20)
@@ -128,6 +134,21 @@ def test_warnings_name_the_layer_and_what_happens(noto):
     assert missing.kind == "missing_glyphs" and missing.characters == ((2, "日"), (3, "本"))
     assert str(missing).endswith(": '日' U+65E5 at index 2, '本' U+672C at index 3")
     assert str(returns).endswith(": U+000C at index 2")
+
+
+def test_adding_a_layer_issues_its_warnings(noto):
+    document = sb.Document(sb.Canvas(100, 100))
+    style = sb.CharacterStyle(noto, 20)
+    with pytest.warns(sb.SazbaWarning) as issued:
+        document.add(sb.Layer(sb.Text("日\x0c", style), name="Both"))
+    assert [str(w.message) for w in issued] == [str(w) for w in document.warnings]
+    assert len(issued) == 2 and all(w.filename == __file__ for w in issued)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", sb.SazbaWarning)
+        document.add(sb.Layer(sb.Text("fine", style)))
+        with pytest.raises(sb.SazbaWarning, match="U\\+672C at index 0"):
+            document.add(sb.Layer(sb.Text("本", style), name="Kanji"))
+    assert document.names == ["Both", "fine", "Kanji"] and len(document.warnings) == 3
 
 
 def test_type_cannot_lock_its_pixels_unless_rasterized(noto):
@@ -212,7 +233,7 @@ def test_fonts_give_their_metrics(noto):
 def test_text_turns_and_takes_a_transform(noto):
     text = sb.Text("Kiel", sb.CharacterStyle(noto, 30))
     turned = text.rotated(90).rotated(-90)
-    assert all(abs(a - b) < 1e-12 for a, b in zip(turned.transform, (1, 0, 0, 1)))
+    assert all(abs(a - b) < 1e-12 for a, b in zip(turned.transform, (1, 0, 0, 1), strict=False))
     assert text.rotated(90).transform[1] == pytest.approx(1.0)
     with pytest.raises(TypeError, match="Text.transform"):
         text.replace(transform=(1, 0, 0))
@@ -233,7 +254,7 @@ def test_layer_pixels_pasted_into_an_empty_canvas_make_the_composite(noto):
     row = drawn.width * 4
     for y in range(drawn.height):
         at = ((drawn.top + y) * 120 + drawn.left) * 4
-        pasted[at:at + row] = drawn.pixels[y * row:(y + 1) * row]
+        pasted[at : at + row] = drawn.pixels[y * row : (y + 1) * row]
     assert bytes(pasted) == document.composite().pixels
     with pytest.raises(IndexError):
         document.layer_pixels(1)
@@ -265,7 +286,7 @@ def test_layout_gives_the_lines_a_layer_sets(noto):
     assert any(line.hyphenated for line in layout.lines)
     assert "".join(line.text for line in layout.lines) == text.text.replace("\n", "")
     assert all(0 <= line.start < line.end <= 130 * 1.02 for line in layout.lines)
-    steps = [b.baseline - a.baseline for a, b in zip(layout.lines, layout.lines[1:])]
+    steps = [b.baseline - a.baseline for a, b in zip(layout.lines, layout.lines[1:], strict=False)]
     assert steps == pytest.approx([24] * len(steps))
     assert document.layout(text.in_box(130, 30)).overflow
 

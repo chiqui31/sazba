@@ -45,7 +45,8 @@ pub enum MetricsSource {
 /// Distances below the baseline (`descent`, `underline_position`) are positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Metrics {
-    /// The line's ascent.
+    /// The line's ascent. A box's first baseline doesn't go by it, but by [`Metrics::d_height`]
+    /// (see [`FirstBaselineMode::Ascent`](crate::FirstBaselineMode::Ascent)).
     pub ascent: f32,
     /// The line's descent, positive.
     pub descent: f32,

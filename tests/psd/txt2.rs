@@ -104,7 +104,7 @@ fn runs_carry_the_same_values_as_engine_data() {
         assert_eq!(txt2.at("53/0/1"), engine.at("FillColor/Values"));
         assert_eq!(txt2.at("53/99"), &Engine::Name("SimplePaint".into()));
     }
-    // A run's font is its entry in the document's list: CFF Sans' in faux bold.
+    // A run's font is its entry in the document's list: CFF Sans's in faux bold.
     let font = |run: &Engine| match run.at("0/0/6/0") {
         Engine::Int(i) => t.at(&format!("0/1/0/{i}/0")).clone(),
         v => panic!("{v:?}"),

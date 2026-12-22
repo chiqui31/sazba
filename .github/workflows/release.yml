@@ -1,0 +1,140 @@
+# Publishes a release when a version tag is pushed:
+#
+#     git tag v0.1.0
+#     git push origin v0.1.0
+#
+# After the checks of ci.yml, it builds the wheels and the source distribution, tests each wheel,
+# uploads them to PyPI and makes a GitHub release with them. A wheel serves every Python from 3.10
+# on its platform. Run by hand (Actions > Release > Run workflow), it builds and tests the same
+# files, to download from the run, and publishes nothing.
+#
+# To set up once:
+# - on GitHub, an environment named `pypi` (Settings > Environments); with a required reviewer,
+#   a release waits for approval before it is uploaded;
+# - on PyPI, a trusted publisher for the project `sazba`: this repository, the workflow
+#   `release.yml` and the environment `pypi`. No password or token is stored.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - name: The library and the Python package have the tag's version
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: |
+          versions=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].version' | sort -u)
+          echo "versions: $versions, tag: ${TAG:-none}"
+          test "$(echo "$versions" | wc -l)" = 1
+          test -z "$TAG" || test "$TAG" = "v$versions"
+
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  wheels:
+    needs: [version, ci]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-latest, target: x86_64 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, target: aarch64 }
+          - { name: macos-x86_64, os: macos-15-intel, target: x86_64 }
+          - { name: macos-aarch64, os: macos-latest, target: aarch64 }
+          - { name: windows-x86_64, os: windows-latest, target: x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: auto
+          args: --release --locked --out dist
+      - name: Test the wheel
+        shell: bash
+        run: |
+          python -m zipfile -l dist/*.whl | grep THIRD_PARTY_NOTICES.txt
+          python -m pip install "$(echo dist/*.whl)[test]"
+          python -m pytest python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    needs: [version, ci]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        with:
+          name: notices
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - name: Build it and test the result
+        run: |
+          tar -tzf dist/*.tar.gz | grep THIRD_PARTY_NOTICES.txt
+          python -m pip install "$(echo dist/*.tar.gz)[test]"
+          python -m pytest python/tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist-source
+          path: dist
+          if-no-files-found: error
+
+  pypi:
+    if: github.event_name == 'push'
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+
+  github-release:
+    needs: pypi
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

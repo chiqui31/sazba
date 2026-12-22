@@ -17,8 +17,8 @@ use crate::Instance;
 const FULL_WIDTH: f32 = 0.9;
 
 /// How a character is set in a vertical column without Standard Vertical Roman Alignment, by
-/// Unicode block (with it, [`Class::Rotate`] characters stand upright too). Our own table, not
-/// Unicode's `Vertical_Orientation`, which differs for many symbols.
+/// Unicode block (with it, [`Class::Rotate`] characters stand upright too). It differs from
+/// Unicode's `Vertical_Orientation` for many symbols.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Class {
     /// Turned 90° clockwise: Latin, digits, most symbols.

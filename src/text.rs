@@ -364,7 +364,8 @@ impl Text {
     }
 
     /// On a path, where its one line, the first of `lines`, goes along it: between the markers,
-    /// as the first paragraph is aligned. `None` in another frame.
+    /// as the first paragraph is aligned, or from the start one with a tab. `None` in another
+    /// frame.
     fn along(&self, lines: &[Line]) -> Option<Along> {
         let Frame::Path {
             path,
@@ -376,7 +377,9 @@ impl Text {
             return None;
         };
         let width = lines.first().map_or(0.0, |l| l.width);
+        let tabbed = lines.first().is_some_and(|l| l.text.contains('\t'));
         let anchor = match paragraph_style(&self.paragraphs, 0).alignment.unjustified() {
+            _ if tabbed => 0.0,
             Alignment::Center => 0.5,
             Alignment::Right => 1.0,
             _ => 0.0,
@@ -424,7 +427,7 @@ impl Text {
                     }
                     found => found.flatten(),
                 };
-                let scale = (g.x_scale, f64::from(st.vertical_scale));
+                let scale = (g.x_scale, g.y_scale);
                 let slant = if st.faux_italic {
                     FAUX_ITALIC_DEGREES.to_radians().tan()
                 } else {
@@ -494,15 +497,26 @@ impl Text {
             .flat_map(|group| group.paths.iter().cloned())
             .collect();
         let ink = ink(&glyphs).map(|[l, t, r, b]| [l - ox, t - oy, r - ox, b - oy]);
-        // Underlines and strikethroughs, with their span's full-contrast glyphs.
+        // Underlines and strikethroughs, with their span's full-contrast glyphs, one shape where
+        // they cross them.
+        for (groups, span) in by_span.iter_mut().zip(&self.spans) {
+            if span.style.underline || span.style.strikethrough {
+                for path in groups.iter_mut().flat_map(|group| &mut group.paths) {
+                    *path = std::mem::take(path).wound();
+                }
+            }
+        }
         for line in &lines {
             for (i, span) in self.spans.iter().enumerate() {
                 let Some((x0, x1)) = line.reach[i] else {
                     continue;
                 };
                 // On a path, bent along it.
-                let drawn = decorations(&span.style, line, x0, x1, vertical)
-                    .iter()
+                let straight = match vertical {
+                    true => column_decorations(&self.spans, i, line),
+                    false => decorations(&span.style, line, x0, x1),
+                };
+                let drawn = (straight.iter())
                     .map(|p| match &along {
                         Some(along) => p.chords(BENT_TOLERANCE, BENT_CHORD).map(|q| along.bend(q)),
                         None => p.clone(),
@@ -525,17 +539,22 @@ impl Text {
         }
         // The text box: across every line with its spaces, from the first line's highest em box
         // top to the last line's lowest bounding box bottom, grown to hold the ink and the box.
-        // In vertical type: down every column, from half the last column's widest em left of its
-        // center to half the first one's right of its own.
+        // In vertical type: down every column, and across them from the leftmost em box side to the
+        // rightmost.
         let start = lines.iter().map(|l| l.left).fold(f64::INFINITY, f64::min);
         let end = lines
             .iter()
             .map(|l| l.left + l.width)
             .fold(f64::NEG_INFINITY, f64::max);
         let (first, last) = match (lines.first(), lines.last()) {
-            (Some(first), Some(last)) if vertical => {
-                (-last.baseline + last.top, -first.baseline + first.bottom)
-            }
+            (Some(_), _) if vertical => (lines.iter())
+                .map(|line| {
+                    let sides = column_sides(&self.spans, line).unwrap_or((line.top, line.bottom));
+                    (sides.0 - line.baseline, sides.1 - line.baseline)
+                })
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |a, b| {
+                    (a.0.min(b.0), a.1.max(b.1))
+                }),
             (Some(first), Some(last)) => (first.baseline + first.top, last.baseline + last.bottom),
             _ => (0.0, 0.0),
         };
@@ -690,32 +709,9 @@ pub(crate) struct Set {
 ///   shift: a superscript or subscript keeps the line's underline, as Photoshop draws it;
 /// * the strikethrough at half the x-height, through the glyphs as drawn: a superscript's
 ///   through the superscript.
-///
-/// In a column (`vertical`), the underline runs along its right edge, half its widest em right
-/// of its center, and the strikethrough through its center, both moved right by the span's
-/// shift.
-fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64, vertical: bool) -> Vec<Path> {
+fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64) -> Vec<Path> {
     let m = style.font.metrics();
     let mut lines = Vec::new();
-    if vertical {
-        let (size, shift) = style.placed_size();
-        let (size, shift) = (f64::from(size), f64::from(shift));
-        let thick = f64::from(m.underline_thickness) * size;
-        let center = -line.baseline + shift;
-        if style.underline {
-            let x = center + line.bottom;
-            lines.push(Path::rectangle(x, x0, x + thick, x1));
-        }
-        if style.strikethrough {
-            lines.push(Path::rectangle(
-                center - thick / 2.0,
-                x0,
-                center + thick / 2.0,
-                x1,
-            ));
-        }
-        return lines;
-    }
     let line = |size: f64, y: f64| {
         let y = y + line.baseline;
         let half = f64::from(m.underline_thickness) * size / 2.0;
@@ -731,12 +727,96 @@ fn decorations(style: &CharacterStyle, line: &Line, x0: f64, x1: f64, vertical: 
         }
     }
     if style.strikethrough {
-        let (size, shift) = style.placed_size();
+        let (size, shift) = style.placed_size(false);
         let (size, shift) = (f64::from(size), f64::from(shift));
         let height = f64::from(m.strikethrough_center()) * size * f64::from(style.vertical_scale);
         lines.push(line(size, -height - shift));
     }
     lines
+}
+
+/// The underline and strikethrough of span `i` of `spans` down `line`, a column, as rectangles in
+/// text space as long as the span:
+///
+/// * the underline centered on the right edge of the em box, moved right by the baseline shift, a
+///   superscript's own left out. Underlined spans that follow each other with the same baseline
+///   shift have one line: at the edge of the widest one, as thick as theirs on average over their
+///   characters;
+/// * the strikethrough down the column's center, moved right by the span's shift; where all of the
+///   span's characters are turned, at half their x-height, as on a horizontal line.
+///
+/// The em box and the lines' thickness are widened by the horizontal scale.
+fn column_decorations(spans: &[Span], i: usize, line: &Line) -> Vec<Path> {
+    let (Some(span), Some(Some((start, end)))) = (spans.get(i), line.reach.get(i).copied()) else {
+        return Vec::new();
+    };
+    let style = &span.style;
+    let mut lines = Vec::new();
+    let mut add = |center: f64, thick: f64| {
+        let x = center - line.baseline;
+        lines.push(Path::rectangle(
+            x - thick / 2.0,
+            start,
+            x + thick / 2.0,
+            end,
+        ));
+    };
+    // How thick the lines of type `size` pixels tall are.
+    let thick = |style: &CharacterStyle, size: f64| {
+        let thickness = f64::from(style.font.metrics().underline_thickness);
+        thickness * size * f64::from(style.horizontal_scale)
+    };
+    if style.underline {
+        let joined = |&j: &usize| {
+            let other = &spans[j].style;
+            other.underline && other.baseline_shift == style.baseline_shift
+        };
+        // The spans on the line, in order: those before this one and those after it.
+        let on_line = |j: &usize| line.reach.get(*j).is_some_and(Option::is_some);
+        let before = (0..i).rev().filter(on_line).take_while(joined);
+        let after = (i..spans.len()).filter(on_line).take_while(joined);
+        let (mut half, mut total, mut count) = (0.0_f64, 0.0, 0.0);
+        for j in before.chain(after) {
+            let (other, characters) = (&spans[j].style, spans[j].text.chars().count() as f64);
+            let size = f64::from(other.size);
+            half = half.max(size * f64::from(other.horizontal_scale) / 2.0);
+            total += thick(other, size) * characters;
+            count += characters;
+        }
+        if count > 0.0 {
+            add(half + f64::from(style.baseline_shift), total / count);
+        }
+    }
+    if style.strikethrough {
+        let (size, shift) = style.placed_size(true);
+        let (size, shift) = (f64::from(size), f64::from(shift));
+        let turned = (line.glyphs.iter())
+            .filter(|g| g.span == i)
+            .all(|g| g.turned);
+        let above = if turned {
+            let height = f64::from(style.font.metrics().strikethrough_center());
+            let baseline = f64::from(crate::layout::vertical::rotated_baseline(&style.font));
+            (height - baseline) * size * f64::from(style.horizontal_scale)
+        } else {
+            0.0
+        };
+        add(shift + above, thick(style, size));
+    }
+    lines
+}
+
+/// Where the em boxes of `spans` start and end across `line`, a column, right of its center: each
+/// widened by its horizontal scale and moved right by its shift. `None` without characters.
+fn column_sides(spans: &[Span], line: &Line) -> Option<(f64, f64)> {
+    (spans.iter().zip(&line.reach))
+        .filter(|(_, reach)| reach.is_some())
+        .map(|(span, _)| {
+            let style = &span.style;
+            let half = f64::from(style.size) * f64::from(style.horizontal_scale) / 2.0;
+            let shift = f64::from(style.placed_size(true).1);
+            (shift - half, shift + half)
+        })
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
 /// Drawing: type's pixels, on the fonts in `tests/fonts` (OFL).
@@ -1447,6 +1527,12 @@ mod tests {
         );
         assert!(near(first.y, 20.0 + 0.88 * 20.0) && near(second.y, first.y));
         assert!(near(line.glyphs[3].y - line.glyphs[0].y, 40.0));
+        // It grows down the column with its characters' vertical scale.
+        let mut tall = spans.clone();
+        tall[1].style.vertical_scale = 1.5;
+        let line = &point_lines(&tall, &[], Orientation::Vertical)[0];
+        assert!(near(line.width, 70.0));
+        assert!(near(line.glyphs[1].y, 20.0 + 1.5 * 0.88 * 20.0));
         // Tracking stays across the block: its last character's doesn't reach down the column.
         let mut tracked = spans.clone();
         tracked[1].style.tracking = 200;
@@ -3385,5 +3471,308 @@ mod tests {
         );
         let set = t.set((0.0, 0.0), &Dictionaries::default()).unwrap();
         assert!(near(set.text_box[1], -88.0), "{:?}", set.text_box);
+    }
+
+    /// For each line of `text`, tabs and line breaks as typed, in Noto Sans at 20 px with paragraph
+    /// style `ps`, where its parts between tabs start and end along it, as their glyphs' advances
+    /// do, in reading order; in a box `width` pixels wide, or at a point.
+    fn parts(text: &str, ps: &ParagraphStyle, width: Option<f32>) -> Vec<Vec<(f64, f64)>> {
+        let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+        let frame = match width {
+            Some(width) => Frame::Box {
+                width,
+                height: 500.0,
+                first_baseline: crate::FirstBaseline::default(),
+            },
+            None => Frame::Point,
+        };
+        // A span for each part: its glyphs are told by it.
+        let mut spans = Vec::new();
+        for part in text.split_inclusive('\t') {
+            spans.push(Span::new(part, style.clone()));
+        }
+        let ps = ParagraphStyle {
+            hyphenation: crate::Hyphenation {
+                enabled: false,
+                ..Default::default()
+            },
+            ..ps.clone()
+        };
+        let setting = set_lines(
+            &spans,
+            &[ps],
+            Orientation::Horizontal,
+            &frame,
+            &Dictionaries::default(),
+        );
+        (setting.unwrap().lines.iter())
+            .map(|line| {
+                (0..spans.len())
+                    .filter_map(|i| {
+                        let glyphs = line.glyphs.iter().filter(|g| g.span == i);
+                        glyphs
+                            .map(|g| g.along)
+                            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 0.02
+    }
+
+    #[test]
+    fn a_tab_ends_at_the_next_stop_and_draws_nothing() {
+        let left = ParagraphStyle::default();
+        let lines = parts("a\tbbbb\t\tc", &left, None);
+        assert!(close(lines[0][1].0, 36.0), "{lines:?}");
+        assert!(close(lines[0][2].0, 144.0), "{lines:?}");
+        assert_eq!(lines[0].len(), 3);
+        // A box's stops are measured from its side, not from its indents.
+        let indented = ParagraphStyle {
+            start_indent: 10.0,
+            first_line_indent: 5.0,
+            ..left
+        };
+        let lines = parts("a\tb", &indented, Some(300.0));
+        assert!(close(lines[0][0].0, 15.0) && close(lines[0][1].0, 36.0));
+        // Text that ends on a stop goes on to the next one.
+        let on_stop = ParagraphStyle {
+            first_line_indent: 36.0,
+            ..ParagraphStyle::default()
+        };
+        assert!(close(parts("\tb", &on_stop, Some(300.0))[0][0].0, 72.0));
+    }
+
+    #[test]
+    fn only_what_follows_the_last_tab_is_aligned() {
+        let aligned = |alignment| ParagraphStyle {
+            alignment,
+            ..Default::default()
+        };
+        let room = Some(300.0);
+        for composer in [crate::Composer::SingleLine, crate::Composer::EveryLine] {
+            let set = |alignment, text: &str| {
+                let ps = ParagraphStyle {
+                    composer,
+                    ..aligned(alignment)
+                };
+                parts(text, &ps, room)
+            };
+            let lines = set(Alignment::Right, "a\tb\tc d");
+            assert!(close(lines[0][0].0, 0.0) && close(lines[0][1].0, 36.0));
+            assert!(close(lines[0][2].1, 300.0), "{lines:?}");
+            let lines = set(Alignment::Center, "a\tb\tc d");
+            assert!(close(lines[0][2].0 + lines[0][2].1, 72.0 + 300.0));
+            // Justified, it fills the room left; what comes before it keeps its spaces.
+            let natural = set(Alignment::Left, "a b\tc d");
+            let lines = set(Alignment::JustifyAll, "a b\tc d");
+            assert!(close(lines[0][0].1, natural[0][0].1), "{lines:?}");
+            assert!(close(lines[0][1].0, 36.0) && close(lines[0][1].1, 300.0));
+            // Ending with a tab, a line stays at its start.
+            for alignment in [Alignment::Center, Alignment::JustifyAll] {
+                let lines = set(alignment, "a b\t");
+                assert!(close(lines[0][0].0, 0.0) && close(lines[0][0].1, natural[0][0].1));
+            }
+        }
+        // At a point, the line is aligned whole.
+        let lines = parts("a\tb", &aligned(Alignment::Right), None);
+        assert!(close(lines[0][1].1, 0.0));
+        let width = lines[0][1].1 - lines[0][1].0;
+        assert!(close(lines[0][0].0, -36.0 - width));
+    }
+
+    #[test]
+    fn a_line_ends_at_a_tab_whose_text_doesnt_fit_past_its_stop() {
+        for composer in [crate::Composer::SingleLine, crate::Composer::EveryLine] {
+            let ps = ParagraphStyle {
+                composer,
+                ..Default::default()
+            };
+            // "bbb" would fit after a space, but not from the stop at 36.
+            let lines = parts("aa\t\t\tbbb c", &ps, Some(66.0));
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(close(lines[0][0].0, 0.0) && close(lines[1][0].0, 0.0));
+        }
+    }
+
+    #[test]
+    fn right_to_left_paragraphs_have_their_stops_from_the_right() {
+        let ps = ParagraphStyle {
+            direction: crate::Direction::RightToLeft,
+            alignment: Alignment::Left,
+            ..Default::default()
+        };
+        let lines = parts("a\tb\tc", &ps, Some(300.0));
+        assert!(close(lines[0][0].1, 300.0) && close(lines[0][1].1, 300.0 - 36.0));
+        assert!(close(lines[0][2].0, 0.0), "{lines:?}");
+    }
+
+    #[test]
+    fn a_line_with_a_tab_starts_where_its_path_does() {
+        let path = crate::Path::polyline(&[(0.0, 0.0), (400.0, 0.0)], false).unwrap();
+        let ink = |text: &str, alignment| {
+            let style = CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0);
+            let text = Text::new(text, style)
+                .on_path(path.clone())
+                .paragraph(ParagraphStyle {
+                    alignment,
+                    ..Default::default()
+                });
+            text.set((0.0, 0.0), &Dictionaries::default()).unwrap().ink
+        };
+        let left = ink("a\tb", Alignment::Left);
+        assert_eq!(ink("a\tb", Alignment::Center), left);
+        assert_ne!(ink("a b", Alignment::Center), ink("a b", Alignment::Left));
+    }
+
+    #[test]
+    fn a_columns_lines_follow_the_horizontal_scale() {
+        let style = CharacterStyle {
+            underline: true,
+            strikethrough: true,
+            standard_vertical_roman: false,
+            horizontal_scale: 2.0,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0)
+        };
+        // Where each of the lines of the spans goes across the column.
+        let across = |spans: &[Span]| -> Vec<Vec<(f64, f64)>> {
+            let line = &point_lines(spans, &[], Orientation::Vertical)[0];
+            (0..spans.len())
+                .map(|i| {
+                    (column_decorations(spans, i, line).iter())
+                        .map(|p| p.bounds().unwrap())
+                        .map(|[left, _, right, _]| (left, right))
+                        .collect()
+                })
+                .collect()
+        };
+        let same = |a: (f64, f64), b: (f64, f64)| near(a.0, b.0) && near(a.1, b.1);
+        // 0.05 em thick, twice as wide: the underline on the em box's edge, the strikethrough at
+        // half the x-height of the turned letters, whose baseline is 0.357 em left of the center.
+        let lines = &across(&[Span::new("HO", style.clone())])[0];
+        assert!(same(lines[0], (38.0, 42.0)), "{lines:?}");
+        let center = (0.536 / 2.0 - 0.357) * 80.0;
+        assert!(same(lines[1], (center - 2.0, center + 2.0)), "{lines:?}");
+        // Upright, the strikethrough is at the center.
+        let upright = CharacterStyle {
+            standard_vertical_roman: true,
+            ..style.clone()
+        };
+        assert!(same(across(&[Span::new("HO", upright)])[0][1], (-2.0, 2.0)));
+        // One underline for spans that follow each other, as thick as theirs on average...
+        let narrow = CharacterStyle {
+            horizontal_scale: 1.0,
+            ..style.clone()
+        };
+        let spans = [
+            Span::new("HO", narrow.clone()),
+            Span::new("HO", style.clone()),
+        ];
+        for lines in across(&spans) {
+            assert!(same(lines[0], (38.5, 41.5)), "{lines:?}");
+        }
+        // ...unless one is shifted, or not underlined.
+        let shifted = CharacterStyle {
+            baseline_shift: 10.0,
+            ..style.clone()
+        };
+        let lines = across(&[Span::new("HO", narrow.clone()), Span::new("HO", shifted)]);
+        assert!(same(lines[0][0], (19.0, 21.0)) && same(lines[1][0], (48.0, 52.0)));
+        let plain = CharacterStyle {
+            underline: false,
+            strikethrough: false,
+            ..style.clone()
+        };
+        let lines = across(&[Span::new("HO", narrow), Span::new("HO", plain)]);
+        assert!(same(lines[0][0], (19.0, 21.0)) && lines[1].is_empty());
+        // The text box holds the widened em boxes.
+        let text = Text {
+            orientation: Orientation::Vertical,
+            ..Text::new("HO", style)
+        };
+        let set = text.set((0.0, 0.0), &Dictionaries::default()).unwrap();
+        assert!(near(set.text_box[0], -40.0) && near(set.text_box[2], 40.0));
+    }
+
+    #[test]
+    fn a_columns_superscripts_are_shifted_by_the_horizontal_scale() {
+        let left = |position, horizontal_scale| {
+            let style = CharacterStyle {
+                position,
+                horizontal_scale,
+                standard_vertical_roman: false,
+                ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 30.0)
+            };
+            point_lines(&[Span::new("2", style)], &[], Orientation::Vertical)[0].glyphs[0].x
+        };
+        for position in [crate::Position::Superscript, crate::Position::Subscript] {
+            assert!(near(left(position, 2.0), 2.0 * left(position, 1.0)));
+        }
+    }
+
+    #[test]
+    fn faux_bold_doesnt_lengthen_upright_characters_in_a_column() {
+        let width = |faux_bold, standard_vertical_roman| {
+            let style = CharacterStyle {
+                faux_bold,
+                standard_vertical_roman,
+                ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 40.0)
+            };
+            point_lines(&[Span::new("HO", style)], &[], Orientation::Vertical)[0].width
+        };
+        assert!(near(width(true, true), width(false, true)));
+        assert!(near(
+            width(true, false),
+            width(false, false) + 2.0 * 0.027 * 40.0
+        ));
+    }
+
+    #[test]
+    fn a_strikethrough_leaves_no_hole_where_it_crosses_a_glyph() {
+        // The outlines of a TrueType and of a CFF font, which run opposite ways round.
+        for name in ["NotoSans-Regular.ttf", "CffSans-Subset.otf"] {
+            for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+                let image = |strikethrough| {
+                    let style = CharacterStyle {
+                        strikethrough,
+                        ..CharacterStyle::new(&font(name), 60.0)
+                    };
+                    let text = Text {
+                        orientation,
+                        ..Text::new("nH", style)
+                    };
+                    text.set((0.0, 0.0), &Dictionaries::default())
+                        .unwrap()
+                        .image
+                };
+                let (plain, struck) = (image(false), image(true));
+                for y in plain.top..plain.top + plain.height as i32 {
+                    for x in plain.left..plain.left + plain.width as i32 {
+                        assert!(
+                            alpha(&struck, x, y) >= alpha(&plain, x, y),
+                            "{name} {x} {y}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_underline_runs_through_a_tab() {
+        let style = CharacterStyle {
+            underline: true,
+            ..CharacterStyle::new(&font("NotoSans-Regular.ttf"), 20.0)
+        };
+        let text = Text::new("a\tb", style);
+        let image = text
+            .set((0.0, 0.0), &Dictionaries::default())
+            .unwrap()
+            .image;
+        let covered = |x| (0..10).any(|y| alpha(&image, x, y) > 60);
+        assert!((1..36).all(covered));
     }
 }

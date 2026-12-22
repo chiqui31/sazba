@@ -195,7 +195,7 @@ pub(super) fn character(
         engine("FillColor", paint([1.0, r, g, b])),
         txt2("53", simple_paint([1.0, r, g, b])),
         engine("StrokeColor", paint([1.0, 0.0, 0.0, 0.0])),
-        // Photopea draws a run's text only when its fill is on.
+        // A reader may draw a run's text only when its fill is on.
         both("FillFlag", "56", E::Bool(true)),
         engine("StrokeFlag", E::Bool(false)),
         engine("FillFirst", E::Bool(true)),

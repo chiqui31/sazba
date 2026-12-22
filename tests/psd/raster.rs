@@ -288,3 +288,27 @@ fn bad_canvases_and_layers_are_refused() {
     }
     assert!(doc.names().is_empty());
 }
+
+#[test]
+fn transparent_borders_are_not_stored() {
+    // Two opaque pixels in a 5 × 4 image, at (1, 1) and (3, 2), placed partly off the canvas.
+    let mut pixels = vec![0; 5 * 4 * 4];
+    for (x, y) in [(1, 1), (3, 2)] {
+        pixels[(y * 5 + x) * 4..][..4].copy_from_slice(&[200, 0, 0, 255]);
+    }
+    let mut doc = Document::new(Canvas::new(4, 4)).unwrap();
+    let image = Image::new(5, 4, pixels).unwrap();
+    doc.add(Layer::image(image, (-2.0, 0.0))).unwrap();
+    doc.add(Layer::image(solid(2, 2, [9, 9, 9, 0]), (1.0, 1.0)))
+        .unwrap();
+    let psd = read(&saved(&doc, false).unwrap());
+    // Their box, the pixel off the canvas included; nothing for a layer without a visible pixel.
+    assert_eq!(psd.layers[0].bounds, [1, -1, 3, 2]);
+    assert_eq!(psd.layers[1].bounds, [0; 4]);
+    let (image, left, top) = layer_image(&psd.layers[0]);
+    assert_eq!((left, top), (-1, 1));
+    assert_eq!(plane(&image, 3), [255, 0, 0, 0, 0, 255]);
+    // The composite is unchanged: the second pixel, at (1, 2).
+    let alpha = plane(&doc.composite().unwrap(), 3);
+    assert_eq!(alpha.iter().position(|&a| a > 0), Some(2 * 4 + 1));
+}

@@ -125,7 +125,7 @@ fn superscripts_and_subscripts_are_smaller_and_moved() {
 
 #[test]
 fn small_caps_are_the_fonts_own_or_capitals_at_70_percent() {
-    // Source Sans' subset has no small capitals: lowercase letters become capitals at 70 %.
+    // Source Sans's subset has no small capitals: lowercase letters become capitals at 70 %.
     let cff = instance("CffSans-Subset.otf");
     let small = one(
         "Hamburg",
@@ -196,7 +196,7 @@ fn all_caps_draws_capitals() {
 
 #[test]
 fn underline_and_strikethrough_run_under_and_through_the_span() {
-    // Noto Sans' underline is centered 0.304 em down, 0.05 em thick: at 40 px, 11.16 to 13.16 px
+    // Noto Sans's underline is centered 0.304 em down, 0.05 em thick: at 40 px, 11.16 to 13.16 px
     // under the baseline (at 100), so the layer reaches the row from 113 to 114.
     let plain = one("a  b", noto40());
     let lined = one(
@@ -226,8 +226,8 @@ fn underline_and_strikethrough_run_under_and_through_the_span() {
 #[test]
 fn a_superscript_keeps_the_lines_underline() {
     // The underline under "x" and a superscript "2" is one line at the normal size's depth and
-    // thickness: at 44 px from a baseline at 650, the rows 662 to 664. The expected coverages
-    // were read from a PSD file saved by Photoshop with the same text.
+    // thickness: centered 0.304 em down, 0.05 em thick, so at 44 px from 12.28 to 14.48 px under
+    // the baseline (at 650), across the rows 662 to 664.
     let font = noto();
     let under = CharacterStyle {
         underline: true,
@@ -243,16 +243,12 @@ fn a_superscript_keeps_the_lines_underline() {
         .map(|y| w.top + y as i32)
         .collect();
     assert_eq!(rows, [662, 663, 664]);
-    // Coverage down a column, within 8 of Photoshop's
-    // (Sazba's rasterizer is different so the partly covered edges can differ slightly.)
+    // Down a column, the share of each row the line covers.
     let x = w.width / 2;
     let alpha = |y: i32| w.pixels[(y - w.top) as usize * w.width + x][3];
-    for (y, photoshop) in [(662, 191u8), (663, 255), (664, 128)] {
-        assert!(
-            alpha(y).abs_diff(photoshop) <= 8,
-            "{y}: {} vs {photoshop}",
-            alpha(y)
-        );
+    for (y, share) in [(662, 0.72), (663, 1.0), (664, 0.48)] {
+        let covered = f64::from(alpha(y)) / 255.0;
+        assert!((covered - share).abs() < 0.01, "{y}: {covered} vs {share}");
     }
 }
 

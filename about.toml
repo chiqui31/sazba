@@ -1,0 +1,12 @@
+# The settings of cargo-about (https://github.com/EmbarkStudios/cargo-about), which writes the
+# notices of the Rust crates in the Python wheels, laid out by about.hbs:
+#
+#     cargo about generate --workspace --locked --fail -o THIRD_PARTY_NOTICES.txt about.hbs
+
+# The licenses a crate may have. One offered under several is used under the first of these.
+accepted = ["MIT", "Zlib", "Unicode-3.0"]
+
+# These aren't compiled into a wheel.
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+private = { ignore = true }

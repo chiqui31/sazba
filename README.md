@@ -1,17 +1,37 @@
 # Sazba
 
-Sazba (Czech for *typesetting*) is a Rust library for text rendering from OpenType/TrueType fonts
-with Photoshop-compatible typography (baseline, kerning, etc.) and PSD export
+Sazba (Czech for *typesetting*) sets text with Photoshop's typography, renders it, and writes
+layered PSD files whose text stays editable in Photoshop. It is a Rust library with a Python
+package, and doesn't need Photoshop.
 
-## Status
+- **Text**: Point Type, Paragraph Type, Area Type and Type on a Path, horizontal or vertical, with
+  Warp Text, rotation and other transforms.
+- **Characters**: metrics, optical and manual kerning, tracking, scales, baseline shift, OpenType
+  features, variable fonts, faux bold and italic, underline and strikethrough.
+- **Paragraphs**: alignment, justification, indents, hyphenation, Single-line and Every-line
+  Composer.
+- **Scripts**: Latin, Arabic and Hebrew, Chinese, Japanese and Korean, Thai and others, with
+  kinsoku, mojikumi, Tate-Chu-Yoko and kashidas.
+- **Documents**: type and raster layers in groups, with opacity, locks, drop shadows, outer glows
+  and strokes, saved as PSD or composited to pixels.
 
-Early development.
+It is in beta: the API may still change before version 1.0. The
+[changelog](https://github.com/chiqui31/sazba/blob/main/CHANGELOG.md) lists what changes.
+
+## Installation
+
+```
+pip install sazba
+```
+
+The package needs Python 3.10 or later and has no dependencies. There are wheels for Windows
+(x86-64), macOS and Linux with glibc (x86-64 and ARM); elsewhere, pip builds it from source, which
+takes [Rust](https://rustup.rs) 1.85 or later.
 
 ## Python
 
-The `sazba` Python package wraps the library, with the same classes and fields. Choices are
-snake_case strings, colors `(red, green, blue)` tuples, and settings immutable (`replace` gives
-a changed copy):
+Choices are snake_case strings, colors `(red, green, blue)` tuples, and settings immutable
+(`replace` gives a changed copy):
 
 ```python
 import sazba as sb
@@ -42,6 +62,18 @@ canvas[drawn.top:drawn.top + drawn.height, drawn.left:drawn.left + drawn.width] 
 it starts and ends, its baseline, and whether some of the text doesn't fit. A script can use it to
 try sizes and shapes until a text fits.
 
+Adding a layer warns, with a `SazbaWarning`, about what may need a look, such as characters the
+font has no glyph for or text that doesn't fit in its box. `document.warnings` lists the same
+warnings, for a script that handles them itself and silences Python's:
+
+```python
+import warnings
+
+warnings.simplefilter("ignore", sb.SazbaWarning)
+for warning in document.warnings:
+    print(warning.kind, warning.layer, warning)
+```
+
 Layers go in groups, which may hold other groups:
 
 ```python
@@ -49,8 +81,30 @@ texts = document.add_group(sb.Group("Texts"))
 document.add(sb.Layer(text, (40, 300), group=texts))
 ```
 
-To build it from this repository, install [maturin](https://www.maturin.rs) and run
-`maturin develop --release` in a virtual environment.
+The scripts in [examples](https://github.com/chiqui31/sazba/tree/main/examples) show each kind of
+text. The classes' docstrings give the settings and their ranges.
+
+## Rust
+
+The Python classes mirror the crate's types. To use it, add it from its repository:
+
+```
+cargo add sazba --git https://github.com/chiqui31/sazba
+```
+
+`cargo doc --open` shows its documentation, which starts with an example.
+
+## Development
+
+The library is in `src`, the Python package in `python`. To build and install the package in a
+virtual environment, and run every test:
+
+```
+pip install maturin
+maturin develop --release --extras test,lint
+cargo test
+pytest python/tests
+```
 
 ## When Photoshop updates a text layer
 
@@ -72,4 +126,7 @@ keeps the two as close as it can, but some layers may come out a little differen
 
 ## License
 
-Sazba is licensed under the MIT license.
+Sazba is licensed under the MIT license. Its Python wheels include the licenses of the libraries
+and data they hold.
+
+Photoshop is a trademark of Adobe. Sazba isn't affiliated with Adobe or endorsed by it.

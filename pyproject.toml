@@ -8,25 +8,50 @@ description = "Photoshop-compatible text layout and rendering, with layered PSD 
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.txt",
+    "data/LICENSE_icu_dictionaries.txt",
+    "data/README_hyph_en_US.txt",
+]
 keywords = ["typography", "text", "font", "opentype", "layout", "rendering", "psd", "photoshop"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "Programming Language :: Rust",
+    "Intended Audience :: Developers",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
     "Topic :: Multimedia :: Graphics",
     "Topic :: Text Processing :: Fonts",
+    "Typing :: Typed",
 ]
 dynamic = ["version"]
 dependencies = []
 
 [project.urls]
 Repository = "https://github.com/chiqui31/sazba"
+Changelog = "https://github.com/chiqui31/sazba/blob/main/CHANGELOG.md"
+Issues = "https://github.com/chiqui31/sazba/issues"
 
 [project.optional-dependencies]
 test = ["pytest>=7", "psd-tools>=1.9"]
+lint = ["mypy>=1.11", "ruff>=0.6"]
 
 [tool.maturin]
 manifest-path = "python/Cargo.toml"
 python-source = "python"
 module-name = "sazba._core"
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.mypy]
+strict = true
+files = ["python/sazba", "examples"]

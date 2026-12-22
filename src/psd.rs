@@ -45,8 +45,7 @@ const MAX_SIDE: u32 = 30_000;
 /// The largest canvas, in pixels: 256 megapixels, a safety limit.
 const MAX_CANVAS_PIXELS: u64 = 256 << 20;
 
-/// The longest layer name, in UTF-16 code units: Photoshop cuts longer ones, even inside a pair
-/// of surrogates. An emoji counts 2.
+/// The longest layer name Photoshop keeps whole, in UTF-16 code units: an emoji counts 2.
 const MAX_NAME_UNITS: usize = 255;
 
 /// The longest legacy layer name (the ASCII one before `luni`), in characters: Photoshop's.
@@ -67,7 +66,7 @@ const TEXT_GAMMA: f32 = 1.45;
 /// What a layer holds.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Content {
-    /// Pixels.
+    /// Pixels, kept without the fully transparent rows and columns around them.
     Raster(Image),
     /// Type: Photoshop draws it from the file's pixels, and sets it again when it is edited.
     Text(Text),
@@ -487,7 +486,7 @@ impl Document {
                 }
                 (image.left, image.top) = (x as i32, y as i32);
                 check_image(&name, &image)?;
-                (image, None)
+                (effects::render::cropped(image), None)
             }
             Content::Text(text) => {
                 let text = text.in_pixels(self.canvas.units()).map_err(in_layer)?;
@@ -722,7 +721,7 @@ impl Document {
                     .copied()
             })
             .collect();
-        Ok(effects::render::cropped(&Image {
+        Ok(effects::render::cropped(Image {
             left: x0 as i32,
             top: y0 as i32,
             width: (x1 - x0) as u32,
@@ -1065,8 +1064,8 @@ fn resource(out: &mut Out, id: u16, data: &[u8]) {
 }
 
 /// A layer's additional information block: signature, key, length and data, padded to 4 bytes.
-/// The padding is counted in the length, as Photoshop writes it: readers that skip exactly the
-/// length (Photopea) land on the next block.
+/// The padding is counted in the length, as Photoshop writes it, so that a reader that skips
+/// exactly the length lands on the next block.
 fn block(out: &mut Out, key: &[u8; 4], data: &[u8]) {
     let pad = (4 - data.len() % 4) % 4;
     out.bytes(b"8BIM");

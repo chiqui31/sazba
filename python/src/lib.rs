@@ -8,7 +8,9 @@ mod convert;
 mod names;
 mod objects;
 
-use pyo3::exceptions::{PyIndexError, PyValueError};
+use std::ffi::CString;
+
+use pyo3::exceptions::{PyIndexError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyList;
 
@@ -20,6 +22,14 @@ pyo3::create_exception!(
     FontError,
     PyValueError,
     "The font data could not be read, or the font is damaged or implausible."
+);
+
+pyo3::create_exception!(
+    sazba,
+    SazbaWarning,
+    PyUserWarning,
+    "Something in a layer that the PSD doesn't keep as given, such as characters the font has no \
+     glyph for: issued as the layer is added, and listed in `Document.warnings`."
 );
 
 /// The Python exception for `e`: `FontError` for a font, `ValueError` for a bad setting, and
@@ -39,6 +49,16 @@ pub(crate) fn offsets(text: &str, found: Vec<(usize, char)>) -> Vec<(usize, char
     (found.into_iter())
         .map(|(byte, c)| (text.get(..byte).map_or(0, |t| t.chars().count()), c))
         .collect()
+}
+
+/// `warning`'s message, with `characters`, those it lists, by their indexes as Python counts them.
+fn message(warning: &sazba::Warning, characters: &[(usize, char)]) -> String {
+    let mut message = warning.headline();
+    for (i, &(at, c)) in characters.iter().enumerate() {
+        let separator = if i == 0 { " " } else { ", " };
+        message += &format!("{separator}{} at index {at}", sazba::character_name(c));
+    }
+    message
 }
 
 /// A document: a canvas and layers, stacked in the order they are added, the first at the
@@ -92,19 +112,16 @@ impl Document {
             .collect()
     }
 
-    /// The warnings raised by the layers added so far, in the order they were added: each a
-    /// `sazba.Warning`.
+    /// The warnings about the layers added so far, in the order they were added: what the PSD
+    /// doesn't keep as given. Each is a message (`str(warning)`) with a `kind`, such as
+    /// `"missing_glyphs"` or `"overflow"`, the `layer`'s name, and the `characters` or the
+    /// `language` concerned, if any.
     #[getter]
     fn warnings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
-        let class = py.import("sazba")?.getattr("Warning")?;
+        let class = py.import("sazba._model")?.getattr("Warning")?;
         let out = PyList::empty(py);
         for (warning, characters) in self.document.warnings().iter().zip(&self.characters) {
-            // The characters by their indexes, as Python counts them.
-            let mut message = warning.headline();
-            for (i, &(at, c)) in characters.iter().enumerate() {
-                let separator = if i == 0 { " " } else { ", " };
-                message += &format!("{separator}{} at index {at}", sazba::character_name(c));
-            }
+            let message = message(warning, characters);
             let (kind, layer, language) = match warning {
                 sazba::Warning::FauxStyleInVariableFont { layer } => {
                     ("faux_style_in_variable_font", layer, None)
@@ -159,7 +176,8 @@ impl Document {
     }
 
     /// Adds `layer` on top of the others, or of those in its group. Its text is set and drawn here,
-    /// so that a layer that can't be written is refused now, not when the file is.
+    /// so that a layer that can't be written is refused now, not when the file is. What the PSD
+    /// doesn't keep as given is issued as a `SazbaWarning`, once the layer is added.
     fn add(&mut self, py: Python<'_>, layer: &Bound<'_, PyAny>) -> PyResult<()> {
         self.push(py, layer, false)
     }
@@ -241,9 +259,18 @@ impl Document {
             false => document.add(layer),
         })
         .map_err(error)?;
-        for warning in &self.document.warnings()[self.characters.len()..] {
+        let first = self.characters.len();
+        for warning in &self.document.warnings()[first..] {
             let found = warning.characters().to_vec();
             self.characters.push(offsets(&text, found));
+        }
+        // Last, as a filter can make a warning an exception.
+        let category = py.get_type::<SazbaWarning>();
+        for (warning, characters) in
+            (self.document.warnings().iter().zip(&self.characters)).skip(first)
+        {
+            let message = CString::new(message(warning, characters))?;
+            PyErr::warn(py, &category, &message, 1)?;
         }
         Ok(())
     }
@@ -261,7 +288,9 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<GroupId>()?;
     m.add_class::<Document>()?;
     m.add("FontError", m.py().get_type::<FontError>())?;
+    m.add("SazbaWarning", m.py().get_type::<SazbaWarning>())?;
     let languages: Vec<&str> = sazba::Language::NAMES.iter().map(|(n, _)| *n).collect();
     m.add("LANGUAGES", languages)?;
+    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     Ok(())
 }

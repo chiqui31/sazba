@@ -22,7 +22,9 @@ from ._core import (
     Image,
     Instance,
     Path,
+    SazbaWarning,
     Shape,
+    __version__,
 )
 from ._model import (
     Canvas,
@@ -46,7 +48,6 @@ from ._model import (
     Span,
     Stroke,
     Text,
-    Warning,
     Warp,
 )
 
@@ -78,10 +79,11 @@ __all__ = [
     "OuterGlow",
     "ParagraphStyle",
     "Path",
+    "SazbaWarning",
     "Shape",
     "Span",
     "Stroke",
     "Text",
-    "Warning",
     "Warp",
+    "__version__",
 ]

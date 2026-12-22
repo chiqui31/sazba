@@ -180,8 +180,9 @@ pub struct ParagraphStyle {
     /// and past them when its other spacings can't take the rest.
     pub word_spacing: [f32; 3],
     /// Letter spacing, a fraction of the font's space: minimum, desired and maximum, each from
-    /// -1 to 5. The desired spacing is added after each character, as tracking is; a justified
-    /// line moves it within its range once word spaces are at their limit, with glyph scaling.
+    /// -1 to 5. The desired spacing is added after each character, times its horizontal scale, as
+    /// tracking is; a justified line moves it within its range once word spaces are at their
+    /// limit, with glyph scaling.
     pub letter_spacing: [f32; 3],
     /// Glyph scaling, a fraction of the glyphs' width: minimum, desired and maximum, each from
     /// 0.5 to 2. Characters other than tabs are widened to the desired scale, their advances with

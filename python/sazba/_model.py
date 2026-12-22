@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, Literal, Optional, Sequence, Tuple, Union
+from typing import Any, ClassVar, Literal, TypeVar, get_args
 
 from ._core import LANGUAGES, Font, GroupId, Image, Instance, Path, Shape
 
-Color = Tuple[int, int, int]
+Color = tuple[int, int, int]
 
 
 def _choose(owner: object, name: str, choices: Sequence[str]) -> None:
@@ -47,17 +48,20 @@ def _tuple(owner: object, name: str) -> None:
     object.__setattr__(owner, name, tuple(getattr(owner, name)))
 
 
+_Settings = TypeVar("_Settings", bound="_Replace")
+
+
 class _Replace:
     """`replace`, for the settings."""
 
-    def replace(self, **changes):
+    def replace(self: _Settings, **changes: Any) -> _Settings:
         """A copy with `changes` made."""
-        return dataclasses.replace(self, **changes)
+        return dataclasses.replace(self, **changes)  # type: ignore[type-var]
 
 
-CAPS = ("normal", "small_caps", "all_caps")
-POSITIONS = ("normal", "superscript", "subscript")
-CHARACTER_ALIGNMENTS = (
+Caps = Literal["normal", "small_caps", "all_caps"]
+Position = Literal["normal", "superscript", "subscript"]
+CharacterAlignment = Literal[
     "default",
     "roman_baseline",
     "em_box_top",
@@ -65,18 +69,20 @@ CHARACTER_ALIGNMENTS = (
     "em_box_bottom",
     "icf_top",
     "icf_bottom",
-)
-JAPANESE_FORMS = (
+]
+JapaneseForms = Literal[
     "default",
     "traditional",
     "expert",
+    "jis78",
+    "jis83",
     "half_width",
     "third_width",
     "quarter_width",
     "full_width",
     "proportional_width",
-)
-DIGITS = ("default", "left_to_right_arabic", "right_to_left_arabic", "hindi", "farsi")
+]
+Digits = Literal["default", "left_to_right_arabic", "right_to_left_arabic", "hindi", "farsi"]
 
 
 @dataclass(frozen=True)
@@ -85,18 +91,21 @@ class CharacterStyle(_Replace):
 
     `font` is a `Font` (its default instance) or an `Instance`. `size` is 0.01 to 1296 points;
     `leading` is 0.01 to 5000 points, or `None` for automatic leading. `kerning` is `"metrics"`,
-    `"optical"` or a manual amount in 1/1000 em (-1000 to 10,000); `tracking` is in 1/1000 em
-    (-1000 to 10,000). The scales are 1 as designed, 0 to 10; `baseline_shift` is -1296 to 1296
-    points, up when positive. `stylistic_sets` lists set numbers, 1 for `ss01` to 20 for `ss20`.
-    `no_break` keeps consecutive characters with it on one line; when no line fits them, they and
-    the text after them are hidden, with an `"overflow"` warning. `tsume` is 0 to 1; `diacritics`
-    moves Arabic marks right and away from the baseline, in 1/1000 em, each -1000 to 1000.
+    `"optical"` or a manual amount in 1/1000 em (-1000 to 10,000); `tracking` is in 1/1000 em (-1000
+    to 10,000); both are multiplied by the horizontal scale, but manual kerning down a column by the
+    vertical one. The scales are 1 as designed, 0 to 10; in a column, the horizontal one widens the
+    characters across it and the vertical one stretches them down it, turned or upright.
+    `baseline_shift` is -1296 to 1296 points, up when positive. `stylistic_sets` lists set numbers,
+    1 for `ss01` to 20 for `ss20`. `no_break` keeps consecutive characters with it on one line; when
+    no line fits them, they and the text after them are hidden, with an `"overflow"` warning.
+    `tsume` is 0 to 1; `diacritics` moves Arabic marks right and away from the baseline, in 1/1000
+    em, each -1000 to 1000.
     """
 
-    font: Union[Font, Instance]
+    font: Font | Instance
     size: float
-    leading: Optional[float] = None
-    kerning: Union[Literal["metrics", "optical"], int] = "metrics"
+    leading: float | None = None
+    kerning: Literal["metrics", "optical"] | int = "metrics"
     tracking: int = 0
     vertical_scale: float = 1.0
     horizontal_scale: float = 1.0
@@ -106,8 +115,8 @@ class CharacterStyle(_Replace):
     no_break: bool = False
     faux_bold: bool = False
     faux_italic: bool = False
-    caps: str = "normal"
-    position: str = "normal"
+    caps: Caps = "normal"
+    position: Position = "normal"
     underline: bool = False
     strikethrough: bool = False
     ordinals: bool = False
@@ -119,16 +128,16 @@ class CharacterStyle(_Replace):
     swash: bool = False
     stylistic_alternates: bool = False
     titling_alternates: bool = False
-    stylistic_sets: Tuple[int, ...] = ()
+    stylistic_sets: Sequence[int] = ()
     tsume: float = 0.0
     tate_chu_yoko: bool = False
     standard_vertical_roman: bool = True
-    alignment: str = "default"
+    alignment: CharacterAlignment = "default"
     proportional_metrics: bool = False
     kana: bool = False
-    japanese_forms: str = "default"
-    diacritics: Tuple[int, int] = (0, 0)
-    digits: str = "default"
+    japanese_forms: JapaneseForms = "default"
+    diacritics: tuple[int, int] = (0, 0)
+    digits: Digits = "default"
 
     def __post_init__(self) -> None:
         if not isinstance(self.font, (Font, Instance)):
@@ -138,11 +147,11 @@ class CharacterStyle(_Replace):
         if isinstance(self.kerning, str):
             _choose(self, "kerning", ("metrics", "optical"))
         _choose(self, "language", LANGUAGES)
-        _choose(self, "caps", CAPS)
-        _choose(self, "position", POSITIONS)
-        _choose(self, "alignment", CHARACTER_ALIGNMENTS)
-        _choose(self, "japanese_forms", JAPANESE_FORMS)
-        _choose(self, "digits", DIGITS)
+        _choose(self, "caps", get_args(Caps))
+        _choose(self, "position", get_args(Position))
+        _choose(self, "alignment", get_args(CharacterAlignment))
+        _choose(self, "japanese_forms", get_args(JapaneseForms))
+        _choose(self, "digits", get_args(Digits))
         _color(self, "color")
         _tuple(self, "stylistic_sets")
         _tuple(self, "diacritics")
@@ -166,15 +175,25 @@ class Hyphenation(_Replace):
     capitalized: bool = True
 
 
-ALIGNMENTS = (
-    "left",
-    "center",
-    "right",
-    "justify_left",
-    "justify_center",
-    "justify_right",
-    "justify_all",
-)
+Alignment = Literal[
+    "left", "center", "right", "justify_left", "justify_center", "justify_right", "justify_all"
+]
+
+
+Composer = Literal["single_line", "every_line"]
+Kinsoku = Literal["none", "hard", "soft"]
+KinsokuOrder = Literal["push_in_first", "push_out_first", "push_out_only"]
+Mojikumi = Literal[
+    "none",
+    "yakumono_hankaku",
+    "yakumono_zenkaku",
+    "gyomatsu_yakumono_hankaku",
+    "gyomatsu_yakumono_zenkaku",
+]
+LeadingType = Literal["bottom_to_bottom", "top_to_top"]
+Burasagari = Literal["none", "regular", "force"]
+Direction = Literal["left_to_right", "right_to_left"]
+KashidaWidth = Literal["none", "short", "medium", "long", "stylistic"]
 
 
 @dataclass(frozen=True)
@@ -187,62 +206,66 @@ class ParagraphStyle(_Replace):
     size.
     """
 
-    alignment: str = "left"
+    alignment: Alignment = "left"
     start_indent: float = 0.0
     end_indent: float = 0.0
     first_line_indent: float = 0.0
     space_before: float = 0.0
     space_after: float = 0.0
     hyphenation: Hyphenation = field(default_factory=Hyphenation)
-    composer: str = "every_line"
+    composer: Composer = "every_line"
     roman_hanging: bool = False
-    word_spacing: Tuple[float, float, float] = (0.8, 1.0, 1.33)
-    letter_spacing: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-    glyph_scaling: Tuple[float, float, float] = (1.0, 1.0, 1.0)
+    word_spacing: tuple[float, float, float] = (0.8, 1.0, 1.33)
+    letter_spacing: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    glyph_scaling: tuple[float, float, float] = (1.0, 1.0, 1.0)
     auto_leading: float = 1.2
-    kinsoku: str = "none"
-    kinsoku_order: str = "push_in_first"
-    mojikumi: str = "none"
-    leading_type: str = "bottom_to_bottom"
-    burasagari: str = "none"
-    direction: str = "left_to_right"
-    kashida_width: str = "medium"
+    kinsoku: Kinsoku = "none"
+    kinsoku_order: KinsokuOrder = "push_in_first"
+    mojikumi: Mojikumi = "none"
+    leading_type: LeadingType = "bottom_to_bottom"
+    burasagari: Burasagari = "none"
+    direction: Direction = "left_to_right"
+    kashida_width: KashidaWidth = "medium"
 
     def __post_init__(self) -> None:
-        _choose(self, "alignment", ALIGNMENTS)
-        _choose(self, "composer", ("single_line", "every_line"))
-        _choose(self, "kinsoku", ("none", "hard", "soft"))
-        _choose(self, "kinsoku_order", ("push_in_first", "push_out_first", "push_out_only"))
-        _choose(
-            self,
-            "mojikumi",
-            (
-                "none",
-                "yakumono_hankaku",
-                "yakumono_zenkaku",
-                "gyomatsu_yakumono_hankaku",
-                "gyomatsu_yakumono_zenkaku",
-            ),
-        )
-        _choose(self, "leading_type", ("bottom_to_bottom", "top_to_top"))
-        _choose(self, "burasagari", ("none", "regular", "force"))
-        _choose(self, "direction", ("left_to_right", "right_to_left"))
-        _choose(self, "kashida_width", ("none", "short", "medium", "long", "stylistic"))
+        _choose(self, "alignment", get_args(Alignment))
+        _choose(self, "composer", get_args(Composer))
+        _choose(self, "kinsoku", get_args(Kinsoku))
+        _choose(self, "kinsoku_order", get_args(KinsokuOrder))
+        _choose(self, "mojikumi", get_args(Mojikumi))
+        _choose(self, "leading_type", get_args(LeadingType))
+        _choose(self, "burasagari", get_args(Burasagari))
+        _choose(self, "direction", get_args(Direction))
+        _choose(self, "kashida_width", get_args(KashidaWidth))
         for name in ("word_spacing", "letter_spacing", "glyph_scaling"):
             _tuple(self, name)
 
 
+FirstBaselineMode = Literal["ascent", "cap_height", "leading", "x_height"]
+
+
 @dataclass(frozen=True)
 class FirstBaseline(_Replace):
-    """Where a box's first baseline goes, below its top: what sets the distance (`"ascent"`,
-    `"cap_height"`, `"leading"` or `"x_height"`) or, when more than 0, the distance itself in
-    pixels."""
+    """Where a box's first baseline goes, below its top: what sets the distance (`mode`) or, when
+    more than 0, the distance itself in pixels (`offset`).
 
-    mode: str = "ascent"
+    `mode` is a measure of the first line's characters, the largest of them, each at its size:
+
+    * `"ascent"`: the top of `d`, `Metrics.d_height`, with half the stroke faux bold adds. Not
+      `Metrics.ascent`, whose value is different in most fonts;
+    * `"cap_height"`: `Metrics.cap_height`;
+    * `"leading"`: the line's leading;
+    * `"x_height"`: `Metrics.x_height`.
+
+    In vertical type the first column's center goes that far inside the box's right edge, less half
+    the largest cap height, or with `"leading"` half the largest size.
+    """
+
+    mode: FirstBaselineMode = "ascent"
     offset: float = 0.0
 
     def __post_init__(self) -> None:
-        _choose(self, "mode", ("ascent", "cap_height", "leading", "x_height"))
+        _choose(self, "mode", get_args(FirstBaselineMode))
 
 
 class Frame:
@@ -282,11 +305,11 @@ class Frame:
         kind: ClassVar[str] = "path"
         path: Path
         start: float = 0.0
-        end: Optional[float] = None
+        end: float | None = None
         flip: bool = False
 
 
-WARP_STYLES = (
+WarpStyle = Literal[
     "arc",
     "arc_lower",
     "arc_upper",
@@ -302,7 +325,10 @@ WARP_STYLES = (
     "inflate",
     "squeeze",
     "twist",
-)
+]
+
+
+Orientation = Literal["horizontal", "vertical"]
 
 
 @dataclass(frozen=True)
@@ -311,15 +337,15 @@ class Warp(_Replace):
     percentages, -100 to 100; `orientation` says whether the style runs across the text box or
     down it."""
 
-    style: str
+    style: WarpStyle
     bend: float
     horizontal_distortion: float = 0.0
     vertical_distortion: float = 0.0
-    orientation: str = "horizontal"
+    orientation: Orientation = "horizontal"
 
     def __post_init__(self) -> None:
-        _choose(self, "style", WARP_STYLES)
-        _choose(self, "orientation", ("horizontal", "vertical"))
+        _choose(self, "style", get_args(WarpStyle))
+        _choose(self, "orientation", get_args(Orientation))
 
 
 @dataclass(frozen=True)
@@ -328,6 +354,9 @@ class Span(_Replace):
 
     text: str
     style: CharacterStyle
+
+
+AntiAlias = Literal["none", "sharp", "crisp", "strong", "smooth"]
 
 
 @dataclass(frozen=True, init=False)
@@ -346,53 +375,56 @@ class Text(_Replace):
     or a turn.
     """
 
-    spans: Tuple[Span, ...]
-    paragraphs: Tuple[ParagraphStyle, ...]
-    anti_alias: str
-    orientation: str
-    frame: Union[Frame.Point, Frame.Box, Frame.Shape, Frame.Path]
-    warp: Optional[Warp]
-    transform: Tuple[float, float, float, float]
+    spans: tuple[Span, ...]
+    paragraphs: tuple[ParagraphStyle, ...]
+    anti_alias: AntiAlias
+    orientation: Orientation
+    frame: Frame.Point | Frame.Box | Frame.Shape | Frame.Path
+    warp: Warp | None
+    transform: tuple[float, float, float, float]
 
     def __init__(
         self,
-        text: Union[str, Sequence[Span]],
-        style: Optional[CharacterStyle] = None,
+        text: str | Sequence[Span],
+        style: CharacterStyle | None = None,
         *,
         paragraphs: Sequence[ParagraphStyle] = (),
-        anti_alias: str = "smooth",
-        orientation: str = "horizontal",
-        frame: Union[Frame.Point, Frame.Box, Frame.Shape, Frame.Path, None] = None,
-        warp: Optional[Warp] = None,
-        transform: Tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0),
+        anti_alias: AntiAlias = "smooth",
+        orientation: Orientation = "horizontal",
+        frame: Frame.Point | Frame.Box | Frame.Shape | Frame.Path | None = None,
+        warp: Warp | None = None,
+        transform: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0),
     ) -> None:
         if isinstance(text, str):
             if style is None:
                 raise TypeError("Text needs a style for its text")
-            spans: Tuple[Span, ...] = (Span(text, style),)
+            spans: tuple[Span, ...] = (Span(text, style),)
         else:
             if style is not None:
                 raise TypeError("Text takes a style only with a string")
             spans = tuple(text)
         if not spans:
             raise ValueError("Text needs at least one span")
-        set_ = lambda name, value: object.__setattr__(self, name, value)  # noqa: E731
+
+        def set_(name: str, value: object) -> None:
+            object.__setattr__(self, name, value)
+
         set_("spans", spans)
         set_("paragraphs", tuple(paragraphs))
         set_("anti_alias", anti_alias)
         set_("orientation", orientation)
         set_("frame", Frame.Point() if frame is None else frame)
         set_("warp", warp)
-        transform = tuple(transform)
-        if len(transform) != 4 or not all(
-            isinstance(v, (int, float)) and not isinstance(v, bool) for v in transform
+        values = tuple(transform)
+        if len(values) != 4 or not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool) for v in values
         ):
-            raise TypeError(f"Text.transform must be 4 numbers, not {transform!r}")
-        set_("transform", tuple(float(v) for v in transform))
-        _choose(self, "anti_alias", ("none", "sharp", "crisp", "strong", "smooth"))
-        _choose(self, "orientation", ("horizontal", "vertical"))
+            raise TypeError(f"Text.transform must be 4 numbers, not {values!r}")
+        set_("transform", tuple(float(v) for v in values))
+        _choose(self, "anti_alias", get_args(AntiAlias))
+        _choose(self, "orientation", get_args(Orientation))
 
-    def replace(self, **changes) -> "Text":
+    def replace(self, **changes: Any) -> Text:
         """A copy with `changes` made."""
         fields = {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
         fields.update(changes)
@@ -403,28 +435,28 @@ class Text(_Replace):
         """The text of every span, in order."""
         return "".join(span.text for span in self.spans)
 
-    def then(self, text: str, style: CharacterStyle) -> "Text":
+    def then(self, text: str, style: CharacterStyle) -> Text:
         """A copy with `text` in `style` added at the end."""
         return self.replace(spans=self.spans + (Span(text, style),))
 
-    def in_box(self, width: float, height: float) -> "Text":
+    def in_box(self, width: float, height: float) -> Text:
         """A copy in a box `width` by `height` pixels (Paragraph Type)."""
         return self.replace(frame=Frame.Box(width, height))
 
-    def in_shape(self, shape: Shape) -> "Text":
+    def in_shape(self, shape: Shape) -> Text:
         """A copy in `shape` (Area Type)."""
         return self.replace(frame=Frame.Shape(shape))
 
-    def on_path(self, path: Path) -> "Text":
+    def on_path(self, path: Path) -> Text:
         """A copy along `path` (Type on a Path), from its first point to its end or once round
         it."""
         return self.replace(frame=Frame.Path(path))
 
-    def paragraph(self, style: ParagraphStyle) -> "Text":
+    def paragraph(self, style: ParagraphStyle) -> Text:
         """A copy with every paragraph in `style`."""
         return self.replace(paragraphs=(style,))
 
-    def rotated(self, degrees: float) -> "Text":
+    def rotated(self, degrees: float) -> Text:
         """A copy turned `degrees` clockwise about where the layer is placed, after its
         transform."""
         sin, cos = math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
@@ -438,7 +470,7 @@ class Text(_Replace):
         return self.replace(transform=turned)
 
 
-BLEND_MODES = ("normal", "multiply", "screen", "overlay")
+BlendMode = Literal["normal", "multiply", "screen", "overlay"]
 
 
 @dataclass(frozen=True)
@@ -457,20 +489,26 @@ class Contour(_Replace):
     `contour` of `None` is linear."""
 
     name: str
-    points: Tuple[ContourPoint, ...]
+    points: Sequence[ContourPoint]
 
     def __post_init__(self) -> None:
         _tuple(self, "points")
 
 
+class Effect(_Replace):
+    """A layer effect: a `DropShadow`, an `OuterGlow` or a `Stroke`."""
+
+    kind: ClassVar[str]
+
+
 @dataclass(frozen=True)
-class DropShadow(_Replace):
+class DropShadow(Effect):
     """A drop shadow, with Photoshop's defaults: black, Multiply at 35 %, lit by the global
     light, 3 pixels away and 7 pixels wide."""
 
     kind: ClassVar[str] = "drop_shadow"
     enabled: bool = True
-    blend: str = "multiply"
+    blend: BlendMode = "multiply"
     color: Color = (0, 0, 0)
     opacity: float = 0.35
     angle: float = 90.0
@@ -478,59 +516,62 @@ class DropShadow(_Replace):
     distance: float = 3.0
     spread: float = 0.0
     size: float = 7.0
-    contour: Optional[Contour] = None
+    contour: Contour | None = None
     anti_alias: bool = False
     noise: float = 0.0
     knocks_out: bool = True
 
     def __post_init__(self) -> None:
-        _choose(self, "blend", BLEND_MODES)
+        _choose(self, "blend", get_args(BlendMode))
         _color(self, "color")
 
 
+GlowTechnique = Literal["softer", "precise"]
+
+
 @dataclass(frozen=True)
-class OuterGlow(_Replace):
+class OuterGlow(Effect):
     """An outer glow, with Photoshop's defaults: white, Screen at 35 %, Softer, 7 pixels
     wide."""
 
     kind: ClassVar[str] = "outer_glow"
     enabled: bool = True
-    blend: str = "screen"
+    blend: BlendMode = "screen"
     color: Color = (255, 255, 255)
     opacity: float = 0.35
-    technique: str = "softer"
+    technique: GlowTechnique = "softer"
     spread: float = 0.0
     size: float = 7.0
-    contour: Optional[Contour] = None
+    contour: Contour | None = None
     anti_alias: bool = False
     range: float = 0.5
     noise: float = 0.0
 
     def __post_init__(self) -> None:
-        _choose(self, "blend", BLEND_MODES)
-        _choose(self, "technique", ("softer", "precise"))
+        _choose(self, "blend", get_args(BlendMode))
+        _choose(self, "technique", get_args(GlowTechnique))
         _color(self, "color")
 
 
+StrokePosition = Literal["outside", "inside", "center"]
+
+
 @dataclass(frozen=True)
-class Stroke(_Replace):
+class Stroke(Effect):
     """A stroke, with Photoshop's defaults: black, Normal at 100 %, 1 pixel inside."""
 
     kind: ClassVar[str] = "stroke"
     enabled: bool = True
-    blend: str = "normal"
+    blend: BlendMode = "normal"
     color: Color = (0, 0, 0)
     opacity: float = 1.0
     size: float = 1.0
-    position: str = "inside"
+    position: StrokePosition = "inside"
 
     def __post_init__(self) -> None:
-        _choose(self, "blend", BLEND_MODES)
-        _choose(self, "position", ("outside", "inside", "center"))
+        _choose(self, "blend", get_args(BlendMode))
+        _choose(self, "position", get_args(StrokePosition))
         _color(self, "color")
-
-
-Effect = Union[DropShadow, OuterGlow, Stroke]
 
 
 @dataclass(frozen=True)
@@ -556,12 +597,12 @@ class Group(_Replace):
     group can lock only `artboards` and `all`, as in Photoshop.
     """
 
-    name: Optional[str] = None
+    name: str | None = None
     opacity: float = 1.0
     visible: bool = True
     open: bool = True
     lock: Lock = field(default_factory=Lock)
-    group: Optional[GroupId] = None
+    group: GroupId | None = None
 
 
 @dataclass(frozen=True)
@@ -573,6 +614,9 @@ class GlobalLight(_Replace):
     altitude: float = 30.0
 
 
+TypeUnit = Literal["pixels", "points"]
+
+
 @dataclass(frozen=True)
 class Canvas(_Replace):
     """A document's size in pixels (1 to 30,000 a side), resolution in pixels per inch, type
@@ -581,11 +625,11 @@ class Canvas(_Replace):
     width: int
     height: int
     ppi: float = 72.0
-    type_unit: str = "pixels"
+    type_unit: TypeUnit = "pixels"
     global_light: GlobalLight = field(default_factory=GlobalLight)
 
     def __post_init__(self) -> None:
-        _choose(self, "type_unit", ("pixels", "points"))
+        _choose(self, "type_unit", get_args(TypeUnit))
 
 
 @dataclass(frozen=True)
@@ -596,17 +640,17 @@ class Layer(_Replace):
     `position` is in pixels from the canvas's top left corner: an image's top left corner, in
     whole pixels, or text's point, or the top left corner of its box or of its shape's or path's
     bounds. Without a name, a type layer is named by its text, and a raster layer "Layer" and its
-    number.
+    number. An image is kept without the fully transparent rows and columns around it.
     """
 
-    content: Union[Image, Text]
-    position: Tuple[float, float] = (0.0, 0.0)
-    name: Optional[str] = None
+    content: Image | Text
+    position: tuple[float, float] = (0.0, 0.0)
+    name: str | None = None
     opacity: float = 1.0
     visible: bool = True
     lock: Lock = field(default_factory=Lock)
-    effects: Tuple[Effect, ...] = ()
-    group: Optional[GroupId] = None
+    effects: Sequence[Effect] = ()
+    group: GroupId | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, (Image, Text)):
@@ -615,12 +659,12 @@ class Layer(_Replace):
         _tuple(self, "effects")
 
     @staticmethod
-    def image(image: Image, position: Tuple[float, float] = (0.0, 0.0), **settings) -> "Layer":
+    def image(image: Image, position: tuple[float, float] = (0.0, 0.0), **settings: Any) -> Layer:
         """A raster layer of `image` at `position`."""
         return Layer(image, position, **settings)
 
     @staticmethod
-    def text(text: Text, position: Tuple[float, float] = (0.0, 0.0), **settings) -> "Layer":
+    def text(text: Text, position: tuple[float, float] = (0.0, 0.0), **settings: Any) -> Layer:
         """A type layer of `text` at `position`."""
         return Layer(text, position, **settings)
 
@@ -650,7 +694,7 @@ class Layout:
     in the order of the text (columns, in vertical type), and whether text is hidden for not
     fitting in its frame (`overflow`)."""
 
-    lines: Tuple[LayoutLine, ...]
+    lines: tuple[LayoutLine, ...]
     overflow: bool
 
     def __post_init__(self) -> None:
@@ -663,7 +707,8 @@ class Metrics:
     Distances below the baseline (`descent`, `underline_position`, the bottoms) are positive.
 
     `ascent`, `descent` and `line_gap` come from `source`: `"typo"` (OS/2), `"hhea"` or
-    `"bounding_box"`. The heights are the tops of `X`, `x` and `d`; `em_box_top` is the top of
+    `"bounding_box"`. A box's first baseline goes by `d_height`, not `ascent` (see
+    `FirstBaseline`). The heights are the tops of `X`, `x` and `d`; `em_box_top` is the top of
     one em centered on half the cap height the font declares. The underline's position is its
     center, placed against `underline_bbox_bottom` (see `underline_center`).
     """
@@ -682,7 +727,7 @@ class Metrics:
     underline_bbox_bottom: float
 
     @property
-    def underline_center(self) -> Optional[float]:
+    def underline_center(self) -> float | None:
         """The underline's center, below the baseline: halfway between its position and the
         bottom it is placed against. `None` when the position is below that bottom: no underline
         is drawn."""
@@ -721,8 +766,8 @@ class Warning:
     kind: str
     layer: str
     message: str
-    characters: Tuple[Tuple[int, str], ...] = ()
-    language: Optional[str] = None
+    characters: tuple[tuple[int, str], ...] = ()
+    language: str | None = None
 
     def __post_init__(self) -> None:
         _tuple(self, "characters")

@@ -10,7 +10,9 @@ use super::fonts::FontList;
 use super::props::{character, engine_dict, paragraph};
 use super::runs::{manual_kerns, paragraph_runs, written_text};
 use super::write::Out;
-use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, written};
+use crate::layout::{
+    POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, paragraph_style, vertical, written,
+};
 use crate::text::{Set, Text};
 use crate::{
     AntiAlias, CharacterStyle, Frame, Orientation, ParagraphStyle, Result, Warp, WarpStyle,
@@ -138,10 +140,15 @@ fn engine_data(t: &Text) -> Result<E> {
 
     let (runs, lengths): (Vec<E>, Vec<E>) = engine_style_runs(t)
         .into_iter()
-        .map(|(span, kerned, n)| {
+        .map(|(run, n)| {
+            let (span, kerned) = (run.span, run.kerned);
+            let mut style = t.spans[span].style.clone();
+            if run.swapped {
+                std::mem::swap(&mut style.horizontal_scale, &mut style.vertical_scale);
+            }
             let style = engine_dict(character(
                 font_of[span],
-                &t.spans[span].style,
+                &style,
                 kerned,
                 t.orientation == Orientation::Vertical,
             ));
@@ -324,27 +331,52 @@ fn engine_data(t: &Text) -> Result<E> {
     ]))
 }
 
-/// The EngineData style runs of the written text: each one's span, the manual kerning of the pair
-/// its first character ends (see [`manual_kerns`]), and its length in UTF-16 units.
+/// An EngineData style run: its span, the manual kerning of the pair its first character ends (see
+/// [`manual_kerns`]), and whether its scales are written swapped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct EngineRun {
+    span: usize,
+    kerned: Option<i64>,
+    swapped: bool,
+}
+
+/// The EngineData style runs of the written text, each with its length in UTF-16 units.
+///
+/// EngineData gives an upright character in a column its scales swapped: the horizontal one runs
+/// down the column. `Txt2` gives them as they are set.
 ///
 /// EngineData keeps a manual kern on the pair's second character, and a run's kern applies to
 /// its first character only. So a character ending a pair with a kern other than 0 starts a run,
 /// as does a character whose pair is kerned differently from the previous character's.
-fn engine_style_runs(t: &Text) -> Vec<(usize, Option<i64>, usize)> {
+fn engine_style_runs(t: &Text) -> Vec<(EngineRun, usize)> {
     let kerns = manual_kerns(t);
     let mut chars: Vec<(usize, char)> = written(&t.spans).iter().map(|w| (w.span, w.c)).collect();
     // The final `\r` belongs to the last span with text.
     chars.push((chars.last().map_or(0, |&(span, _)| span), '\r'));
-    let mut runs: Vec<(usize, Option<i64>, usize)> = Vec::new();
+    let mut runs: Vec<(EngineRun, usize)> = Vec::new();
+    let mut previous = None;
     for (j, (span, c)) in chars.into_iter().enumerate() {
         let kerned = j
             .checked_sub(1)
             .and_then(|i| kerns.get(i).copied().flatten());
+        let swapped = t.spans.get(span).is_some_and(|s| {
+            let style = &s.style;
+            let rotate = !style.standard_vertical_roman;
+            let upright = t.orientation == Orientation::Vertical
+                && (style.tate_chu_yoko || vertical::upright(c, &style.font, rotate, previous));
+            previous = Some(upright);
+            upright && style.horizontal_scale != style.vertical_scale
+        });
+        let run = EngineRun {
+            span,
+            kerned,
+            swapped,
+        };
         match runs.last_mut() {
-            Some(run) if run.0 == span && run.1 == kerned && kerned.is_none_or(|k| k == 0) => {
-                run.2 += c.len_utf16();
+            Some(last) if last.0 == run && kerned.is_none_or(|k| k == 0) => {
+                last.1 += c.len_utf16();
             }
-            _ => runs.push((span, kerned, c.len_utf16())),
+            _ => runs.push((run, c.len_utf16())),
         }
     }
     runs

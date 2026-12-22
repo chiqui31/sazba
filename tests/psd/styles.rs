@@ -1,9 +1,9 @@
 //! Character styles: spans, and the settings that change the layout (font, size, color, tracking,
-//! tracking, scales, baseline shift, ligatures).
+//! scales, baseline shift, ligatures).
 
 use super::reader::Engine;
 use super::{advance, instance, near, noto, one, runs, written};
-use sazba::{Canvas, CharacterStyle, Document, Layer, Span, Text};
+use sazba::{Canvas, CharacterStyle, Document, Kerning, Layer, Orientation, Span, Text};
 
 #[test]
 fn each_span_is_a_style_run_and_is_drawn_in_its_color() {
@@ -102,6 +102,78 @@ fn tracking_is_added_after_each_character_but_the_last() {
     );
     assert!(near(tracked.ink[2] - plain.ink[2], 6.0 * 4.0));
     assert_eq!(runs(&tracked)[0].1.at("Tracking"), &Engine::Int(100));
+}
+
+/// How long "HOHO" is in Noto Sans at 40 px, `scales` its horizontal and vertical scales, on a line
+/// or down a column, its letters turned.
+fn length(orientation: Orientation, scales: (f32, f32), tracking: i32, kerning: i32) -> f64 {
+    let style = CharacterStyle {
+        tracking,
+        kerning: Kerning::Manual(kerning),
+        horizontal_scale: scales.0,
+        vertical_scale: scales.1,
+        standard_vertical_roman: false,
+        ..CharacterStyle::new(noto(), 40.0)
+    };
+    let text = Text {
+        orientation,
+        ..Text::new("HOHO", style)
+    };
+    let document = Document::new(Canvas::new(100, 100)).unwrap();
+    let line = &document.layout(&text).unwrap().lines[0];
+    line.end - line.start
+}
+
+#[test]
+fn tracking_goes_by_the_horizontal_scale_and_kerning_by_the_scale_along_the_line() {
+    let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+    for orientation in [Orientation::Horizontal, Orientation::Vertical] {
+        let length = |scales, tracking, kerning| length(orientation, scales, tracking, kerning);
+        let plain = length((1.0, 1.0), 0, 0);
+        for (h, v) in [(0.6, 1.0), (1.0, 2.0), (0.6, 2.0)] {
+            let along = match orientation {
+                Orientation::Horizontal => f64::from(h),
+                Orientation::Vertical => f64::from(v),
+            };
+            let scaled = length((h, v), 0, 0);
+            assert!(near(scaled, plain * along), "{scaled}");
+            // 100/1000 em of 40 px between four letters.
+            assert!(near(length((h, v), 100, 0) - scaled, 12.0 * f64::from(h)));
+            assert!(near(length((h, v), 0, 100) - scaled, 12.0 * along));
+        }
+    }
+}
+
+#[test]
+fn upright_characters_have_their_scales_swapped_in_engine_data() {
+    let style = CharacterStyle {
+        horizontal_scale: 2.0,
+        standard_vertical_roman: false,
+        ..CharacterStyle::new(instance("NotoSansJP-Regular.ttf"), 40.0)
+    };
+    let w = written(Text {
+        orientation: Orientation::Vertical,
+        ..Text::new("港はHO", style.clone()).then(
+            "12",
+            CharacterStyle {
+                tate_chu_yoko: true,
+                ..style
+            },
+        )
+    });
+    let scales = |i: usize| {
+        let (n, sheet) = &runs(&w)[i];
+        (
+            *n,
+            sheet.at("HorizontalScale").clone(),
+            sheet.at("VerticalScale").clone(),
+        )
+    };
+    let (one, two) = (Engine::Real(1.0), Engine::Real(2.0));
+    assert_eq!(scales(0), (2, one.clone(), two.clone()));
+    assert_eq!(scales(1), (2, two.clone(), one.clone()));
+    // A Tate-Chu-Yoko block is upright.
+    assert_eq!(scales(2), (3, one, two));
 }
 
 #[test]

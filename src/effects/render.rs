@@ -715,11 +715,11 @@ pub(crate) fn bake(
         pixels: vec![0; width * height * 4],
     };
     draw(image, effects, light, opacity, gamma, &mut canvas)?;
-    Ok(cropped(&canvas))
+    Ok(cropped(canvas))
 }
 
 /// `image` cropped to its pixels that aren't transparent; empty when none are.
-pub(crate) fn cropped(image: &Image) -> Image {
+pub(crate) fn cropped(image: Image) -> Image {
     let w = image.width as usize;
     let mut ink = (usize::MAX, usize::MAX, 0, 0);
     for (i, p) in image.pixels.chunks_exact(4).enumerate() {
@@ -736,6 +736,9 @@ pub(crate) fn cropped(image: &Image) -> Image {
     let (x0, y0, x1, y1) = ink;
     if x1 == 0 {
         return Image::default();
+    }
+    if (x0, y0, x1, y1) == (0, 0, w, image.height as usize) {
+        return image;
     }
     let pixels = (y0..y1)
         .flat_map(|y| {

@@ -113,6 +113,8 @@ fn missing_characters_are_reported_at_their_offsets() {
     assert_eq!(f.missing("A\n漢"), vec![(2, '漢')]);
     // Nor are invisible format characters: a zero-width joiner, a variation selector.
     assert_eq!(f.missing("a\u{200D}b\u{FE0F}"), vec![]);
+    // Tabs and line breaks aren't drawn; other controls are, as the missing-glyph box.
+    assert_eq!(f.missing("a\t\u{1}\r"), vec![(2, '\u{1}')]);
 }
 
 #[test]

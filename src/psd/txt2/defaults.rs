@@ -7,7 +7,7 @@
 
 use super::super::engine_data::{Value as E, dict, real, reals};
 use crate::Kinsoku;
-use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE};
+use crate::layout::{POSITION_SHIFT, POSITION_SIZE, SMALL_CAPS_SIZE, TAB_STOPS};
 
 /// A string.
 fn s(v: &str) -> E {
@@ -177,7 +177,7 @@ pub(super) fn paragraph() -> E {
         ("28", nil()),
         ("29", E::Bool(false)),
         ("30", dict([])),
-        ("31", real(36.0)),
+        ("31", real(TAB_STOPS)),
         ("32", dict([])),
         ("33", int(0)),
         ("34", int(7)),

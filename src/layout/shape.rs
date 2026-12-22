@@ -376,8 +376,8 @@ mod tests {
 
     #[test]
     fn east_asian_text_is_shaped_without_contextual_alternates() {
-        // Noto Sans KR's `calt` sets a space between two syllables 0.28 em wide; Photoshop keeps
-        // the space's own 0.224 em.
+        // Noto Sans KR's `calt` would set the space between two syllables 0.28 em wide: left out,
+        // the space keeps its own 0.224 em.
         let glyphs = shaped("NotoSansKR-Regular.ttf", "가 나", &[("calt", 1)]);
         assert!((glyphs[1].advance - 0.224).abs() < 1e-6, "{glyphs:?}");
         // Spaces, digits and punctuation join the script before them.

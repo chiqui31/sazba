@@ -150,8 +150,9 @@ impl Font {
     }
 
     /// The characters of `text` the font has no glyph for, each with its index in `text`.
-    /// Characters that are never drawn (controls, line breaks, invisible format characters) are
-    /// never missing.
+    /// Characters that are never drawn (tabs, line breaks, invisible format characters) are never
+    /// missing. Other control characters are drawn as any other: as the missing-glyph box in a
+    /// font without them.
     fn missing(&self, text: &str) -> Vec<(usize, char)> {
         offsets(text, self.0.missing(text))
     }
@@ -356,8 +357,10 @@ impl Path {
     }
 }
 
-/// A closed shape text is set in (Area Type): cubic Bézier curves as for a `Path`, the last
-/// ending where the first starts. Fails as a path does, or when the shape isn't closed.
+/// A closed shape text is set in (Area Type): cubic Bézier curves as for a `Path`, closed by
+/// a straight line if the last doesn't end where the first starts. Fails when there are no curves
+/// or more than 4096, a point isn't finite, a curve doesn't start where the one before ends, or
+/// the shape has no width or no height.
 #[pyclass(module = "sazba", name = "Shape", frozen, eq, from_py_object)]
 #[derive(Clone, PartialEq)]
 pub(crate) struct Shape(pub(crate) sazba::Shape);

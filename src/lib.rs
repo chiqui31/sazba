@@ -1,6 +1,45 @@
-//! Sazba: text rendering from OpenType/TrueType fonts with PSD export (Photoshop-compatible).
+//! Photoshop-compatible text layout and rendering, with layered PSD export.
 //!
-//! Every module is private; what a user names is re-exported at the crate root.
+//! A [`Text`] is spans of characters, each in a [`CharacterStyle`], and its paragraphs'
+//! [`ParagraphStyle`]s, set in a [`Frame`]: from a point, in a box or a shape, or along a path.
+//! A [`Layer`] places it, or an [`Image`], in a [`Document`], which is written as a PSD file whose
+//! text stays editable in Photoshop:
+//!
+//! ```
+//! # fn main() -> sazba::Result<()> {
+//! # let directory = std::env::temp_dir();
+//! # let output = directory.join(format!("sazba-{}.psd", std::process::id()));
+//! use sazba::{
+//!     Alignment, Canvas, CharacterStyle, Document, DropShadow, Effect, Font, Layer,
+//!     ParagraphStyle, Text,
+//! };
+//!
+//! let font = Font::from_file("tests/fonts/NotoSans-Regular.ttf")?;
+//! let style = CharacterStyle {
+//!     color: [40, 40, 40],
+//!     tracking: 20,
+//!     ..CharacterStyle::new(&font, 48.0)
+//! };
+//! let centered = ParagraphStyle {
+//!     alignment: Alignment::Center,
+//!     ..ParagraphStyle::default()
+//! };
+//! let text = Text::new("Hello", style).in_box(300.0, 200.0).paragraph(centered);
+//!
+//! let mut document = Document::new(Canvas::new(800, 600))?;
+//! document.add(Layer {
+//!     effects: vec![Effect::DropShadow(DropShadow::default())],
+//!     ..Layer::text(text, (40.0, 80.0))
+//! })?;
+//! # let path = &output;
+//! document.save(path)?;
+//! # std::fs::remove_file(path)?;
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! A bad setting or a damaged font is refused with an [`Error`]. What the PSD can't keep as given
+//! is listed in [`Document::warnings`].
 
 mod curves;
 mod effects;
@@ -155,7 +194,7 @@ impl std::fmt::Display for Warning {
             Warning::Unhyphenated { layer, language } => write!(
                 f,
                 "layer {layer:?}: no hyphenation patterns for {language:?}, whose words weren't \
-                 hyphenated (see Document::set_hyphenation)"
+                 hyphenated (set_hyphenation adds some)"
             ),
             Warning::MissingGlyphs { layer, characters } => {
                 write!(f, "layer {layer:?}: characters the font has no glyph for:")?;

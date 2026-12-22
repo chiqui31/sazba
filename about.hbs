@@ -1,0 +1,19 @@
+THIRD-PARTY NOTICES
+
+Sazba is under the MIT license (see LICENSE). Its Python wheels are built with the Rust crates
+below, each under its own license. The notices of the data they hold are in the `data` folder next to
+this file.
+{{#each licenses}}
+{{#if (ne used_by.[0].crate.name "sazba")}}
+
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+================================================================================
+
+{{{text}}}
+{{/if}}
+{{/each}}

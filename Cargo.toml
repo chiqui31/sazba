@@ -1,13 +1,14 @@
 [package]
 name = "sazba"
-version = "0.1.0"
-edition = "2024"
-rust-version = "1.85"
-license = "MIT"
-description = "Text layout and rendering with professional typography and layered PSD export"
-repository = "https://github.com/chiqui31/sazba"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Photoshop-compatible text layout and rendering, with layered PSD export"
 keywords = ["typography", "text-rendering", "font", "rasterizer", "psd"]
 categories = ["rendering", "text-processing", "graphics"]
+exclude = ["/.github", "/about.hbs", "/about.toml", "/examples"]
 
 [dependencies]
 harfrust = "0.14"
@@ -33,3 +34,10 @@ panic = "deny"
 # The Python package's bindings (see `pyproject.toml`) build with the library.
 [workspace]
 members = ["python"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/chiqui31/sazba"

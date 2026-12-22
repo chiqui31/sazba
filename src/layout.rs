@@ -19,18 +19,27 @@
 //! * **Advances.** A glyph's advance is the font's (rounded to whole font units by the shaper),
 //!   times its size and the horizontal scale. The paragraph's desired glyph scaling widens every
 //!   character but tabs, and its desired word spacing widens spaces further. Faux bold adds
-//!   0.027 em to each character's advance, rounded to whole font units and scaled the same way.
+//!   0.027 em to each character's advance, rounded to whole font units and scaled the same way,
+//!   but not upright in a column.
 //! * **Space after each character.** Tracking and the paragraph's desired letter spacing (a
-//!   fraction of the font's space, tabs left out) are added after each character, unscaled; the
-//!   line's last character doesn't count its tracking in the line's width. Then comes the
-//!   kerning of the pair it starts: the font's, measured from the outlines, or a fixed amount
-//!   (see [`Kerning`]).
+//!   fraction of the font's space) are added after each character but tabs; the line's last
+//!   character doesn't count its tracking in the line's width. Then comes the kerning of the pair
+//!   it starts: the font's, measured from the outlines, or a fixed amount (see [`Kerning`]).
+//!   All are multiplied by the horizontal scale, down a column too, except a fixed amount of
+//!   kerning there, by the vertical one.
 //! * **Japanese spacing.** The paragraph's mojikumi set widens or narrows Japanese punctuation
 //!   and puts a quarter em next to Western characters; tsume trims side bearings (see
 //!   `japanese.rs`).
 //! * **Scales and shift.** The horizontal scale widens glyphs and advances, the vertical scale
 //!   heightens glyphs from the baseline, and the baseline shift moves a span up. Character
 //!   alignment moves a smaller span across the line (see [`CharacterAlignment`]).
+//! * **Tabs.** A tab draws nothing and ends at the first tab stop past the text before it, so it
+//!   is as long as it takes to get there; stops are 36 pixels apart from the frame's edge,
+//!   indents counted in, at any resolution (see [`Tabs`]). In a box or shape, only what follows a
+//!   line's last tab is aligned or justified, between that tab's stop and the line's end: the
+//!   rest stays at the line's start, set as an unjustified line, and so does a whole line that
+//!   ends with a tab. At a point, the line is aligned whole; on a path, a line with a tab starts
+//!   at the path's start.
 //! * **Lines.** Text is cut into lines at every return (`breaks.rs`), and in a box where a line
 //!   would run past it (see [`wrap`]). The first baseline is the origin's, or in a box a measure
 //!   of the first line below its top (see [`FirstBaseline`]); each next one is lower by its
@@ -51,18 +60,19 @@
 //! * **Alignment.** Each line is placed on the origin as its paragraph is aligned (see
 //!   [`Alignment`]); in a column, left is top and right is bottom.
 //! * **Columns.** In vertical type each character stands upright or turns 90° clockwise
-//!   (`vertical.rs`). Upright characters are shaped top to bottom in a font with vertical
-//!   metrics, which give their advances and where each sits in its cell; in a font without, each
-//!   takes one em from the em box's top; the paragraph's glyph scaling widens them across the
-//!   column, not down it. Whitespace keeps its horizontal width. Upright text
-//!   takes the font's vertical forms and kerning (`vert`, `vkrn`, `vpal` with metrics kerning),
-//!   without ligatures, contextual alternates or horizontal kerning. Turned glyphs keep their
-//!   horizontal advances, their baseline half the em box from the column's center; a space between
-//!   two turned characters turns with them, so a right-to-left phrase reads down the column as
-//!   its horizontal line does, turned.
+//!   (`vertical.rs`). Upright characters are shaped top to bottom in a font with vertical metrics,
+//!   which give their advances and where each sits in its cell; in a font without, each takes one
+//!   em from the em box's top; the paragraph's glyph scaling widens them across the column, not
+//!   down it. The horizontal scale widens every glyph across the column, turned or not, and the
+//!   vertical scale stretches it and its advance down it. Upright text takes the font's vertical
+//!   forms and kerning (`vert`, `vkrn`, `vpal` with metrics kerning), without ligatures, contextual
+//!   alternates or horizontal kerning. Turned glyphs keep their horizontal advances, as whitespace
+//!   does, their baseline half the em box from the column's center; a space between two turned
+//!   characters turns with them, so a right-to-left phrase reads down the column as its horizontal
+//!   line does, turned.
 //! * **Tate-Chu-Yoko.** In a column, consecutive characters with
 //!   [`CharacterStyle::tate_chu_yoko`] are shaped as horizontal type and set across the column
-//!   in one upright block, one em of their largest size tall.
+//!   in one upright block, one em of their largest size tall, times its vertical scale.
 
 mod area;
 mod breaks;
@@ -129,8 +139,10 @@ pub(crate) struct Placed {
     pub(crate) y: f64,
     /// The size it is drawn at, in pixels to the em.
     pub(crate) size: f64,
-    /// How much it is widened: the horizontal scale, times the glyph scaling.
+    /// How much it is widened along its baseline and heightened from it: the horizontal scale,
+    /// times the glyph scaling, and the vertical scale; the other way round when it is turned.
     pub(crate) x_scale: f64,
+    pub(crate) y_scale: f64,
     /// Whether it is turned 90° clockwise, its baseline running down a column.
     pub(crate) turned: bool,
     /// Where its character's advance starts and ends along the line, in text space: type on a
@@ -263,14 +275,16 @@ pub struct FirstBaseline {
 /// out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FirstBaselineMode {
-    /// The top of `d`, with half the stroke faux bold adds.
+    /// The top of `d` (see [`Metrics::d_height`](crate::Metrics::d_height)), with half the stroke
+    /// faux bold adds. Not [`Metrics::ascent`](crate::Metrics::ascent), whose value is different in
+    /// most fonts.
     #[default]
     Ascent,
     /// The cap height (see [`Metrics::cap_height`](crate::Metrics::cap_height)).
     CapHeight,
     /// The line's leading.
     Leading,
-    /// The x height (see [`Metrics::x_height`](crate::Metrics::x_height)).
+    /// The x-height (see [`Metrics::x_height`](crate::Metrics::x_height)).
     XHeight,
 }
 
@@ -288,6 +302,12 @@ const MOST_PASSES: usize = 12;
 /// How far a line may run past its box's room and still fit, in pixels: the rounding of a box's
 /// size, which is kept in single precision.
 const FIT_SLACK: f64 = 0.005;
+
+/// How far apart tab stops are, in pixels.
+pub(crate) const TAB_STOPS: f64 = 36.0;
+
+/// How close to a tab stop text ends on it, in pixels: a tab there goes on to the next stop.
+const STOP_SLACK: f64 = 1e-4;
 
 /// Lines set, and what setting them found.
 #[derive(Clone, Debug)]
@@ -350,7 +370,13 @@ pub(crate) fn set_lines(
         let sized = sizing_spans(&l.spans, l.end);
         let mut rows = vec![RowSize::of(&sized, &ps, first_baseline, vertical)];
         let indents = (f64::from(ps.start_indent), f64::from(ps.end_indent));
+        // On a path, a line with a tab starts at the path's start, whatever its alignment.
+        let from_start = matches!(frame, Frame::Path { .. }) && tabbed(&l.spans);
         let ps = match area {
+            None if from_start => ParagraphStyle {
+                alignment: Alignment::Left,
+                ..ps
+            },
             Some(_) => ParagraphStyle {
                 start_indent: 0.0,
                 end_indent: 0.0,
@@ -371,14 +397,21 @@ pub(crate) fn set_lines(
                 slots(area, &rows, above, space, indents, &ps, vertical)
             });
             // How long its lines are: in a shape, those past its slots are as long as the longest.
-            let lengths: Vec<f64> = match (&slots, room) {
-                (Some(slots), _) => {
-                    let mut lengths: Vec<f64> = slots.iter().map(|s| s.width).collect();
-                    lengths.push(lengths.iter().copied().fold(1.0, f64::max));
-                    lengths
+            let rtl = right_to_left(&ps, vertical);
+            let rooms: Vec<Room> = match (&slots, room) {
+                (Some(slots), Some((along, _))) => {
+                    let longest = slots.iter().map(|s| s.width).fold(1.0, f64::max);
+                    let before = |s: &Slot| match rtl {
+                        true => along - s.left - s.width,
+                        false => s.left,
+                    };
+                    (slots.iter().map(|s| (before(s), s.width)))
+                        .chain([(0.0, longest)])
+                        .map(|(before, length)| Room::new(length, before))
+                        .collect()
                 }
-                (None, Some((along, _))) => vec![along],
-                (None, None) => Vec::new(),
+                (_, Some((along, _))) => vec![Room::new(along, 0.0)],
+                (_, None) => Vec::new(),
             };
             // The every-line composer breaks a paragraph whose box hides some of its lines again,
             // for the lines shown.
@@ -395,12 +428,14 @@ pub(crate) fn set_lines(
                             &ps,
                             &mut optical,
                             vertical,
-                            &lengths,
+                            &rooms,
                             most_lines,
                             hyphenation,
                         )?
                     }
                     None => {
+                        let indent = if l.first { ps.first_line_indent } else { 0.0 };
+                        let tabs = Tabs::new(f64::from(ps.start_indent + indent));
                         let (mut line, measures) = set_line(
                             &l.spans,
                             l.end,
@@ -408,14 +443,16 @@ pub(crate) fn set_lines(
                             Lengthen::default(),
                             &mut optical,
                             vertical,
+                            tabs,
                         )?;
-                        // On a path, a line a little too long is squeezed.
+                        // On a path, a line a little too long is squeezed, unless it has tabs.
                         if let (
                             Frame::Path {
                                 path, start, end, ..
                             },
                             false,
-                        ) = (frame, vertical)
+                            false,
+                        ) = (frame, vertical, tabbed(&l.spans))
                         {
                             let room = path.room(f64::from(*start), end.map(f64::from));
                             path::squeeze(&mut line, &measures, room);
@@ -513,7 +550,7 @@ impl RowSize {
         let (leading, em_top) = line_measures(sized, ps);
         let (offset, half_cap) = first_offset(sized, ps, first_baseline);
         let d_height = (sized.iter())
-            .map(|s| s.style.font.metrics().d_height * s.style.placed_size().0)
+            .map(|s| s.style.font.metrics().d_height * s.style.placed_size(false).0)
             .fold(0.0, f32::max);
         let band = area::BAND * f64::from(d_height);
         if vertical {
@@ -772,7 +809,7 @@ fn line_measures(sized: &[&Span], ps: &ParagraphStyle) -> (f64, f64) {
         .fold(0.0, f32::max);
     let em_top = (sized.iter())
         .map(|s| {
-            let (size, _) = s.style.placed_size();
+            let (size, _) = s.style.placed_size(false);
             -f64::from(vertical::em_top(&s.style.font))
                 * f64::from(size)
                 * f64::from(s.style.vertical_scale)
@@ -807,7 +844,7 @@ fn first_offset(spans: &[&Span], ps: &ParagraphStyle, first: FirstBaseline) -> (
     for s in spans {
         let st = &s.style;
         let m = st.font.metrics();
-        let size = f64::from(st.placed_size().0);
+        let size = f64::from(st.placed_size(false).0);
         let measure = match first.mode {
             FirstBaselineMode::Ascent => {
                 let bold = if st.faux_bold {
@@ -848,8 +885,69 @@ struct Wrapped {
     slot: usize,
 }
 
+/// How long a line may be, in pixels, and its tab stops.
+#[derive(Clone, Copy, Debug)]
+struct Room {
+    length: f64,
+    tabs: Tabs,
+}
+
+impl Room {
+    /// A room `length` pixels long that starts `before` pixels after the frame's edge.
+    fn new(length: f64, before: f64) -> Room {
+        Room {
+            length,
+            tabs: Tabs::new(before),
+        }
+    }
+}
+
+/// The tab stops of a line, or of a part of it between tabs: every [`TAB_STOPS`] from the frame's
+/// edge.
+#[derive(Clone, Copy, Debug)]
+struct Tabs {
+    /// How far from that edge the line starts.
+    before: f64,
+    /// For a part of a line, the largest size on the whole line, which characters are aligned
+    /// against.
+    largest: Option<f64>,
+    /// Whether it is a part that follows a tab: its first mark doesn't hang.
+    follows: bool,
+}
+
+impl Tabs {
+    /// The stops of a line that starts `before` pixels after the frame's edge.
+    fn new(before: f64) -> Tabs {
+        Tabs {
+            before,
+            largest: None,
+            follows: false,
+        }
+    }
+
+    /// The same stops for a line that starts `by` pixels further.
+    fn moved(self, by: f64) -> Tabs {
+        Tabs {
+            before: self.before + by,
+            ..self
+        }
+    }
+
+    /// How long a tab is `pen` pixels after the line's start: it reaches the next stop, never one
+    /// it is already at.
+    fn width(&self, pen: f64) -> f64 {
+        let at = self.before + pen;
+        (((at + STOP_SLACK) / TAB_STOPS).floor() + 1.0) * TAB_STOPS - at
+    }
+}
+
+/// Whether `spans` hold a tab.
+fn tabbed(spans: &[Span]) -> bool {
+    spans.iter().any(|s| s.text.contains('\t'))
+}
+
 /// The lines that `l`, a line ended by a return, makes in a box or a shape, its lines as long as
-/// `lengths`, the last one for every line after it, in paragraph style `ps`, as its composer breaks
+/// `rooms`, the last one for every line after it, in paragraph style `ps`, as its composer breaks
 /// them. The every-line composer chooses every break at once, for at most `most_lines` lines, and
 /// may squeeze a ragged line or set the paragraph at 98 % or 101 % (see `compose.rs`); it leaves a
 /// paragraph with a character, or a No Break run, wider than a line to the single-line composer.
@@ -885,7 +983,7 @@ fn wrap(
     ps: &ParagraphStyle,
     optical: &mut Optical,
     vertical: bool,
-    lengths: &[f64],
+    rooms: &[Room],
     most_lines: Option<usize>,
     hyphenation: (&Dictionaries, &mut Vec<Language>),
 ) -> Result<(Vec<Wrapped>, bool)> {
@@ -917,12 +1015,14 @@ fn wrap(
         true => ps.kashida_width.reserved(),
         false => Lengthen::default(),
     };
-    let (whole, measures) = set_line(&l.spans, l.end, ps, lengthen, optical, vertical)?;
+    // A line's tabs are measured anew where it starts.
+    let tabs = rooms.first().map_or(Tabs::new(0.0), |r| r.tabs);
+    let (whole, measures) = set_line(&l.spans, l.end, ps, lengthen, optical, vertical, tabs)?;
     let mut setter = Setter {
         l,
         ps,
         vertical,
-        lengths,
+        rooms,
         slot: 0,
         chars: &chars,
         span_of: &span_of,
@@ -968,11 +1068,16 @@ fn wrap(
             return Ok((out, start < chars.len()));
         }
     }
-    // The flex of the text of characters `from..to` without the spaces it ends on.
+    // The flex of the text of characters `from..to` after its last tab, without the spaces it
+    // ends on.
     let flex_of = |from: usize, to: usize| {
         let end = (from..to)
             .rev()
             .find(|&i| !blank(i))
+            .map_or(from, |i| i + 1);
+        let from = (from..end)
+            .rev()
+            .find(|&i| chars[i] == '\t')
             .map_or(from, |i| i + 1);
         let first = measures.partition_point(|m| m.index < from);
         let last = measures.partition_point(|m| m.index < end);
@@ -986,9 +1091,9 @@ fn wrap(
     // In a shape, the first slot that only some characters of the next word fit, while a later one
     // that it fits is looked for; then whether there is none, and the word is cut in that slot.
     let mut unfit = None;
-    let mut cut_here = lengths.len() < 2;
+    let mut cut_here = rooms.len() < 2;
     loop {
-        let room = setter.room(start);
+        let (room, tabs) = (setter.room(start), setter.tabs(start));
         // The longest stretch from `start` that fits, ending where it may break: the character
         // that doesn't fit, the last two breaks before it, and where the line's text would end
         // at each. Justified, what the line may shrink counts.
@@ -1011,6 +1116,12 @@ fn wrap(
             if m.index > start && breakable(m.index) {
                 previous = last;
                 last = Some((m.index, text_end));
+            }
+            // Only the text after a line's last tab is spread or shrunk.
+            if m.kind == Kind::Tab {
+                width += tabs.width(width);
+                (flex, inside) = (Flex::default(), 0.0);
+                continue;
             }
             if !blank(m.index) && m.index > start {
                 let mut with = flex;
@@ -1088,7 +1199,7 @@ fn wrap(
                 unfit.get_or_insert(setter.slot);
             }
             // The last length is for the lines past the slots.
-            cut_here = setter.slot + 2 >= lengths.len();
+            cut_here = setter.slot + 2 >= rooms.len();
             setter.slot += 1;
             if let (true, Some(first)) = (cut_here, unfit) {
                 setter.slot = first;
@@ -1134,7 +1245,7 @@ fn wrap(
             }
             start = end;
             setter.slot += 1;
-            (unfit, cut_here) = (None, setter.slot + 1 >= lengths.len());
+            (unfit, cut_here) = (None, setter.slot + 1 >= rooms.len());
             break;
         }
     }
@@ -1155,14 +1266,14 @@ fn cuttable(spans: &[Span], span_of: &[usize], word: &hyphen::Word) -> bool {
 }
 
 /// What sets the lines of a paragraph wrapped in a box: the paragraph (`l`, its characters, and
-/// each one's span), its style, how long its lines are (see [`wrap`]) and which of those lengths
+/// each one's span), its style, how long its lines are (see [`wrap`]) and which of those rooms
 /// the line being set takes, the paragraph set on one line until a line takes it whole, and
 /// whether its last line is justified.
 struct Setter<'a> {
     l: &'a breaks::LineSpans,
     ps: &'a ParagraphStyle,
     vertical: bool,
-    lengths: &'a [f64],
+    rooms: &'a [Room],
     slot: usize,
     chars: &'a [char],
     span_of: &'a [usize],
@@ -1176,8 +1287,15 @@ struct Setter<'a> {
 impl Setter<'_> {
     /// The room of the line that starts at character `start`, between its indents.
     fn room(&self, start: usize) -> f64 {
-        let length = self.lengths.get(self.slot).or(self.lengths.last());
-        length.copied().unwrap_or(0.0) - self.indents(start)
+        let room = self.rooms.get(self.slot).or(self.rooms.last());
+        room.map_or(0.0, |r| r.length) - self.indents(start)
+    }
+
+    /// The tab stops of the line that starts at character `start`.
+    fn tabs(&self, start: usize) -> Tabs {
+        let room = self.rooms.get(self.slot).or(self.rooms.last());
+        let tabs = room.map_or(Tabs::new(0.0), |r| r.tabs);
+        tabs.moved(self.indents(start) - f64::from(self.ps.end_indent))
     }
 
     /// What the indents take from the line that starts at character `start`.
@@ -1191,11 +1309,10 @@ impl Setter<'_> {
         f64::from(ps.start_indent + ps.end_indent + indent)
     }
 
-    /// The line of characters `start..end`, ending with a hyphen or not; justified, or run past
-    /// its room by the every-line composer, it is set again at the spacing that fills its room,
-    /// then once more for what shaping changed. Justified, it runs past its room when it
-    /// does with a tatweel per Arabic-script word part (see `kashida.rs`). `None` when it runs
-    /// past its room, unless `anyway`.
+    /// The line of characters `start..end`, ending with a hyphen or not. After its last tab, it is
+    /// set as a line of its own (see [`Setter::fill`]) in the room left past that tab's stop, and
+    /// aligned there; before it, or when it ends with a tab, its text is set as it is, from the
+    /// line's start. `None` when it runs past its room, unless `anyway`.
     fn set(
         &mut self,
         start: usize,
@@ -1205,7 +1322,116 @@ impl Setter<'_> {
         optical: &mut Optical,
     ) -> Result<Option<Wrapped>> {
         let (l, ps, vertical) = (self.l, self.ps, self.vertical);
-        let room = self.room(start);
+        let (room, tabs) = (self.room(start), self.tabs(start));
+        let text = &self.chars[start..end];
+        let Some(tab) = text.iter().rposition(|&c| c == '\t') else {
+            return self.fill((start, end), hyphenated, anyway, (room, tabs), optical);
+        };
+        let mut spans = cut(&l.spans, start..end);
+        let largest = Some(largest_size(&spans));
+        let tabs = Tabs { largest, ..tabs };
+        // The text up to the last tab, or all of it when only spaces follow that tab.
+        let ends_there = text[tab..].iter().all(|&c| breaks::breaking_space(c));
+        let mut set_head = |to: usize| -> Result<(Line, (f64, f64))> {
+            let head = cut(&l.spans, start..to);
+            let text = &self.chars[start..to];
+            let mut set = |tabs| {
+                let lengthen = Lengthen::default();
+                set_line(&head, l.end, ps, lengthen, optical, vertical, tabs)
+                    .map(|(line, m)| (line, content(&m, text, false, self.scale)))
+            };
+            let (line, extent) = set(tabs)?;
+            // The stops stay where they are when the line's first mark hangs before its start.
+            match extent.0 == 0.0 || right_to_left(ps, vertical) {
+                true => Ok((line, extent)),
+                false => set(tabs.moved(-extent.0)),
+            }
+        };
+        let (mut head, extent) = set_head(if ends_there { end } else { start + tab + 1 })?;
+        let hung = if right_to_left(ps, vertical) {
+            0.0
+        } else {
+            extent.0
+        };
+        let left = room + hung - head.width;
+        let (needs, room_needed) = match ends_there {
+            true => (extent.1 - extent.0, room),
+            false => (0.0, left),
+        };
+        if needs > room_needed + FIT_SLACK && !anyway {
+            return Ok(None);
+        }
+        let mut line = if ends_there || left <= 0.0 {
+            if !ends_there {
+                head = set_head(end)?.0;
+            }
+            if right_to_left(ps, vertical) {
+                head.shift(room - head.width, vertical);
+                head.content = (room - extent.1, room - extent.0);
+            } else {
+                head.content = extent;
+            }
+            head
+        } else {
+            let tabs = Tabs {
+                follows: true,
+                ..tabs.moved(head.width)
+            };
+            let place = (left, tabs);
+            let tail = (start + tab + 1, end);
+            let Some(tail) = self.fill(tail, hyphenated, anyway, place, optical)? else {
+                return Ok(None);
+            };
+            let (mut line, extent) = (tail.line, tail.content);
+            let width = extent.1 - extent.0;
+            let at = match ps.alignment.unjustified() {
+                Alignment::Center => (left - width) / 2.0,
+                Alignment::Right => left - width,
+                _ => 0.0,
+            };
+            if hyphenated {
+                spans[self.span_of[end - 1]].text.push('-');
+            }
+            if right_to_left(ps, vertical) {
+                line.shift(at - extent.0, vertical);
+                head.shift(room - head.width, vertical);
+                head.content = (at, room);
+                head.width = room;
+            } else {
+                let at = head.width + at;
+                line.shift(at - extent.0, vertical);
+                head.content = (hung, at + width);
+                head.width = at - extent.0 + line.width;
+            }
+            head.absorb(line);
+            head
+        };
+        line.text = self.chars[start..end].iter().collect();
+        line.hyphenated = hyphenated;
+        Ok(Some(Wrapped {
+            line,
+            spans,
+            first: l.first && start == 0,
+            // It fills its room, whatever its alignment.
+            content: (hung, hung + room),
+            slot: self.slot,
+        }))
+    }
+
+    /// The text of characters `start..end`, without tabs, ending with a hyphen or not, as a line
+    /// in a room `room` pixels long. Justified, or run past its room by the every-line composer,
+    /// it is set again at the spacing that fills its room, then once more for what shaping
+    /// changed. Justified, it runs past its room when it does with a tatweel per Arabic-script
+    /// word part (see `kashida.rs`). `None` when it runs past its room, unless `anyway`.
+    fn fill(
+        &mut self,
+        (start, end): (usize, usize),
+        hyphenated: bool,
+        anyway: bool,
+        (room, tabs): (f64, Tabs),
+        optical: &mut Optical,
+    ) -> Result<Option<Wrapped>> {
+        let (l, ps, vertical) = (self.l, self.ps, self.vertical);
         let wrapped = end < self.chars.len();
         let justify = ps.alignment.justified() && (wrapped || self.end_justified);
         let every_line = ps.composer == Composer::EveryLine;
@@ -1243,7 +1469,8 @@ impl Setter<'_> {
                 )
             }
             _ => {
-                let (line, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
+                let (line, measures) =
+                    set_line(&spans, l.end, ps, reserved, optical, vertical, tabs)?;
                 let extent = content(&measures, &text, hyphenated, self.scale);
                 let last = text.iter().rposition(|&c| !breaks::breaking_space(c));
                 let hang = last
@@ -1265,7 +1492,7 @@ impl Setter<'_> {
         let over = extent.1 - extent.0 - room;
         if pushed && over > FIT_SLACK {
             reserved.aki = japanese::Moved::shrunk(over, rooms);
-            let (set, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical)?;
+            let (set, measures) = set_line(&spans, l.end, ps, reserved, optical, vertical, tabs)?;
             (line, extent, flex) = (
                 set,
                 content(&measures, &text, hyphenated, self.scale),
@@ -1297,7 +1524,8 @@ impl Setter<'_> {
                     aki: reserved.aki,
                     ..ps.kashida_width.drawn()
                 };
-                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                let (set, measures) =
+                    set_line(&spans, l.end, ps, lengthen, optical, vertical, tabs)?;
                 (line, extent, flex) = (
                     set,
                     content(&measures, &text, hyphenated, self.scale),
@@ -1313,7 +1541,8 @@ impl Setter<'_> {
                 let fitting = (slack + line.kashidas + flex.shrink(ps) + FIT_SLACK) / each;
                 if fitting < count as f64 {
                     lengthen.most = fitting.max(0.0) as usize;
-                    let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                    let (set, measures) =
+                        set_line(&spans, l.end, ps, lengthen, optical, vertical, tabs)?;
                     (line, extent, flex) = (
                         set,
                         content(&measures, &text, hyphenated, self.scale),
@@ -1329,7 +1558,8 @@ impl Setter<'_> {
             // Under a mojikumi set, the space it lets a justified line widen first.
             if justify && !pushed && slack > FIT_SLACK && stretch > 0.0 {
                 lengthen.aki.stretch = (slack / stretch).min(1.0);
-                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                let (set, measures) =
+                    set_line(&spans, l.end, ps, lengthen, optical, vertical, tabs)?;
                 (line, extent, flex) = (
                     set,
                     content(&measures, &text, hyphenated, self.scale),
@@ -1342,14 +1572,15 @@ impl Setter<'_> {
                 if gaps > 0 && slack > 0.0 {
                     lengthen.gaps = slack / gaps as f64;
                 }
-                let (set, measures) = set_line(&spans, l.end, ps, lengthen, optical, vertical)?;
+                let (set, measures) =
+                    set_line(&spans, l.end, ps, lengthen, optical, vertical, tabs)?;
                 (line, extent) = (set, content(&measures, &text, hyphenated, self.scale));
             } else {
                 let mut fill = Fill::new(flex, slack, ps);
                 for _ in 0..2 {
                     let style = fill.style(ps);
                     let (set, measures) =
-                        set_line(&spans, l.end, &style, lengthen, optical, vertical)?;
+                        set_line(&spans, l.end, &style, lengthen, optical, vertical, tabs)?;
                     (line, extent) = (set, content(&measures, &text, hyphenated, self.scale));
                     let rest = room - (extent.1 - extent.0);
                     if rest.abs() < 0.01 {
@@ -1433,6 +1664,7 @@ fn every_line(
                                     Lengthen::default(),
                                     optical,
                                     setter.vertical,
+                                    Tabs::new(0.0),
                                 )?;
                                 widths.insert(span, line.width);
                                 line.width
@@ -1466,8 +1698,9 @@ fn every_line(
         breaks: &breaks,
         kept: &kept,
         hyphens: &hyphens,
-        lengths: setter.lengths,
+        rooms: setter.rooms,
         indents: (setter.indents(0), setter.indents(1)),
+        end_indent: f64::from(ps.end_indent),
         justified: ps.alignment.justified(),
         end_justified: setter.end_justified,
         most_hyphens: settings.most_in_a_row(),
@@ -1643,7 +1876,8 @@ struct Measure {
     /// character's) widens.
     kind: Kind,
     advance: f64,
-    /// The unit of letter spacing after it: its font's space, at its size; 0 after a tab.
+    /// The unit of letter spacing after it: its font's space, at its size and horizontal scale; 0
+    /// after a tab, whose length depends on where its line starts (see [`Tabs`]).
     unit: f64,
     /// How much shorter it is when it starts a line and when it ends one (see
     /// [`japanese::edges`]).
@@ -1655,10 +1889,49 @@ struct Measure {
     hang: Hang,
 }
 
+/// Whether lines in paragraph style `ps` start at their right end.
+fn right_to_left(ps: &ParagraphStyle, vertical: bool) -> bool {
+    !vertical && ps.direction == Direction::RightToLeft
+}
+
+impl Line {
+    /// Moves everything on the line `by` pixels along it, a column when `vertical`.
+    fn shift(&mut self, by: f64, vertical: bool) {
+        for g in &mut self.glyphs {
+            g.along = (g.along.0 + by, g.along.1 + by);
+            if vertical {
+                g.y += by;
+            } else {
+                g.x += by;
+            }
+        }
+        for (a, b) in self.reach.iter_mut().flatten() {
+            *a += by;
+            *b += by;
+        }
+    }
+
+    /// Takes in what `other`, another part of the same line, draws, already in its place.
+    fn absorb(&mut self, other: Line) {
+        self.glyphs.extend(other.glyphs);
+        for (r, o) in self.reach.iter_mut().zip(other.reach) {
+            *r = match (*r, o) {
+                (Some((a, b)), Some((c, d))) => Some((a.min(c), b.max(d))),
+                (r, o) => r.or(o),
+            };
+        }
+        (self.top, self.bottom) = (self.top.min(other.top), self.bottom.max(other.bottom));
+        self.kashidas += other.kashidas;
+        self.kashida_count += other.kashida_count;
+        self.gaps += other.gaps;
+    }
+}
+
 /// Sets `spans`, which hold no return, on one line in paragraph style `ps`; an empty line takes
 /// the size of span `end`. Its Arabic-script words are lengthened as `lengthen` says (see
-/// `kashida.rs`). Also gives each character's room on the line, in the order of the text. Fails
-/// when a run can't be shaped.
+/// `kashida.rs`). Each part of it between tabs is set on its own, and starts where the tab before
+/// it ends, at one of the stops `tabs`. Also gives each character's room on the line, in the order
+/// of the text. Fails when a run can't be shaped.
 fn set_line(
     spans: &[Span],
     end: usize,
@@ -1666,6 +1939,92 @@ fn set_line(
     lengthen: Lengthen,
     optical: &mut Optical,
     vertical: bool,
+    tabs: Tabs,
+) -> Result<(Line, Vec<Measure>)> {
+    let largest = tabs.largest.unwrap_or_else(|| largest_size(spans));
+    let mut set = |spans: &[Span]| set_part(spans, end, ps, lengthen, optical, vertical, largest);
+    if !tabbed(spans) {
+        let (line, mut measures) = set(spans)?;
+        if let Some(first) = measures.first_mut().filter(|_| tabs.follows) {
+            first.edges.0 -= first.hang.start;
+            (first.hang.start, first.hang.more) = (0.0, 0.0);
+        }
+        return Ok((line, measures));
+    }
+    let chars: Vec<char> = spans.iter().flat_map(|s| s.text.chars()).collect();
+    let rtl = right_to_left(ps, vertical);
+    let mut whole: Option<(Line, Vec<Measure>)> = None;
+    let mut start = 0;
+    // Each part, with the tab that ends it.
+    for part in chars.split_inclusive(|&c| c == '\t') {
+        let to = start + part.len();
+        let (mut line, mut measures) = set(&cut(spans, start..to))?;
+        for m in &mut measures {
+            m.index += start;
+        }
+        let before = whole.as_ref().map_or(0.0, |(line, _)| line.width);
+        if let Some(tab) = measures.last_mut().filter(|m| m.kind == Kind::Tab) {
+            let width = tabs.width(before + line.width);
+            tab.width = width;
+            // The span of the tab reaches as far as it does.
+            let mut at = 0;
+            let holds = |s: &Span| {
+                at += s.text.chars().count();
+                at >= to
+            };
+            let span = spans.iter().position(holds).unwrap_or(0);
+            if rtl {
+                line.shift(width, vertical);
+                let index = tab.index;
+                for m in measures.iter_mut().filter(|m| m.index != index) {
+                    m.start += width;
+                }
+                if let Some(Some(reach)) = line.reach.get_mut(span) {
+                    reach.0 = 0.0;
+                }
+            } else if let Some(Some(reach)) = line.reach.get_mut(span) {
+                reach.1 = line.width + width;
+            }
+            line.width += width;
+        }
+        whole = Some(match whole {
+            None => (line, measures),
+            Some((mut whole, mut all)) => {
+                // Text from right to left goes on to the left of what comes before it.
+                if rtl {
+                    whole.shift(line.width, vertical);
+                    all.iter_mut().for_each(|m| m.start += line.width);
+                } else {
+                    line.shift(before, vertical);
+                    measures.iter_mut().for_each(|m| m.start += before);
+                }
+                whole.width += line.width;
+                whole.absorb(line);
+                all.append(&mut measures);
+                (whole, all)
+            }
+        });
+        start = to;
+    }
+    match whole {
+        Some((mut line, measures)) => {
+            line.content = (0.0, line.width);
+            Ok((line, measures))
+        }
+        None => set(spans),
+    }
+}
+
+/// Sets `spans`, a line or a part of one with at most a tab at its end, which takes no room, as
+/// [`set_line`] does. `largest` is the largest size on the whole line.
+fn set_part(
+    spans: &[Span],
+    end: usize,
+    ps: &ParagraphStyle,
+    lengthen: Lengthen,
+    optical: &mut Optical,
+    vertical: bool,
+    largest: f64,
 ) -> Result<(Line, Vec<Measure>)> {
     let clusters = shape_runs(spans, vertical, ps.direction == Direction::RightToLeft)?;
     // The characters, each with its span.
@@ -1738,7 +2097,7 @@ fn set_line(
     // the width of the character before it, and only the gaps the set lets it widen.
     let shares = ps.mojikumi != Mojikumi::None && ps.alignment.justified();
     let moved = lengthen.aki;
-    let aligned = aligned(spans, vertical);
+    let aligned = aligned(spans, largest, vertical);
     let (words, letters, glyph_scale) = (
         f64::from(ps.word_spacing[1]),
         f64::from(ps.letter_spacing[1]),
@@ -1755,6 +2114,26 @@ fn set_line(
             continue;
         }
         let st = &spans[c.span].style;
+        if c.kind == Kind::Tab {
+            // It draws nothing, and is as long as its stop is far (see [`set_line`]).
+            last_after = 0.0;
+            measures.push(Measure {
+                index: c.index,
+                start: pen,
+                width: 0.0,
+                after: 0.0,
+                spacing: 0.0,
+                kind: Kind::Tab,
+                advance: 0.0,
+                unit: 0.0,
+                edges: (0.0, 0.0),
+                aki: japanese::Aki::default(),
+                hang: Hang::default(),
+            });
+            let r = &mut reach[c.span];
+            *r = Some(r.map_or((pen, pen), |(a, b)| (a.min(pen), b.max(pen))));
+            continue;
+        }
         if c.block {
             block_end = k + clusters[k..].iter().take_while(|c| c.block).count();
             last_after = 0.0;
@@ -1788,15 +2167,22 @@ fn set_line(
         let shift = c.shift + aligned[c.span];
         let (hs, vs) = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
         let upright = !c.cells.is_empty();
-        // How much the advances are stretched, and how much the glyphs are widened. Upright in
-        // a column, the glyphs are widened across it, and the advances down it aren't stretched.
+        // A column's glyphs are widened across it by their horizontal scale and stretched down it
+        // by their vertical one, upright or turned.
+        let (x_scale, y_scale) = if vertical && !upright {
+            (vs, hs)
+        } else {
+            (hs, vs)
+        };
+        let scale = if vertical { vs } else { hs };
+        // How much the paragraph stretches the advances, and widens the glyphs: across the column
+        // only when upright.
         let (stretch, widen) = match c.kind {
             _ if upright => (1.0, glyph_scale),
             Kind::Space => (words * glyph_scale, glyph_scale),
-            Kind::Tab => (1.0, 1.0),
-            Kind::Other => (glyph_scale, glyph_scale),
+            Kind::Tab | Kind::Other => (glyph_scale, glyph_scale),
         };
-        let along = if upright { 1.0 } else { hs * stretch };
+        let along = scale * stretch;
         let before = pen;
         // A kashida, tatweels end to end as long as it is, the last one overlapping the one
         // before, or a gap: left of the letter it follows (the letters run right to left).
@@ -1812,7 +2198,8 @@ fn set_line(
                         x: pen + at.min(length - step),
                         y: -shift,
                         size: c.size,
-                        x_scale: hs * widen,
+                        x_scale: x_scale * widen,
+                        y_scale,
                         turned: false,
                         along: (
                             pen + at.min(length - step),
@@ -1853,14 +2240,14 @@ fn set_line(
                 // shift moves it right.
                 Some(&(width, origin)) => (
                     -width * c.size * hs * widen / 2.0 + shift,
-                    pen + origin * c.size,
+                    pen + origin * c.size * vs,
                 ),
                 // Turned in a column: its baseline half the em box left of the column's center.
                 None if vertical => {
                     let center = f64::from(vertical::rotated_baseline(&st.font));
                     (
-                        (f64::from(g.y_offset) - center) * c.size * vs + shift,
-                        pen + f64::from(g.x_offset) * c.size * hs * widen,
+                        (f64::from(g.y_offset) - center) * c.size * hs + shift,
+                        pen + f64::from(g.x_offset) * c.size * vs * widen,
                     )
                 }
                 None => (
@@ -1874,7 +2261,8 @@ fn set_line(
                 x,
                 y,
                 size: c.size,
-                x_scale: hs * widen,
+                x_scale: x_scale * widen,
+                y_scale,
                 turned: vertical && !upright,
                 along: (0.0, 0.0),
             });
@@ -1884,27 +2272,26 @@ fn set_line(
         for g in &mut glyphs[first_glyph..] {
             g.along = (start, pen);
         }
-        if st.faux_bold {
+        if st.faux_bold && !upright {
             let upem = f64::from(st.font.font().units_per_em());
-            let along = if upright { 1.0 } else { hs };
-            pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * along;
+            pen += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * scale;
         }
         pen += space_after * c.size * along + gap;
         let width = pen - before;
         // After the character: tracking and letter spacing, then the kerning of the pair it
         // starts.
-        let tracking = f64::from(st.tracking) / 1000.0 * c.size;
+        let tracking = f64::from(st.tracking) / 1000.0 * c.size * hs;
         last_after = tracking;
         let mut after = tracking;
         let unit = match c.kind {
-            Kind::Tab => 0.0,
-            _ if shares => f64::from(st.font.space_advance()) * c.size * space.share,
-            _ => f64::from(st.font.space_advance()) * c.size,
+            _ if shares => f64::from(st.font.space_advance()) * c.size * hs * space.share,
+            _ => f64::from(st.font.space_advance()) * c.size * hs,
         };
         after += letters * unit;
         let kern = clusters
             .get(k + 1)
-            .map_or(0.0, |next| kerning(spans, c, next, optical));
+            .filter(|next| next.kind != Kind::Tab)
+            .map_or(0.0, |next| kerning(spans, c, next, optical, vertical));
         after += kern;
         pen += after;
         measures.push(Measure {
@@ -1963,7 +2350,7 @@ fn set_line(
     for i in sized {
         let st = &spans[i].style;
         let m = st.font.metrics();
-        let (size, shift) = st.placed_size();
+        let (size, shift) = st.placed_size(false);
         let height = f64::from(size) * f64::from(st.vertical_scale);
         let shift = f64::from(shift) + aligned[i];
         top = top.min(-f64::from(vertical::em_top(&st.font)) * height - shift);
@@ -1991,9 +2378,9 @@ fn set_line(
 
 /// Sets `block`, the clusters of a Tate-Chu-Yoko block, at `pen` down a column: across it, as
 /// they would be on a horizontal line, centered on the column, their baseline the largest em box
-/// top below `pen`. The block takes the largest of its sizes down the column, its characters'
-/// tracking staying across it. Their baseline shift and character alignment move them up within
-/// the block.
+/// top below `pen`. The block takes the largest of its sizes down the column, each times its
+/// vertical scale, its characters' tracking staying across it. Their baseline shift and character
+/// alignment move them up within the block.
 #[allow(clippy::too_many_arguments)]
 fn set_block(
     spans: &[Span],
@@ -2018,11 +2405,10 @@ fn set_block(
         let (hs, vs) = (f64::from(st.horizontal_scale), f64::from(st.vertical_scale));
         let (stretch, widen) = match c.kind {
             Kind::Space => (words * glyph_scale, glyph_scale),
-            Kind::Tab => (1.0, 1.0),
-            Kind::Other => (glyph_scale, glyph_scale),
+            Kind::Tab | Kind::Other => (glyph_scale, glyph_scale),
         };
-        size = size.max(c.size);
-        top = top.max(f64::from(vertical::em_top(&st.font)) * c.size);
+        size = size.max(c.size * vs);
+        top = top.max(f64::from(vertical::em_top(&st.font)) * c.size * vs);
         let shift = c.shift + aligned[c.span];
         for g in &c.glyphs {
             glyphs.push(Placed {
@@ -2032,6 +2418,7 @@ fn set_block(
                 y: -shift - f64::from(g.y_offset) * c.size * vs,
                 size: c.size,
                 x_scale: hs * widen,
+                y_scale: vs,
                 turned: false,
                 along: (0.0, 0.0),
             });
@@ -2042,12 +2429,12 @@ fn set_block(
             across += (f64::from(FAUX_BOLD) * upem).round() / upem * c.size * hs;
         }
         width = across;
-        across += f64::from(st.tracking) / 1000.0 * c.size;
-        if c.kind != Kind::Tab && letters != 0.0 {
-            across += letters * f64::from(st.font.space_advance()) * c.size;
+        across += f64::from(st.tracking) / 1000.0 * c.size * hs;
+        if letters != 0.0 {
+            across += letters * f64::from(st.font.space_advance()) * c.size * hs;
         }
         if let Some(next) = block.get(k + 1) {
-            across += kerning(spans, c, next, optical);
+            across += kerning(spans, c, next, optical, false);
         }
     }
     let start = *pen;
@@ -2063,15 +2450,18 @@ fn set_block(
     }
 }
 
-/// How far each of a line's `spans` is moved up (right, in a column) by its character alignment,
-/// against the largest size of the spans with text.
-fn aligned(spans: &[Span], vertical: bool) -> Vec<f64> {
-    let size = |s: &Span| f64::from(s.style.placed_size().0);
-    let largest = spans
-        .iter()
+/// The largest size of those of a line's `spans` with text.
+fn largest_size(spans: &[Span]) -> f64 {
+    (spans.iter())
         .filter(|s| !s.text.is_empty())
-        .map(size)
-        .fold(0.0, f64::max);
+        .map(|s| f64::from(s.style.placed_size(false).0))
+        .fold(0.0, f64::max)
+}
+
+/// How far each of a line's `spans` is moved up (right, in a column) by its character alignment,
+/// against `largest`, the largest size on the line.
+fn aligned(spans: &[Span], largest: f64, vertical: bool) -> Vec<f64> {
+    let size = |s: &Span| f64::from(s.style.placed_size(false).0);
     spans
         .iter()
         .map(|s| {
@@ -2278,7 +2668,10 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
             .and_then(|&k| typed.get(k))
             .map(|&(c, _)| c);
         let scale = typed.map_or(1.0, |c| span.style.drawn(c).1);
-        let (size, shift) = span.style.placed_size();
+        // A Tate-Chu-Yoko block is set as a horizontal line is.
+        let (size, shift) = span
+            .style
+            .placed_size(vertical && !span.style.tate_chu_yoko);
         let kind = match typed {
             Some('\t') => Kind::Tab,
             Some(c) if is_space(c) => Kind::Space,
@@ -2286,7 +2679,7 @@ fn shape_runs(spans: &[Span], vertical: bool, right_to_left: bool) -> Result<Vec
         };
         clusters.push(Cluster {
             span: index,
-            block: vertical && span.style.tate_chu_yoko,
+            block: vertical && span.style.tate_chu_yoko && kind != Kind::Tab,
             character: typed,
             index: index_of.get(g.cluster).copied().unwrap_or(0),
             run,
@@ -2498,13 +2891,23 @@ fn horizontal_advance(instance: &crate::Instance, id: u32) -> Option<f64> {
 
 /// The kerning between cluster `c` and the next one drawn, `next`, in pixels: as the pair's first
 /// character says (see [`Kerning`]). The font's own kerning is the shaper's, so 0 here. Upright
-/// characters in a column aren't kerned from their outlines: they keep full-width cells.
-fn kerning(spans: &[Span], c: &Cluster, next: &Cluster, optical: &mut Optical) -> f64 {
+/// characters in a column aren't kerned from their outlines: they keep full-width cells. It is
+/// multiplied by the horizontal scale, but a fixed amount down a column (`down`) by the vertical
+/// one.
+fn kerning(spans: &[Span], c: &Cluster, next: &Cluster, optical: &mut Optical, down: bool) -> f64 {
     let backward = c.run == next.run && next.at < c.at;
     let first = if backward { next } else { c };
     match spans[first.span].style.kerning {
         Kerning::Metrics => 0.0,
-        Kerning::Manual(k) => f64::from(k) / 1000.0 * first.size,
+        Kerning::Manual(k) => {
+            let style = &spans[first.span].style;
+            let scale = if down {
+                style.vertical_scale
+            } else {
+                style.horizontal_scale
+            };
+            f64::from(k) / 1000.0 * first.size * f64::from(scale)
+        }
         Kerning::Optical => {
             let font = &spans[c.span].style.font;
             let measured = !backward
@@ -2522,7 +2925,9 @@ fn kerning(spans: &[Span], c: &Cluster, next: &Cluster, optical: &mut Optical) -
             }
             optical
                 .pair(font, l.id, r.id, c.size as f32)
-                .map_or(0.0, |k| f64::from(k) * c.size)
+                .map_or(0.0, |k| {
+                    f64::from(k) * c.size * f64::from(spans[c.span].style.horizontal_scale)
+                })
         }
     }
 }

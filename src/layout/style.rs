@@ -66,9 +66,10 @@ pub enum Kerning {
     /// the proportional widths of Chinese, Japanese and Korean (`palt`); upright characters in a
     /// column keep full-width cells.
     Optical,
-    /// A fixed amount, in 1/1000 em of the first character's size, in place of the font's pairs:
-    /// -1000 to 10,000. 0 sets each pair as its glyphs' advances do. A non-zero amount also sets
-    /// the pair's second character without the font's proportional widths (`palt`, `vpal`).
+    /// A fixed amount, in 1/1000 em of the first character's size, times its scale along the line
+    /// (horizontal, or vertical down a column), in place of the font's pairs: -1000 to 10,000. 0
+    /// sets each pair as its glyphs' advances do. A non-zero amount also sets the pair's second
+    /// character without the font's proportional widths (`palt`, `vpal`).
     Manual(i32),
 }
 
@@ -169,11 +170,14 @@ pub struct CharacterStyle {
     pub leading: Option<f32>,
     /// How each pair this span's characters start is kerned.
     pub kerning: Kerning,
-    /// Space added after each character, in 1/1000 em: -1000 to 10,000.
+    /// Space added after each character, in 1/1000 em, times the horizontal scale: -1000 to
+    /// 10,000.
     pub tracking: i32,
-    /// The height of the glyphs, from the baseline: 1 as designed, 0 to 10.
+    /// The height of the glyphs, from the baseline: 1 as designed, 0 to 10. In a column, their
+    /// length down it and that of their advances, turned or upright.
     pub vertical_scale: f32,
-    /// The width of the glyphs and their advances: 1 as designed, 0 to 10.
+    /// The width of the glyphs and their advances: 1 as designed, 0 to 10. In a column, the width
+    /// of the glyphs across it, turned or upright.
     pub horizontal_scale: f32,
     /// How far the text is moved up from the baseline (down when negative): -1296 to 1296
     /// points.
@@ -231,10 +235,10 @@ pub struct CharacterStyle {
     pub tsume: f32,
     /// Tate-Chu-Yoko: in vertical type, consecutive characters with it are set across the column
     /// as on a horizontal line, in one upright block centered on the column, one em of the
-    /// largest size tall (its baseline the em box's top below the block's), its tracking kept
-    /// across it. Baseline shift and character alignment move its characters up within it.
-    /// Left-to-right text only: a span with it can't hold right-to-left or complex scripts
-    /// (Arabic, Hebrew, Indic scripts, Thai…). No effect in horizontal type.
+    /// largest size tall, times its vertical scale (its baseline the em box's top below the
+    /// block's), its tracking kept across it. Baseline shift and character alignment move its
+    /// characters up within it. Left-to-right text only: a span with it can't hold right-to-left
+    /// or complex scripts (Arabic, Hebrew, Indic scripts, Thai…). No effect in horizontal type.
     pub tate_chu_yoko: bool,
     /// Standard Vertical Roman Alignment: in vertical type, Latin and the other horizontal
     /// scripts stand upright, as East Asian text does; off, they turn 90° clockwise. On by
@@ -476,18 +480,15 @@ impl CharacterStyle {
     }
 
     /// The size the span's glyphs are drawn at, in pixels, and how far its baseline is raised:
-    /// the size and baseline shift, with superscript or subscript applied.
-    pub(crate) fn placed_size(&self) -> (f32, f32) {
+    /// the size and baseline shift, with superscript or subscript applied. Across a column
+    /// (`vertical`), a superscript's or subscript's own shift is times the horizontal scale.
+    pub(crate) fn placed_size(&self, vertical: bool) -> (f32, f32) {
+        let scale = if vertical { self.horizontal_scale } else { 1.0 };
+        let shift = self.size * POSITION_SHIFT * scale;
         match self.position {
             Position::Normal => (self.size, self.baseline_shift),
-            Position::Superscript => (
-                self.size * POSITION_SIZE,
-                self.baseline_shift + self.size * POSITION_SHIFT,
-            ),
-            Position::Subscript => (
-                self.size * POSITION_SIZE,
-                self.baseline_shift - self.size * POSITION_SHIFT,
-            ),
+            Position::Superscript => (self.size * POSITION_SIZE, self.baseline_shift + shift),
+            Position::Subscript => (self.size * POSITION_SIZE, self.baseline_shift - shift),
         }
     }
 }

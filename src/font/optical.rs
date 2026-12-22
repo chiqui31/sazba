@@ -474,8 +474,8 @@ mod tests {
                           HeHaHsHtHgHzHkHxHvHwrst";
     /// The pairs drawn as a ligature (`Vf`, `ff`, `f1`), which have no reference.
     const LIGATURE: std::ops::Range<usize> = 58..61;
-    /// The optical kerning of the adjacent pairs of `SAMPLE` in Noto Sans, by size in pixels, in
-    /// 1/1000 em, as read from PSD files saved by Photoshop (0 for the [`LIGATURE`] pairs).
+    /// The optical kerning expected of the adjacent pairs of `SAMPLE` in Noto Sans, by size in
+    /// pixels, in 1/1000 em (0 for the [`LIGATURE`] pairs).
     #[rustfmt::skip]
     const REFERENCE: [(f32, [i32; 94]); 5] = [
         (12.0, [

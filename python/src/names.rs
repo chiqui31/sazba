@@ -114,6 +114,8 @@ named!(JapaneseForms, {
     "default" => JapaneseForms::Default,
     "traditional" => JapaneseForms::Traditional,
     "expert" => JapaneseForms::Expert,
+    "jis78" => JapaneseForms::Jis78,
+    "jis83" => JapaneseForms::Jis83,
     "half_width" => JapaneseForms::HalfWidth,
     "third_width" => JapaneseForms::ThirdWidth,
     "quarter_width" => JapaneseForms::QuarterWidth,

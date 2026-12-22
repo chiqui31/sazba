@@ -1,7 +1,10 @@
 /target
 *.psd
 /tests/samples/
+/THIRD_PARTY_NOTICES.txt
 /python/sazba/*.pyd
 /python/sazba/*.so
 __pycache__/
+.mypy_cache/
 .pytest_cache/
+.ruff_cache/

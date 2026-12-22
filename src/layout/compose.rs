@@ -71,6 +71,11 @@
 //! (see [`Aki`](super::japanese::Aki)), at 1.5 per pixel lost; in a ragged paragraph, at any of
 //! its scales.
 //!
+//! **Tabs.** A line with a tab is weighed as if it were only what follows its last tab, in the
+//! room left past that tab's stop. Justified, it may shrink to the word spacing's minimum at no
+//! cost, then by 2 % of that text's width, at 10 for each percent. A line that ends with a tab
+//! doesn't shrink.
+//!
 //! **Penalties.** A hyphen costs 32.5 pixels, twice that in the paragraph's last word; with a
 //! limit of hyphens in a row, each place a line may end is reached once per number of hyphens
 //! before it. Where no line may end without a hyphen, one may end before the character that
@@ -87,7 +92,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::justify::Flex;
-use super::{FIT_SLACK, Measure, ParagraphStyle};
+use super::{FIT_SLACK, Kind, Measure, ParagraphStyle, Room, Tabs};
 
 /// The scale a ragged paragraph is set at, glyphs and spaces, when one of its lines runs past its
 /// edge further than it may be squeezed.
@@ -118,8 +123,8 @@ const SPACELESS_SLACK: f64 = 2.5;
 /// What each pixel a justified line shrinks past its spacings' minimums costs.
 const TIGHT: f64 = 9.0;
 
-/// What a justified line without word spaces that runs past its edge costs for each percent of
-/// its width it runs past.
+/// What a justified line with a tab or without word spaces that runs past its edge costs for each
+/// percent of its width it runs past.
 const SPACELESS_RUN_OVER: f64 = 10.0;
 
 /// What a line costs for each pixel it loses of the rooms its mojikumi set gives, to take in a
@@ -170,11 +175,14 @@ pub(super) struct Paragraph<'a> {
     /// The hyphenation points: for each character, whether a line may end before it with a
     /// hyphen.
     pub(super) hyphens: &'a HashMap<usize, Hyphen>,
-    /// How long its lines are, in pixels, the last length for every line after it: one length in a
-    /// box; in a shape, its slots' (see `area.rs`), then the longest's for the lines past them.
-    pub(super) lengths: &'a [f64],
+    /// How long its lines are and their tab stops, the last room for every line after it: one room
+    /// in a box; in a shape, its slots' (see `area.rs`), then the longest's for the lines past
+    /// them.
+    pub(super) rooms: &'a [Room],
     /// What the indents take from its first line and from the others, in pixels.
     pub(super) indents: (f64, f64),
+    /// What its end indent takes of them: tab stops don't count it.
+    pub(super) end_indent: f64,
     /// Whether its lines are justified, and whether its last line is too.
     pub(super) justified: bool,
     pub(super) end_justified: bool,
@@ -189,7 +197,7 @@ pub(super) struct Paragraph<'a> {
 }
 
 /// A paragraph's lines: where each ends, whether with a hyphen, and the length it takes (see
-/// [`Paragraph::lengths`]); and the scale the paragraph is set at: [`NARROWED`], [`WIDENED`] or 1.
+/// [`Paragraph::rooms`]); and the scale the paragraph is set at: [`NARROWED`], [`WIDENED`] or 1.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Composed {
     pub(super) ends: Vec<(usize, bool, usize)>,
@@ -219,6 +227,28 @@ struct Node {
     narrowed: bool,
     length: usize,
     previous: Option<(usize, u32, usize)>,
+}
+
+/// The text of a line, without the spaces and tabs it ends with.
+#[derive(Clone, Copy, Debug, Default)]
+struct Text {
+    /// Where it ends, in pixels from the line's start.
+    end: f64,
+    /// Where the last tab in it ends, if it has one: only what follows is spread or shrunk.
+    after_tab: Option<f64>,
+    /// Whether a tab comes after it on the line.
+    tab_after: bool,
+    /// The flex of what follows its last tab.
+    flex: Flex,
+    /// How many pixels it loses of the rooms its mojikumi set gives.
+    lost: f64,
+}
+
+impl Text {
+    /// How long what follows its last tab is.
+    fn width(&self) -> f64 {
+        self.end - self.after_tab.unwrap_or(0.0)
+    }
 }
 
 impl Paragraph<'_> {
@@ -268,8 +298,8 @@ impl Paragraph<'_> {
         };
         nodes.insert((0, 0, 0), start);
         // In a shape, how many slots it has, the lengths before the last one; 0 in a box.
-        let last = self.lengths.len().saturating_sub(1);
-        let mut lines: HashMap<(usize, u64), Vec<Candidate>> = HashMap::new();
+        let last = self.rooms.len().saturating_sub(1);
+        let mut lines: HashMap<(usize, u64, u64), Vec<Candidate>> = HashMap::new();
         let mut next = (0, 0, 0);
         // Whether a node holds as many lines as the paragraph may have.
         let full = |key: (usize, u32, usize)| self.most_lines == Some(key.2);
@@ -287,10 +317,14 @@ impl Paragraph<'_> {
             let in_a_row = |c: &Candidate| if c.hyphenated { key.1 + 1 } else { 0 };
             // The lines it may be in a length, those with too many hyphens in a row left out.
             let mut lines_in = |length: usize| -> Vec<Candidate> {
-                let along = self.lengths.get(length.min(last)).copied();
-                let room = (along.unwrap_or(0.0) - indent) / scale.unwrap_or(1.0);
-                (lines.entry((key.0, room.to_bits())))
-                    .or_insert_with(|| self.lines_from(key.0, room, scale, ps))
+                let Some(&Room { length, tabs }) = self.rooms.get(length.min(last)) else {
+                    return Vec::new();
+                };
+                let scaled = scale.unwrap_or(1.0);
+                let room = (length - indent) / scaled;
+                let tabs = tabs.moved(indent - self.end_indent);
+                (lines.entry((key.0, room.to_bits(), tabs.before.to_bits())))
+                    .or_insert_with(|| self.lines_from(key.0, (room, tabs), scale, ps))
                     .iter()
                     .filter(|&c| in_a_row(c) <= self.most_hyphens)
                     .copied()
@@ -388,12 +422,12 @@ impl Paragraph<'_> {
     }
 
     /// The lines that may start at character `start`, with their demerits, in a room `room` pixels
-    /// long, at `scale` (see [`Paragraph::compose_in`]): none when its first character, or the
-    /// characters No Break keeps with it, don't fit.
+    /// long with tab stops `tabs`, at `scale` (see [`Paragraph::compose_in`]): none when its first
+    /// character, or the characters No Break keeps with it, don't fit.
     fn lines_from(
         &self,
         start: usize,
-        room: f64,
+        (room, tabs): (f64, Tabs),
         scale: Option<f64>,
         ps: &ParagraphStyle,
     ) -> Vec<Candidate> {
@@ -407,11 +441,10 @@ impl Paragraph<'_> {
         }
         // A line that takes in a character its kinsoku set keeps off the next line's start loses
         // `lost` pixels of the rooms its mojikumi set gives.
-        let line = |end, text, flex, hyphen: Option<Hyphen>, forced, lost: f64| {
+        let line = |end, text: Text, hyphen: Option<Hyphen>, forced| {
             let place = (end == len, start == 0);
-            let line = (text, flex, hyphen.is_some());
-            let (cost, narrowed) = self.cost(room, scale, line, place, ps)?;
-            let cost = cost + PUSHED_IN * lost;
+            let (cost, narrowed) = self.cost(room, scale, text, hyphen, place, ps)?;
+            let cost = cost + PUSHED_IN * text.lost;
             let penalty = match hyphen {
                 Some(h) if h.last_word => HYPHEN_PENALTY * LAST_WORD_HYPHEN,
                 Some(_) => HYPHEN_PENALTY,
@@ -426,13 +459,14 @@ impl Paragraph<'_> {
                 forced,
             })
         };
-        // The line's width, where its text ends, and the flex of its text, as each character
-        // is added; then where the line stops fitting, shrunk and as it is. Its first and last
-        // characters are as long as they are at a line's start and end.
+        // The line's width, and its text, as each character is added; then where the line stops
+        // fitting, shrunk and as it is. Its first and last characters are as long as they are at a
+        // line's start and end.
         let first = self.measures.get(from).filter(|m| !self.blank[m.index]);
-        let (mut width, mut text_end) = (-first.map_or(0.0, |m| m.edges.0), 0.0);
-        let (mut flex, mut text_flex) = (Flex::default(), Flex::default());
-        let mut text_lost = 0.0;
+        let mut width = -first.map_or(0.0, |m| m.edges.0);
+        let (mut flex, mut text) = (Flex::default(), Text::default());
+        // Where the line's last tab so far ends.
+        let mut after_tab = None;
         let (mut over, mut unshrunk) = (None, None);
         // What the characters so far may lose for one their kinsoku set pushes in.
         let mut inside = 0.0;
@@ -440,10 +474,17 @@ impl Paragraph<'_> {
             let i = m.index;
             if i > start {
                 if let Some(&h) = self.hyphens.get(&i) {
-                    out.extend(line(i, text_end + h.width, text_flex, Some(h), false, 0.0));
+                    out.extend(line(i, Text { lost: 0.0, ..text }, Some(h), false));
                 } else if self.breaks[i] {
-                    out.extend(line(i, text_end, text_flex, None, false, text_lost));
+                    out.extend(line(i, text, None, false));
                 }
+            }
+            // Only the text after a line's last tab is spread or shrunk.
+            if m.kind == Kind::Tab {
+                width += tabs.width(width * scale.unwrap_or(1.0)) / scale.unwrap_or(1.0);
+                (flex, inside, after_tab) = (Flex::default(), 0.0, Some(width));
+                text.tab_after = true;
+                continue;
             }
             if !self.blank[i] {
                 let mut with = flex;
@@ -460,66 +501,87 @@ impl Paragraph<'_> {
                     lost = (width + needs - room).clamp(0.0, rooms);
                     needs -= lost;
                 }
-                if i > start {
-                    if width + needs > room + FIT_SLACK && unshrunk.is_none() {
-                        unshrunk = Some((i, text_end, text_flex));
-                    }
-                    let give = if self.justified && !with.has_spaces() && !self.mojikumi {
-                        with.shrink_twice(ps).max(squeeze(with, width + needs))
-                    } else if self.justified {
-                        with.shrink_twice(ps)
-                    } else if scale.is_some() {
-                        0.0
-                    } else {
-                        (width + needs) * (1.0 - NARROWED)
-                    };
-                    if width + needs - give > room + FIT_SLACK {
-                        over = Some((i, text_end, text_flex));
-                        break;
-                    }
+                if i > start && width + needs > room + FIT_SLACK && unshrunk.is_none() {
+                    unshrunk = Some((i, text));
                 }
-                (text_end, text_flex, text_lost) = (width + needs, with, lost);
+                let with = Text {
+                    end: width + needs,
+                    after_tab,
+                    tab_after: false,
+                    flex: with,
+                    lost,
+                };
+                let give = self.give(self.justified, with, scale, ps);
+                if i > start && with.end - give > room + FIT_SLACK {
+                    over = Some((i, text));
+                    break;
+                }
+                text = with;
                 inside += m.aki.dots + m.aki.shrink;
             }
             flex.push(m);
             width += m.width + m.after;
         }
         if over.is_none() {
-            out.extend(line(len, text_end, text_flex, None, false, text_lost));
+            out.extend(line(len, text, None, false));
         }
         // No place to end without a hyphen fits: the line may end before the character that
         // doesn't fit, unless No Break keeps it there.
         if !out.iter().any(|c| !c.hyphenated) {
-            if let Some((i, text, flex)) = over.or(unshrunk).filter(|o| !self.kept[o.0]) {
-                out.extend(line(i, text, flex, None, true, 0.0));
+            if let Some((i, text)) = over.or(unshrunk).filter(|o| !self.kept[o.0]) {
+                out.extend(line(i, Text { lost: 0.0, ..text }, None, true));
             }
         }
         out
     }
 
-    /// The cost of a line in a room `room` pixels long, at `scale` (see
-    /// [`Paragraph::compose_in`]), whose text is `text` pixels long, of `flex`, ending with a
-    /// hyphen or not, the paragraph's last line or not and its first or not (see the module's
-    /// doc); also whether the line sets the paragraph at [`NARROWED`]. `None` when it doesn't fit.
-    fn cost(
-        &self,
-        room: f64,
-        scale: Option<f64>,
-        (text, flex, hyphenated): (f64, Flex, bool),
-        (last, first): (bool, bool),
-        ps: &ParagraphStyle,
-    ) -> Option<(f64, bool)> {
-        let justify = self.justified && (!last || self.end_justified);
-        let slack = room - text;
-        let most = if justify && !flex.has_spaces() && !self.mojikumi {
-            flex.shrink_twice(ps).max(squeeze(flex, text))
+    /// How much `text`, a line's, may shrink in pixels, justified or not, at `scale` (see
+    /// [`Paragraph::compose_in`]).
+    fn give(&self, justify: bool, text: Text, scale: Option<f64>, ps: &ParagraphStyle) -> f64 {
+        let (flex, width) = (text.flex, text.width());
+        if justify && text.after_tab.is_some() {
+            flex.shrink(ps) + width * (1.0 - NARROWED)
+        } else if justify && !flex.has_spaces() && !self.mojikumi {
+            flex.shrink_twice(ps).max(squeeze(flex, width))
         } else if justify {
             flex.shrink_twice(ps)
         } else if scale.is_some() {
             0.0
         } else {
-            text * (1.0 - NARROWED)
+            width * (1.0 - NARROWED)
+        }
+    }
+
+    /// The cost of a line in a room `room` pixels long, at `scale` (see
+    /// [`Paragraph::compose_in`]), of `text`, ending with `hyphen` or not, the paragraph's last
+    /// line or not and its first or not (see the module's doc); also whether the line sets the
+    /// paragraph at [`NARROWED`]. `None` when it doesn't fit.
+    fn cost(
+        &self,
+        room: f64,
+        scale: Option<f64>,
+        text: Text,
+        hyphen: Option<Hyphen>,
+        (last, first): (bool, bool),
+        ps: &ParagraphStyle,
+    ) -> Option<(f64, bool)> {
+        let justify = self.justified && (!last || self.end_justified);
+        let hyphenated = hyphen.is_some();
+        // A line that ends with a tab is set as it is.
+        if text.tab_after && !hyphenated && text.end > room + FIT_SLACK {
+            return None;
+        }
+        // The hyphen isn't part of what the text is measured to.
+        let text = Text {
+            end: text.end + hyphen.map_or(0.0, |h| h.width),
+            ..text
         };
+        let most = self.give(justify, text, scale, ps);
+        let slack = room - text.end;
+        let (tabbed, flex) = (text.after_tab.is_some(), text.flex);
+        // Only what follows a tab is weighed, in the room left there.
+        let room = room - text.after_tab.unwrap_or(0.0);
+        let text = text.width();
         if -slack > most + FIT_SLACK {
             return None;
         }
@@ -530,7 +592,7 @@ impl Paragraph<'_> {
         let narrowed = narrowable && past > squeeze(flex, text) + FIT_SLACK;
         // In a shape, a ragged paragraph of one word never runs past its slot.
         let one_word = last && first && !self.justified && !self.breaks.contains(&true);
-        if self.lengths.len() > 1 && one_word && past > FIT_SLACK {
+        if self.rooms.len() > 1 && one_word && past > FIT_SLACK {
             return None;
         }
         if last && !justify {
@@ -542,6 +604,9 @@ impl Paragraph<'_> {
             (true, true) => slack / 2.0 + (slack - stretch).max(0.0),
             (true, false) if self.widenable && !flex.has_spaces() => SPACELESS_SLACK * slack,
             (true, false) => RAGGED_SLACK * slack,
+            (false, true) if tabbed => {
+                SPACELESS_RUN_OVER * 100.0 * (-slack - flex.shrink(ps)).max(0.0) / text
+            }
             (false, true) if !flex.has_spaces() => SPACELESS_RUN_OVER * 100.0 * -slack / text,
             (false, true) => TIGHT * (-slack - flex.shrink(ps)).max(0.0),
             (false, false) => RUN_OVER * 100.0 * -slack / text,
@@ -637,8 +702,9 @@ mod tests {
             pushed: &vec![false; blank.len()],
             mojikumi: false,
             hyphens: &hyphens,
-            lengths: &[room],
+            rooms: &[Room::new(room, 0.0)],
             indents: (0.0, 0.0),
+            end_indent: 0.0,
             justified: ps.alignment.justified(),
             end_justified: ps.alignment == Alignment::JustifyAll,
             most_hyphens: ps.hyphenation.most_in_a_row(),
@@ -743,7 +809,8 @@ mod tests {
                 pushed: &vec![false; blank.len()],
                 mojikumi: false,
                 hyphens: &HashMap::new(),
-                lengths: &[room],
+                rooms: &[Room::new(room, 0.0)],
+                end_indent: 0.0,
                 indents: (0.0, 0.0),
                 justified: false,
                 end_justified: false,

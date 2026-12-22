@@ -10,7 +10,7 @@ use skrifa::raw::types::Tag;
 use skrifa::raw::{FileRef, FontRef, ReadError, TableProvider};
 use skrifa::{MetadataProvider, string::StringId};
 
-use crate::{Error, Result};
+use crate::{Error, Result, hard_return, soft_return};
 
 mod instance;
 mod metrics;
@@ -283,8 +283,9 @@ impl Font {
 
     /// The characters of `text` the font has no glyph for, with their byte offsets.
     ///
-    /// Characters that are never drawn (controls, line breaks, invisible format characters) are
-    /// never missing.
+    /// Characters that are never drawn (tabs, line breaks, invisible format characters) are never
+    /// missing. Other control characters are drawn as any other: as the missing-glyph box in a
+    /// font without them.
     pub fn missing(&self, text: &str) -> Vec<(usize, char)> {
         let Ok(face) = self.face() else {
             return text
@@ -462,8 +463,7 @@ fn names(font: &FontRef) -> Result<Names> {
 
 /// The PostScript name a PSD stores for a font whose name ID 6 is `raw`: the name as written,
 /// spaces as hyphens. A name a PSD can't store whole fails: none, characters other than printable
-/// ASCII and spaces (Photoshop writes those outside the system code page as `?`), spaces at either
-/// end, or more than [`MAX_POSTSCRIPT_NAME_LEN`] characters.
+/// ASCII and spaces, spaces at either end, or more than [`MAX_POSTSCRIPT_NAME_LEN`] characters.
 fn postscript_name(raw: Option<String>) -> Result<String> {
     let raw = raw.ok_or_else(|| Error::Font("the font has no PostScript name".into()))?;
     // Quoted in the error, cut short.
@@ -497,11 +497,12 @@ fn string(font: &FontRef, id: StringId) -> Option<String> {
     (!s.trim().is_empty()).then_some(s)
 }
 
-/// Characters that are never drawn: controls (line breaks among them), the line and paragraph
-/// separators, and Unicode's invisible format characters (zero-width joiners and spaces, bidi
-/// controls, variation selectors, the byte order mark).
+/// Characters that are never drawn: tabs, line breaks, and Unicode's invisible format characters
+/// (zero-width joiners and spaces, bidi controls, variation selectors, the byte order mark).
 fn invisible(c: char) -> bool {
-    c.is_control()
+    c == '\t'
+        || hard_return(c)
+        || soft_return(c)
         || matches!(
             c,
             '\u{00AD}'
@@ -509,7 +510,7 @@ fn invisible(c: char) -> bool {
                 | '\u{061C}'
                 | '\u{180B}'..='\u{180F}'
                 | '\u{200B}'..='\u{200F}'
-                | '\u{2028}'..='\u{202E}'
+                | '\u{202A}'..='\u{202E}'
                 | '\u{2060}'..='\u{206F}'
                 | '\u{FE00}'..='\u{FE0F}'
                 | '\u{FEFF}'
@@ -581,6 +582,8 @@ mod tests {
             '\n',
             '\r',
             '\t',
+            '\u{3}',
+            '\u{85}',
             '\u{2028}',
             '\u{200D}',
             '\u{FE0F}',
@@ -589,8 +592,10 @@ mod tests {
         ] {
             assert!(invisible(c), "{:04X}", c as u32);
         }
-        // Spaces are drawn (as an advance), and so are letters and marks.
-        for c in [' ', '\u{00A0}', '\u{3000}', 'a', '漢', '\u{0301}'] {
+        // Spaces are drawn (as an advance), and so are letters, marks and other controls.
+        for c in [
+            '\u{1}', '\u{1F}', '\u{7F}', ' ', '\u{00A0}', '\u{3000}', 'a', '漢', '\u{0301}',
+        ] {
             assert!(!invisible(c), "{:04X}", c as u32);
         }
     }

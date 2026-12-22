@@ -44,7 +44,7 @@ const OVERRUN: f64 = 1.0 / 6.0;
 const SQUEEZED: f64 = 0.98;
 
 /// How much shorter than [`SQUEEZED`] of its line the room may be, in pixels, for the line still
-/// to be squeezed: Photoshop squeezes a line whose room on a curve is that little short.
+/// to be squeezed.
 const SQUEEZE_SLACK: f64 = 0.25;
 
 /// The largest share of a word space's width that squeezing takes.

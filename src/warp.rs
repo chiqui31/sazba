@@ -130,7 +130,7 @@ const CHORD_SHARE: f64 = 1.0 / 32.0;
 const SHORTEST_CHORD: f64 = 0.5;
 
 /// How much warped outlines grow on every side once bent, in pixels, whatever the size and the
-/// anti-aliasing: measured against the weight Photoshop draws warped type at.
+/// anti-aliasing, to match the weight of Photoshop's warped type.
 pub(crate) const WARPED_GROWTH: f64 = 0.145;
 
 impl Patch {
