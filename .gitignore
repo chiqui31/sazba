@@ -1,4 +1,5 @@
 /target
+/dist/
 *.psd
 /tests/samples/
 /THIRD_PARTY_NOTICES.txt
